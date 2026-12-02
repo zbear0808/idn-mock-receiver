@@ -1,51 +1,99 @@
 (ns idn-mock.viewer
-  "A window with one square canvas per stream the receiver sees, each
+  "A window with one square canvas per channel the receiver sees, each
    redrawn on the FX pulse from the receiver's :streams atom, never through
    cljfx state: the receiver thread swaps the newest frame in, and a canvas
    draws it when it is a new one (the pattern of laser-show's clock-view).
-   cljfx state holds only which streams there are."
+   The status line updates itself on the pulse the same way. cljfx state
+   holds only which channels there are.
+
+   For tests: the status label has the id status, and each channel's canvas
+   the style class stream with its [address port channel] as user data (nil
+   for the placeholder shown before any)."
   (:require [cljfx.api :as fx]
+            [clojure.string :as str]
             [idn-mock.render :as render])
   (:import [javafx.animation AnimationTimer]
-           [javafx.scene.canvas Canvas]))
+           [javafx.scene Node]
+           [javafx.scene.canvas Canvas]
+           [javafx.scene.control Label]))
 
 (def ^:private side 420.0)
 
-(defn- caption [[address port channel] {:keys [points fps frames service-id depths closed? fragmented? problems]}]
-  (cond-> [(str address ":" port "  channel " channel (when service-id (str "  service " service-id)))
-           (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " frames " frames"
-                (when fragmented? "  (fragmented)"))]
-    depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
-    (= :closed closed?) (conj "closed")
-    (= :timed-out closed?) (conj "timed out: nothing for 1 s")
-    (seq problems) (conj (str (count problems) " problems, last: " (:detail (peek problems))))))
+(def ^:private caption-width
+  "Characters on a caption line before it wraps, for the 420-pixel canvas."
+  54)
 
-(defn- start-timer! [^Canvas canvas streams k]
-  (let [last-drawn (volatile! ::never)
-        timer (proxy [AnimationTimer] []
-                (handle [_]
-                  (let [s (get @streams k)]
-                    (when-not (identical? s @last-drawn)
-                      (vreset! last-drawn s)
-                      (render/draw-frame canvas (:points s) (cond (nil? k) "Waiting for IDN frames" (:closed? s) "Dark" :else "No frame yet"))
-                      (when k (render/draw-caption canvas (caption k s)))))))]
-    (.put (.getProperties canvas) ::timer timer)
+(defn- wrap-line [^String s]
+  (if (<= (count s) caption-width)
+    [s]
+    (let [cut (let [i (.lastIndexOf s " " (int caption-width))] (if (pos? i) i caption-width))]
+      (into [(subs s 0 cut)] (wrap-line (str "  " (str/triml (subs s cut))))))))
+
+(defn caption
+  "The lines drawn on channel k's canvas for its state."
+  [[address port channel] {:keys [points fps frames service-id depths closed? fragmented? problems]}]
+  (->> (cond-> [(str address ":" port "  channel " channel (when service-id (str "  service " service-id)))
+                (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " (or frames 0) " frames"
+                     (when fragmented? "  (fragmented)"))]
+         depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
+         (= :closed closed?) (conj "closed")
+         (= :timed-out closed?) (conj "timed out: nothing for 1 s")
+         (seq problems) (conj (str (count problems) (if (= 1 (count problems)) " problem" " problems")
+                                   ", last: " (:detail (peek problems)))))
+       (mapcat wrap-line)
+       vec))
+
+(defn- on-pulse!
+  "Start an AnimationTimer on node that calls (draw!) on each pulse, kept in
+   the node's properties so stop-pulse! can stop it."
+  [^Node node draw!]
+  (let [timer (proxy [AnimationTimer] []
+                (handle [_] (draw!)))]
+    (.put (.getProperties node) ::timer timer)
     (.start timer)))
 
-(defn- stop-timer! [^Canvas canvas]
-  (when-let [^AnimationTimer t (.remove (.getProperties canvas) ::timer)]
+(defn- stop-pulse! [^Node node]
+  (when-let [^AnimationTimer t (.remove (.getProperties node) ::timer)]
     (.stop t)))
+
+(defn- start-canvas! [^Canvas canvas streams k]
+  (let [last-drawn (volatile! ::never)]
+    (on-pulse! canvas
+               (fn []
+                 (let [s (get @streams k)]
+                   (when-not (identical? s @last-drawn)
+                     (vreset! last-drawn s)
+                     (render/draw-frame canvas (:points s) (cond (nil? k) "Waiting for IDN frames"
+                                                                 (:closed? s) "Dark"
+                                                                 :else "No frame yet"))
+                     (when k (render/draw-caption canvas (caption k s)))))))))
 
 (defn- stream-canvas [streams k]
   {:fx/type fx/ext-on-instance-lifecycle
    :fx/key (or k ::none)
-   :on-created #(start-timer! % streams k)
-   :on-deleted stop-timer!
-   :desc {:fx/type :canvas :width side :height side}})
+   :on-created #(start-canvas! % streams k)
+   :on-deleted stop-pulse!
+   :desc {:fx/type :canvas :width side :height side
+          :style-class ["stream"]
+          :user-data k}})
 
-(defn- root [{:keys [title status stream-keys streams on-close]}]
+(defn status
+  "The status line for receiver rx."
+  [rx]
+  (let [{:keys [host port unit]} rx]
+    (str "Listening on " host ":" port " as \"" (:name unit) "\"   "
+         (count @(:hellos rx)) " Hello requests answered   "
+         @(:arrived rx) " stream datagrams")))
+
+(defn- start-status! [^Label label rx]
+  (on-pulse! label (fn []
+                     (let [text (status rx)]
+                       (when-not (= text (.getText label))
+                         (.setText label text))))))
+
+(defn- root [{:keys [title rx stream-keys on-close showing]}]
   {:fx/type :stage
-   :showing true
+   :showing showing
    :title title
    :width (+ 40 (* 2 side))
    :height (+ 80 side)
@@ -54,9 +102,12 @@
            :fill "#121212"
            :root {:fx/type :border-pane
                   :style "-fx-background-color: #121212;"
-                  :top {:fx/type :label
-                        :text status
-                        :style "-fx-text-fill: #aaaaaa; -fx-padding: 6 8 6 8;"}
+                  :top {:fx/type fx/ext-on-instance-lifecycle
+                        :on-created #(start-status! % rx)
+                        :on-deleted stop-pulse!
+                        :desc {:fx/type :label
+                               :id "status"
+                               :style "-fx-text-fill: #aaaaaa; -fx-padding: 6 8 6 8;"}}
                   :center {:fx/type :scroll-pane
                            :fit-to-width true
                            :style "-fx-background: #121212; -fx-background-color: #121212;"
@@ -64,40 +115,29 @@
                                      :hgap 8 :vgap 8
                                      :padding 8
                                      :style "-fx-background-color: #121212;"
-                                     :children (mapv #(stream-canvas streams %)
+                                     :children (mapv #(stream-canvas (:streams rx) %)
                                                      (or (seq stream-keys) [nil]))}}}}})
 
-(defn- status [rx]
-  (let [{:keys [host port unit]} rx]
-    (str "Listening on " host ":" port " as \"" (:name unit) "\"   "
-         (count @(:hellos rx)) " Hello requests answered   "
-         @(:arrived rx) " stream datagrams")))
+(defn- stream-keys [streams]
+  (vec (sort-by str (keys streams))))
 
 (defn show!
   "Open the viewer on receiver rx. on-close is called when the window is
    closed. Returns a function that closes it."
   [rx on-close]
   (let [*ui (atom {:title (str "IDN Mock Receiver: " (get-in rx [:unit :name]))
-                   :status (status rx)
-                   :stream-keys []
-                   :streams (:streams rx)
+                   :rx rx
+                   :showing true
+                   :stream-keys (stream-keys @(:streams rx))
                    :on-close on-close})
-        refresh! (fn [_ _ _ _]
-                   (let [ks (vec (sort-by str (keys @(:streams rx))))
-                         st (status rx)]
-                     (when (or (not= ks (:stream-keys @*ui)) (not= st (:status @*ui)))
-                       (swap! *ui assoc :stream-keys ks :status st))))
         renderer (fx/create-renderer :middleware (fx/wrap-map-desc root))]
-    ;; The status line counts datagrams, so it is refreshed at most every 250 ms
-    (add-watch (:streams rx) ::viewer (let [last-at (volatile! 0)]
-                                        (fn [& args]
-                                          (let [now (System/currentTimeMillis)]
-                                            (when (> (- now (long @last-at)) 250)
-                                              (vreset! last-at now)
-                                              (apply refresh! args))))))
-    (add-watch (:hellos rx) ::viewer refresh!)
+    ;; Every frame swaps :streams, but the canvases change only with the channels
+    (add-watch (:streams rx) ::viewer
+               (fn [_ _ old new]
+                 (when-not (= (count old) (count new) (count (merge old new)))
+                   (swap! *ui assoc :stream-keys (stream-keys new)))))
     (fx/mount-renderer *ui renderer)
     (fn []
       (remove-watch (:streams rx) ::viewer)
-      (remove-watch (:hellos rx) ::viewer)
+      (swap! *ui assoc :showing false)
       (fx/unmount-renderer *ui renderer))))

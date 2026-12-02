@@ -4,4 +4,5 @@
            :redundant-fn-wrapper {:level :warning}
            :redundant-call {:level :warning}
            :redundant-let-binding {:level :warning}
-           :used-underscored-binding {:level :warning}}}
+           :used-underscored-binding {:level :warning}}
+ :lint-as {idn-mock.fx/with-viewer clojure.core/let}}

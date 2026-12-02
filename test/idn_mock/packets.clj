@@ -76,3 +76,18 @@
   "As the receiver records it, from 10.0.0.2:5000 at ns."
   ([bytes] (datagram bytes 0))
   ([bytes ns] {:address "10.0.0.2" :port 5000 :ns ns :bytes bytes}))
+
+(defn raw
+  "A LaserPoint [x y r g b] (x, y in -1..1, colours 0..1) as the raw values
+   of xy16-rgb8."
+  [[x y r g b]]
+  [(Math/round (* 32767.0 (double x))) (Math/round (* 32767.0 (double y)))
+   (Math/round (* 255.0 (double r))) (Math/round (* 255.0 (double g))) (Math/round (* 255.0 (double b)))])
+
+(defn frame-packet
+  "A 0x40 packet with sequence sq carrying LaserPoints points on channel,
+   the routed config of xy16-rgb8 with it (laser-show sends it every 200 ms;
+   every frame is simpler and keeps the rules)."
+  [sq channel ts points]
+  (packet 0x40 sq (message {:channel channel :ts ts :config {}
+                            :data (frame-samples (map raw points))})))

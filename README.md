@@ -5,6 +5,8 @@ discovery like a real unit, receives IDN-RT streams, checks them against the
 IDN-Hello and IDN-Stream rules, and shows each channel's newest frame in a
 window.
 
+![The viewer: two channels from one sender, after a scan](docs/images/viewer.png)
+
 It grew out of [laser-idn-project](https://github.com/zbear0808/laser-idn-project)'s
 loopback fake DAC (`test/laser_show/idn/fake_dac.clj`).
 
@@ -56,16 +58,28 @@ and [IDN-Stream](docs/ILDA-IDN-Stream-rev002.pdf) (revision 002):
   types per service mode, fragments, frame contents and reserved bits
   (`idn-mock.wire/check`). The viewer shows each channel's last problems.
 
+![A sender breaking the rules beside one that fell silent](docs/images/viewer-problems.png)
+
+*Right: a sender whose frames start on a lit sample. Left: a sender that
+stopped; a second later its link timed out and its channel went dark.*
+
 ## Test
 
 ```bash
-clj -M:<platform>:test                      # decoder, rules, Hello replies, receiver
+clj -M:<platform>:test                      # decoder, rules, Hello replies, receiver, the viewer (headless)
+clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
+clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
 clj -M:<platform>:test:interop:findings     # what the mock finds wrong in laser-show (fails until fixed)
 clj -M:<platform>:test:interop:dev:snapshot out.png   # the viewer, headless, as a PNG
 clj -M:kondo --lint src test interop dev --parallel --fail-level warning
 clj -T:build uber :platform :<platform>     # target/idn-mock-receiver-<version>-standalone.jar
 ```
+
+The UI tests run on JavaFX's headless platform (`-Dglass.platform=headless
+-Dprism.order=sw`, set by `:test`): no window opens and no display is needed.
+They drive the real viewer, read its canvases' pixels, and save the README's
+screenshots to `target/screenshots` on every run (CI keeps them as an artifact).
 
 `:interop` needs [laser-idn-project](https://github.com/zbear0808/laser-idn-project)
 checked out next to this repo.

@@ -41,6 +41,11 @@
                     "-Dglass.platform=headless" "-Dprism.order=sw" "-Djava.awt.headless=true"]
          :main-opts ["-m" "cognitect.test-runner" "-d" "test"]}
 
+  ;; The README's screenshots, from the headless UI tests, into docs/images:
+  ;; clj -M:<platform>:test:screenshots
+  :screenshots {:jvm-opts ["-Didn-mock.screenshots=docs/images"]
+                :main-opts ["-m" "cognitect.test-runner" "-d" "test" "-n" "idn-mock.screenshots-test"]}
+
   ;; The real sender and discovery client: laser-show's encoder streams to the
   ;; mock, and its Scan finds it. Needs the checkout next to this one:
   ;; clj -M:<platform>:test:interop
