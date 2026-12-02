@@ -1,0 +1,214 @@
+(ns idn-mock.receiver
+  "A mock IDN DAC: a UDP socket that answers IDN-Hello ping, client group,
+   scan and service map requests, acknowledges the IDN-RT packets that ask
+   for it, records every other datagram, and keeps the newest frame of each
+   open channel as LaserPoints for a viewer. Replies go from the socket the
+   request came in on (Hello §7.1: \"Servers SHALL respond on the same port,
+   a request was received\"), and laser-show takes their source port as the
+   unit's.
+
+   start! defaults to 127.0.0.1 on a free port, which is what tests want, as
+   laser-show's fake-dac does. A mock that other software discovers binds
+   0.0.0.0:7255 (:host \"0.0.0.0\" :port 7255): a scan is often a broadcast
+   (Hello §4.1), which a loopback-only socket never sees.
+
+   A sender that sends nothing for a second loses its connection and its
+   channels go dark (Hello §7.2).
+
+   Waits are bounded by deadlines (wait-for!, quiet?), never fixed sleeps."
+  (:require [idn-mock.hello :as hello]
+            [idn-mock.wire :as wire])
+  (:import [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress
+            SocketException SocketTimeoutException]
+           [java.util Arrays]))
+
+(defn- conj-kept
+  "v with x added, cut to its last n items (all of them when n is nil). The
+   cut is a copy, so the datagrams it drops can be collected."
+  [v n x]
+  (let [v (conj v x)
+        c (count v)]
+    (if (and n (> c (long n)))
+      (into [] (subvec v (- c (long n))))
+      v)))
+
+(defn- fps-ema
+  "Frames per second, smoothed over about ten frames."
+  [old dt-ns]
+  (let [now (if (pos? (long dt-ns)) (/ 1e9 (double dt-ns)) 0.0)]
+    (if old (+ (* 0.9 (double old)) (* 0.1 now)) now)))
+
+(defn- close-streams [streams address port channels why]
+  (reduce (fn [m ch]
+            (let [k [address port ch]]
+              (if (contains? m k)
+                (update m k assoc :closed? why :points nil)
+                m)))
+          streams channels))
+
+(defn- stream-update
+  "streams ({[address port channel] state}) after decoded message msg. A
+   closed channel shows nothing: its output stops (Hello §6.2.2, §7.2)."
+  [streams {:keys [address port channel-id frame? closed-channels timed-out? ns problems] :as msg}]
+  (let [streams (cond-> streams
+                  timed-out? (close-streams address port closed-channels :timed-out))
+        k [address port channel-id]
+        streams (if (and channel-id (:cmd msg))
+                  (let [{:keys [last-ns fps] :as s} (get streams k)
+                        s (cond-> (assoc s :messages (inc (long (:messages s 0))))
+                            (:routed-service msg) (assoc :service-id (:routed-service msg) :closed? nil)
+                            (seq problems) (assoc :problems (into (vec (take-last 20 (:problems s))) problems))
+                            (:fragments msg) (assoc :fragmented? true)
+                            frame?
+                            (assoc :points (wire/points msg)
+                                   :depths (:depths msg)
+                                   :duration-us (:duration-us msg)
+                                   :frames (inc (long (:frames s 0)))
+                                   :last-ns ns
+                                   :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns))))))]
+                    (assoc streams k s))
+                  streams)]
+    (if (and (seq closed-channels) (not timed-out?))
+      (close-streams streams address port closed-channels :closed)
+      streams)))
+
+(defn- answer-hello!
+  [^DatagramSocket socket ^DatagramPacket pkt ^bytes bytes unit hellos]
+  (when-let [req (hello/request bytes)]
+    (when-let [^bytes reply (hello/response req unit)]
+      (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt)))
+      (swap! hellos conj-kept 100 (cond-> {:cmd (:cmd req) :from (str (.getAddress pkt) ":" (.getPort pkt))
+                                           :ns (System/nanoTime)}
+                                    (seq (:problems req)) (assoc :problems (:problems req))))
+      true)))
+
+(defn- ack! [^DatagramSocket socket ^DatagramPacket pkt {:keys [ack seq]} ^bytes bytes]
+  (when ack
+    (let [^bytes reply (hello/ack-response {:client-group (bit-and (aget bytes 1) 0x0F) :seq seq} ack)]
+      (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt))))))
+
+(defn start!
+  "Bind a UDP socket and start receiving on a daemon thread. Returns the
+   receiver, a map: :port (the bound one), :received (an atom of the
+   datagrams not answered as Hello requests, {:address :port :ns :bytes} in
+   arrival order), :arrived (a count of them), :streams (an atom
+   {[address port channel] {:points :fps :frames :closed? :problems …}}, the
+   newest frame of each), :hellos (the Hello requests answered) and :acks
+   (how many acknowledgements were sent). Stop it with stop!.
+
+   opts:
+   - :host - the address to bind (default 127.0.0.1)
+   - :port - default 0, a free one; 7255 is IDN-Hello's (Hello §7.1)
+   - :keep - keep only the last n datagrams in :received (default: all)
+   - :name - the unit's host name in scan replies (default \"IDN Mock\")
+   - :unit-id - 16 octets; default one made from the name and the port
+   - :services - [{:id :name :default?}] in service map replies (default
+     one laser service, ID 1)
+   - :respond? - answer Hello requests and acknowledge (default true)"
+  ([] (start! {}))
+  ([{:keys [host port respond?] keep-n :keep unit-name :name :as opts
+     :or {port 0 unit-name "IDN Mock" respond? true}}]
+   {:pre [(or (nil? keep-n) (pos-int? keep-n))
+          (or (nil? (:services opts)) (hello/valid-services? (:services opts)))
+          (or (nil? (:unit-id opts)) (= 16 (alength ^bytes (:unit-id opts))))]}
+   (let [address (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))
+         socket (doto (DatagramSocket. nil)
+                  (.setReuseAddress true)
+                  (.setSoTimeout 50)
+                  (.setReceiveBufferSize (* 4 1024 1024))
+                  (.bind (InetSocketAddress. address (int port))))
+         unit {:name unit-name
+               :unit-id (or (:unit-id opts) (hello/unit-id (str unit-name ":" (.getLocalPort socket))))
+               :services (or (:services opts) [{:id 1 :name "Laser" :default? true}])}
+         received (atom [])
+         arrived (atom 0)
+         streams (atom {})
+         hellos (atom [])
+         acks (atom 0)
+         errors (atom [])
+         state (volatile! {})
+         expire! (fn []
+                   (let [[st gone] (wire/expire @state (System/nanoTime))]
+                     (when (seq gone)
+                       (vreset! state st)
+                       (swap! streams (fn [m]
+                                        (reduce-kv (fn [m [a p _ :as k] v]
+                                                     (if (some #{[a p]} gone) (assoc m k (assoc v :closed? :timed-out :points nil)) m))
+                                                   m m))))))
+         thread (doto (Thread.
+                       (fn []
+                         (let [buf (byte-array 65536)
+                               pkt (DatagramPacket. buf (alength buf))]
+                           (while (not (.isClosed socket))
+                             (try
+                               (.setLength pkt (alength buf))
+                               (.receive socket pkt)
+                               (let [bytes (Arrays/copyOf buf (.getLength pkt))
+                                     d {:address (.getHostAddress (.getAddress pkt))
+                                        :port (.getPort pkt)
+                                        :ns (System/nanoTime)
+                                        :bytes bytes}]
+                                 (when-not (and respond? (answer-hello! socket pkt bytes unit hellos))
+                                   (let [[msg st] (wire/decode-step @state d)]
+                                     (vreset! state st)
+                                     (when respond?
+                                       (when (ack! socket pkt msg bytes) (swap! acks inc)))
+                                     (swap! streams stream-update msg))
+                                   (swap! received conj-kept keep-n d)
+                                   (swap! arrived inc))
+                                 (expire!))
+                               (catch SocketTimeoutException _ (expire!))
+                               (catch SocketException _)
+                               ;; Hello §6.1: a malformed packet is discarded, and
+                               ;; the receiver goes on
+                               (catch RuntimeException e
+                                 (swap! errors conj-kept 20 (str e)))))))
+                       "idn-mock-receiver")
+                  (.setDaemon true)
+                  (.start))]
+     {:host (.getHostAddress address) :port (.getLocalPort socket) :unit unit
+      :socket socket :thread thread
+      :received received :arrived arrived :streams streams :hellos hellos :acks acks :errors errors})))
+
+(defn stop!
+  "Close the socket and wait for the receiver thread to end."
+  [{:keys [^DatagramSocket socket ^Thread thread]}]
+  (.close socket)
+  (.join thread 1000))
+
+
+;; Queries, as laser-show's fake-dac has them
+
+(defn messages
+  "Every datagram in :received, decoded (wire/decode-all). With :since-ns,
+   only those that arrived after that System/nanoTime."
+  [rx & {:keys [since-ns]}]
+  (cond->> (wire/decode-all @(:received rx))
+    since-ns (filterv #(> (:ns %) since-ns))))
+
+(defn frames
+  "Frame messages only (single or reassembled). Same options as messages."
+  [rx & opts]
+  (filterv :frame? (apply messages rx opts)))
+
+(defn violations
+  "wire/check on every datagram in :received (same options)."
+  [rx & opts]
+  (apply wire/check @(:received rx) opts))
+
+(defn wait-for!
+  "Call pred every few ms until it returns truthy or timeout-ms passes.
+   Returns pred's value, or nil on timeout."
+  [pred timeout-ms]
+  (let [deadline (+ (System/nanoTime) (* (long timeout-ms) 1000000))]
+    (loop []
+      (or (pred)
+          (when (< (System/nanoTime) deadline)
+            (Thread/sleep 5)
+            (recur))))))
+
+(defn quiet?
+  "True if no datagram arrives within the next ms milliseconds."
+  [rx ms]
+  (let [n @(:arrived rx)]
+    (not (wait-for! #(> @(:arrived rx) n) ms))))

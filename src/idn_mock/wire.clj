@@ -1,0 +1,779 @@
+(ns idn-mock.wire
+  "Reading IDN-RT as a DAC does (Hello §6), in one pass over the datagrams of
+   each sender: the IDN-Hello header and sequence, IDN-Stream channel
+   messages and their configs, channels opened by routing and closed by a
+   close, frames reassembled from fragments, samples laid out by each
+   channel's tag array; and every rule a datagram breaks, as it is read.
+
+   Grew from laser-idn-project's test/laser_show/idn/fake_dac.clj, whose
+   decoder reads with its own words, as the specs give them, never with the
+   encoder's constants: so a sender's mistake fails here instead of agreeing
+   with itself. The outside captures in test-resources/idn-reference keep it
+   honest.
+
+   decode-step reads one datagram, decode-all a sequence of them, check
+   lists the rules they break, and points turns a frame's samples into
+   LaserPoints [x y r g b], x and y in -1..1, colours in 0..1.
+
+   Spec sections: Hello is docs/IDN-Hello-2022-03-27-draft.pdf, Stream
+   docs/ILDA-IDN-Stream-rev002.pdf.")
+
+;; The words a DAC reads, as the specs give them and Wireshark's IDN dissector
+;; (epan/dissectors/packet-idn.c) names them
+
+;; Hello §2.1, "Realtime Streaming (IDN-RT) Commands", and 0x00 "Void/Reserved, no action"
+(def ^:const cmd-void 0x00)
+(def ^:const cmd-channel-message 0x40)     ; "Channel message", IDNCMD_RT_CNLMSG
+(def ^:const cmd-channel-message-ack 0x41) ; "Channel message with acknowledge request"
+(def ^:const cmd-close 0x44)               ; "Graceful close", IDNCMD_RT_CNLMSG_CLOSE
+(def ^:const cmd-close-ack 0x45)           ; "Graceful close with acknowledge request"
+(def ^:const cmd-abort 0x46)               ; "Abort" (not in packet-idn.c)
+(def ^:const cmd-ack 0x47)                 ; "Acknowledge", IDNCMD_RT_ACKNOWLEDGE
+
+(def ^:private message-cmds #{cmd-channel-message cmd-channel-message-ack cmd-close cmd-close-ack})
+(def ^:private closing-cmds #{cmd-close cmd-close-ack cmd-abort})
+(def ^:private ack-cmds #{cmd-channel-message-ack cmd-close-ack})
+
+;; Stream §2.1, the chunk types a laser projector service reads
+(def ^:const chunk-void 0x00)          ; "Void (no data section)", IDNCT_VOID
+(def ^:const chunk-wave 0x01)          ; "Laser Projector Wave Samples", IDNCT_LP_WAVE_SAMPLE
+(def ^:const chunk-frame-samples 0x02) ; "Frame Samples (entire chunk)", IDNCT_LP_FRAME_CHUNK
+(def ^:const chunk-frame-first 0x03)   ; "Frame Samples (first fragment)", IDNCT_LP_FRAME_FF
+(def ^:const chunk-sequel 0xC0)        ; "Frame Samples (sequel fragment)", IDNCT_LP_FRAME_SF. 0xC0-0xFF are all
+                                       ; later fragments (no config; CCLF marks the last); 0xE0-0xFF are dynamic, off by default
+
+;; Stream §2.2, service modes
+(def ^:const mode-graphic-continuous 0x01) ; "Laser Projector Graphic (Continuous)"
+(def ^:const mode-graphic-discrete 0x02)   ; "Laser Projector Graphic (Discrete)"
+
+(def ^:private ^:const min-total-size 0x0008) ; Stream §2.1: Total Size is 0x0008-0xFF00
+(def ^:private ^:const max-total-size 0xFF00)
+(def ^:private ^:const tag-nop 0x4000)        ; Stream §3.4.5, IDNTAG_NOP: an octet that is ignored
+(def ^:private ^:const tag-precision 0x4010)  ; Stream §3.4.5, IDNTAG_PRECISION: one more octet for the descriptor before
+(def ^:private ^:const tag-intensity 0x5C10)  ; Stream §3.4.9: legacy intensity; 0 is fully blanked
+
+(def ^:private isp-colours
+  "The ISP-DB25 red, green and blue at 638, 532 and 460 nm (Stream §3.4.10,
+   §3.4.11), packet-idn.c's IDNTAG_COLOR_RED, _GREEN and _BLUE: the colours
+   points draws."
+  {0x527E :r
+   0x5214 :g
+   0x51CC :b})
+
+(def ^:private ^:const link-timeout-ns
+  "Hello §7.2: by default a link times out after 1 second without a packet,
+   which closes the connection and its channels."
+  1000000000)
+
+(def ^:private ^:const config-resend-us
+  "Stream §2.2: on unreliable connections the configuration SHALL be present
+   every 200 ms or 250 ms. The rule takes the larger, by the messages' own
+   timestamps."
+  250000)
+
+(def ^:private ^:const config-change-us
+  "Stream §2.2: configuration changes SHALL not be done faster than 100 ms
+   per channel."
+  100000)
+
+(defn- u8 ^long [^bytes b i] (bit-and (aget b (int i)) 0xFF))
+
+(defn- u16 ^long [^bytes b i] (bit-or (bit-shift-left (u8 b i) 8) (u8 b (inc (long i)))))
+
+(defn- u32 ^long [^bytes b i] (bit-or (bit-shift-left (u16 b i) 16) (u16 b (+ 2 (long i)))))
+
+(defn- wrap32 ^long [^long v] (bit-and v 0xFFFFFFFF))
+
+(defn- before?
+  "Is 32-bit timestamp a before b, wraps taken care of (Stream §2.1)?"
+  [a b]
+  (>= (wrap32 (- (long a) (long b))) 0x80000000))
+
+
+;; The tag array (Stream §3.4)
+
+(defn field-layout
+  "The sample a tag array describes (Stream §3.4): {:fields [{:field
+   :octets :colour? :prm} …]} with the fields in octet order, or {:abort tag}
+   for a tag of a category and subcategory the spec doesn't define, which a
+   decoder SHALL abort on (§3.4).
+
+   - Category 0 (§3.4.2, Void 0x000*): no octet; skips the PRM suffix words
+     after it.
+   - Category 1 (§3.4.3, §3.4.4): modifiers, no octet. After a Break
+     (0x100*) the octets belong to the next scan head: they are counted but
+     not drawn.
+   - Categories 4 and 5: one octet each (§3.4.5: every descriptor tag has
+     exactly one), plus one for each Precision tag directly after it. X, Y
+     (§3.4.7, parameter 0: the standard scanner), the hint (§3.4.6), the
+     colours (§3.4.8) and intensity (§3.4.9) are read; the rest is skipped.
+   - Categories 2, 3 and 6 to 15 (12 to 15 are dynamic and disabled by
+     default, §3.4.1) abort."
+  [tags]
+  (loop [[tag & more] tags
+         fields []
+         extendable? false
+         head 0]
+    (if (nil? tag)
+      {:fields fields}
+      (let [tag (long tag)
+            cat (bit-shift-right tag 12)
+            sub (bit-and (bit-shift-right tag 8) 0xF)
+            id (bit-and (bit-shift-right tag 4) 0xF)
+            prm (bit-and tag 0xF)
+            octet (fn [field & {:as more-keys}]
+                    (merge {:field (if (pos? head) :skip field) :octets 1}
+                           (when (zero? head) more-keys)))]
+        (cond
+          (and (= tag tag-precision) extendable?)
+          (recur more (update-in fields [(dec (count fields)) :octets] inc) true head)
+
+          (= cat 0)
+          (if (zero? sub)
+            (recur (drop prm more) fields false head)
+            {:abort tag})
+
+          (= cat 1)
+          (case sub
+            ;; Only ID 0 is a Break; other IDs are tags this version doesn't
+            ;; know, of a defined category, which a decoder may ignore (§3.4)
+            0 (recur more fields false (if (zero? id) (inc head) head))
+            1 (recur more fields false head)
+            {:abort tag})
+
+          (= cat 4)
+          (case sub
+            0 (recur more (conj fields (octet :skip)) (not= tag tag-nop) head)
+            1 (recur more (conj fields (octet :hint :prm prm)) false head)
+            2 (recur more (conj fields (octet (case [id prm] [0 0] :x [1 0] :y :skip))) true head)
+            {:abort tag})
+
+          (= cat 5)
+          (cond
+            (<= sub 3) (recur more (conj fields (octet (get isp-colours tag :colour) :colour? true)) true head)
+            (= sub 12) (recur more (conj fields (if (= tag tag-intensity)
+                                                  (octet :intensity)
+                                                  (octet :skip)))
+                              true head)
+            :else {:abort tag})
+
+          :else {:abort tag})))))
+
+(defn- sample-size ^long [{:keys [fields]}]
+  (reduce + 0 (map :octets fields)))
+
+(defn- read-value
+  "n octets at i, big-endian, as one left-aligned number (Stream §3.4.5): its
+   first octet signed when signed?."
+  ^long [^bytes b ^long i ^long n signed?]
+  (let [v (loop [k 0 v 0]
+            (if (< k n) (recur (inc k) (bit-or (bit-shift-left v 8) (u8 b (+ i k)))) v))
+        bits (* 8 n)]
+    (if (and signed? (bit-test v (dec bits))) (- v (bit-shift-left 1 bits)) v)))
+
+(defn- colour-shift
+  "Stream §3.4.6: a hint's CSCL bits (7-6) shift colours right by twice
+   their value."
+  ^long [hint]
+  (if hint (* 2 (bit-and (bit-shift-right (long hint) 6) 3)) 0))
+
+(defn- blanked?
+  "Is a sample dark whatever its colours: a format 1 hint with SHT clear
+   (Stream §3.4.6), or an intensity of 0 (§3.4.9)?"
+  [hint hint-format intensity]
+  (boolean (or (and hint (= 1 hint-format) (not (bit-test (long hint) 0)))
+               (and intensity (zero? (long intensity))))))
+
+(defn- decode-samples
+  "The samples in octets from..to of b, laid out as layout: {:samples [[x y
+   r g b] …] (raw values; a field the layout lacks is 0) :hints :intensities
+   (when the layout has them) :first-lit? :leftover (octets after the last
+   whole sample)}. The first sample is lit when one of its colours, any
+   wavelength, is after the hint's scale, and nothing blanks it (as points
+   draws it)."
+  [^bytes b ^long from ^long to layout]
+  (let [size (sample-size layout)
+        fields (:fields layout)
+        index {:x 0 :y 1 :r 2 :g 3 :b 4}
+        hint-format (some #(when (= :hint (:field %)) (:prm %)) fields)
+        hint? (some? hint-format)
+        intensity? (some #(= :intensity (:field %)) fields)
+        n (if (pos? size) (quot (- to from) size) 0)]
+    (loop [k 0 at from samples (transient []) hints (transient []) intensities (transient []) first-lit? false]
+      (if (< k n)
+        (let [[sample hint intensity colour-max]
+              (reduce (fn [[sample hint intensity colour-max at] {:keys [field octets colour?]}]
+                        (let [octets (long octets)
+                              at (long at)
+                              v (read-value b at octets (#{:x :y} field))]
+                          [(if-let [i (index field)] (assoc sample i v) sample)
+                           (if (= :hint field) v hint)
+                           (if (= :intensity field) v intensity)
+                           (if colour? (max (long colour-max) v) colour-max)
+                           (+ at octets)]))
+                      [[0 0 0 0 0] nil nil 0 at]
+                      fields)
+              lit? (and (pos? (bit-shift-right (long colour-max) (colour-shift hint)))
+                        (not (blanked? hint hint-format intensity)))]
+          (recur (inc k) (+ at size)
+                 (conj! samples sample)
+                 (if hint? (conj! hints hint) hints)
+                 (if intensity? (conj! intensities intensity) intensities)
+                 (if (zero? k) lit? first-lit?)))
+        (cond-> {:samples (persistent! samples)
+                 :first-lit? first-lit?
+                 :leftover (if (pos? size) (rem (- to from) size) (- to from))}
+          hint? (assoc :hints (persistent! hints))
+          intensity? (assoc :intensities (persistent! intensities)))))))
+
+(defn- depths
+  "{field bits} of the fields points reads."
+  [{:keys [fields]}]
+  (into {} (keep (fn [{:keys [field octets prm]}]
+                   (case field
+                     (:x :y :r :g :b :intensity) [field (* 8 (long octets))]
+                     :hint [:hint-format prm]
+                     nil)))
+        fields))
+
+
+;; One channel message (Stream §2), its structure only
+
+(defn- problem [rule fmt & args]
+  {:rule rule :detail (apply format fmt args)})
+
+(defn- parse-message
+  "The headers of channel message payload (the datagram after its Hello
+   header); {:malformed detail} when its sizes don't hold together (Hello
+   §6.1: such packets are discarded), {:content-id id} when it isn't a
+   channel message."
+  [^bytes payload]
+  (let [n (alength payload)]
+    (if (< n min-total-size)
+      {:malformed (str n " octets: a channel message has 8 at least (Stream §2.1)")}
+      (let [total-size (u16 payload 0)
+            cnl (u8 payload 2)
+            chunk-type (u8 payload 3)
+            ts (u32 payload 4)
+            sequel? (>= chunk-type chunk-sequel)
+            has-config? (and (not sequel?) (bit-test cnl 6))
+            scwc (when (and has-config? (>= n 12)) (u8 payload 8))
+            ;; Stream §2.2: without Routing, SCWC is ignored by consumers
+            routing? (and scwc (bit-test (u8 payload 9) 0))
+            data-at (if has-config? (+ 12 (if routing? (* 4 (long scwc)) 0)) 8)
+            chunk-header? (#{chunk-wave chunk-frame-samples chunk-frame-first} chunk-type)]
+        (cond
+          (not= total-size n)
+          {:malformed (format "total size %d, but %d octets after the Hello header (Hello §6.1)" total-size n)}
+
+          (> total-size max-total-size)
+          {:malformed (format "total size 0x%04X is over 0xFF00 (Stream §2.1)" total-size)}
+
+          ;; Stream §2: content IDs 0x0000-0x7FFF are other IDN standards'.
+          ;; The packet is fine; the message is one this service can't take
+          ;; (Hello §6.3.3: MVErr, an invalid content ID)
+          (not (bit-test cnl 7))
+          {:content-id (u16 payload 2)}
+
+          (and has-config? (nil? scwc))
+          {:malformed "the CCLF bit says a configuration follows, but the message ends (Stream §2.1)"}
+
+          (> data-at n)
+          {:malformed (format "SCWC %d: the tag array runs past the message's end (Stream §2.2)" scwc)}
+
+          (and chunk-header? (> (+ data-at 4) n))
+          {:malformed "the data chunk header runs past the message's end (Stream §6.1, §6.2)"}
+
+          :else
+          (cond-> {:channel-id (bit-and cnl 0x3F)
+                   :has-config? has-config?
+                   :chunk-type chunk-type
+                   :timestamp ts
+                   :data-from (if chunk-header? (+ data-at 4) data-at)
+                   :data-to n}
+            sequel? (assoc :last-fragment? (bit-test cnl 6))
+            has-config? (assoc :scwc scwc
+                               :cfl (u8 payload 9)
+                               :service-id (u8 payload 10)
+                               :service-mode (u8 payload 11)
+                               :tags (if routing? (mapv #(u16 payload (+ 12 (* 2 (long %)))) (range (* 2 (long scwc)))) []))
+            chunk-header? (assoc :chunk-flags (u8 payload data-at)
+                                 :duration-us (bit-or (bit-shift-left (u8 payload (+ data-at 1)) 16)
+                                                      (bit-shift-left (u8 payload (+ data-at 2)) 8)
+                                                      (u8 payload (+ data-at 3))))))))))
+
+
+;; A sender's connection and channels
+
+(defn- frame-problems
+  "Stream §6.2: a non-empty frame has at least 2 samples, a whole number of
+   them, and an invisible first one."
+  [{:keys [samples leftover first-lit?]} size]
+  (cond-> []
+    (pos? (long leftover))
+    (conj (problem :frame "%d octets after the last whole %d-octet sample (Stream §6.2)" leftover size))
+
+    (= 1 (count samples))
+    (conj (problem :frame "one sample: a frame has a start and an end point (Stream §6.2)"))
+
+    first-lit?
+    (conj (problem :frame "the first sample is lit: it SHALL be invisible (Stream §6.2)"))))
+
+(defn- frame
+  "msg with the frame in octets from..to of b decoded by the channel's
+   layout, its problems and events added."
+  [msg ^bytes b from to {:keys [layout]}]
+  (let [decoded (decode-samples b from to layout)
+        size (sample-size layout)
+        found (frame-problems decoded size)]
+    (cond-> (-> msg
+                (merge (dissoc decoded :leftover :first-lit?))
+                (assoc :frame? true :depths (depths layout))
+                (update :problems into found))
+      (pos? (long (:leftover decoded))) (update :pipeline conj :pvl-err)
+      (= 1 (count (:samples decoded))) (update :pipeline conj :mcl-err))))
+
+(defn- chunk-checks
+  "Problems with a wave or frame chunk's flags, mode and SCM on channel c,
+   and whether it is accepted."
+  [{:keys [chunk-type chunk-flags]} c]
+  (let [frame-chunk? (not= chunk-type chunk-wave)
+        ;; Stream §6.2 00 SCM 000 Once (frames), §6.1 00 SCM 0000 (waves)
+        reserved (if frame-chunk? 0xCE 0xCF)
+        scm (bit-and (bit-shift-right (long chunk-flags) 4) 3)
+        mode-ok? (= (:service-mode c) (if frame-chunk? mode-graphic-discrete mode-graphic-continuous))]
+    (if (zero? (long (:service-mode c 0)))
+      ;; Stream §2.2: in Void mode, consumers ignore passed data chunks
+      {:problems [] :pipeline #{} :accept? false}
+     (cond-> {:problems [] :pipeline #{} :accept? true}
+      (not (zero? (bit-and (long chunk-flags) reserved)))
+      (update :problems conj (problem :unused-bits "chunk flags 0x%02X: reserved bits set (Stream §%s)"
+                                      chunk-flags (if frame-chunk? "6.2" "6.1")))
+
+      (not mode-ok?)
+      (-> (update :problems conj (problem :chunk-type "chunk type 0x%02X on a channel in service mode 0x%02X (Stream §3.2, §3.3)"
+                                          chunk-type (:service-mode c)))
+          (update :pipeline conj :ckt-err)
+          (assoc :accept? false))
+
+      (not= scm (:sdm c))
+      (-> (update :problems conj (problem :scm "SCM %d, but the configuration's SDM is %d: the channel is voided (Stream §6.7)"
+                                          scm (:sdm c)))
+          (update :pipeline conj :dcm-err)
+          (assoc :accept? false :void? true))))))
+
+(defn- route
+  "Channel c after a routed configuration in msg, with the problems and
+   events it brings."
+  [c {:keys [cfl service-id service-mode tags timestamp]}]
+  (let [layout (field-layout tags)
+        sdm (bit-and (bit-shift-right (long cfl) 4) 3)
+        config [service-id service-mode tags sdm]
+        changed? (and (:open? c) (not= config (:config c)))
+        fresh? (or (not (:open? c)) changed?)
+        ;; Hello §6.3.3 CnlRted: routed to a new service or service mode
+        rerouted? (or (not (:open? c)) (not= [service-id service-mode] (take 2 (:config c))))
+        graphic? (#{mode-graphic-continuous mode-graphic-discrete} service-mode)
+        names (set (map :field (:fields layout)))
+        mandatory? (and (names :x) (names :y) (some :colour? (:fields layout)))
+        found (cond-> []
+                (:abort layout)
+                (conj (problem :config "tag 0x%04X is of a category the spec doesn't define: decoding SHALL abort (Stream §3.4)"
+                               (:abort layout)))
+
+                (and graphic? (not (:abort layout)) (not mandatory?))
+                (conj (problem :config "the tags lack X, Y or a colour, which are mandatory (Stream §3.4)"))
+
+                (zero? (long service-mode))
+                (conj (problem :config "routed to service mode Void, which SHALL be avoided (Stream §2.2)"))
+
+                (and service-mode (not graphic?) (pos? (long service-mode)))
+                (conj (problem :config "service mode 0x%02X: this mock is a laser graphic service (Stream §2.2)"
+                               service-mode))
+
+                (and changed? (:changed-ts c)
+                     (not (before? timestamp (:changed-ts c)))
+                     (< (wrap32 (- (long timestamp) (long (:changed-ts c)))) config-change-us))
+                (conj (problem :config "the configuration changed %d ms after the last change: not faster than 100 ms (Stream §2.2)"
+                               (quot (wrap32 (- (long timestamp) (long (:changed-ts c)))) 1000))))
+        usable? (and graphic? (not (:abort layout)) mandatory?)]
+    {:channel (cond-> (assoc c :open? true :config config :service-id service-id :service-mode service-mode
+                             :sdm sdm :config-ts timestamp
+                             :layout (when usable? layout))
+                fresh? (assoc :changed-ts timestamp)
+                changed? (dissoc :pending))
+     :problems (cond-> found
+                 (and changed? (:pending c))
+                 (conj (problem :fragments "the configuration changed before the fragmented frame ended (Stream §2.1)")))
+     :pipeline (cond-> #{}
+                 rerouted? (conj :cnl-rted)
+                 (and changed? (:pending c)) (conj :frg-err)
+                 (seq found) (conj :cfg-err)
+                 (and service-mode (not graphic?)) (conj :sm-err))}))
+
+(defn- process-message
+  "Message m (parse-message) on sender connection s: [msg s']."
+  [msg m s]
+  (let [{:keys [channel-id has-config? chunk-type timestamp cfl scwc service-id service-mode]} m
+        sequel? (>= (long chunk-type) chunk-sequel)
+        routing? (and has-config? (bit-test cfl 0))
+        close? (and has-config? (bit-test cfl 1))
+        c0 (get-in s [:channels channel-id] {})
+        config-problems (when has-config?
+                          (cond-> []
+                            (not (zero? (bit-and (long cfl) 0xCC)))
+                            (conj (problem :unused-bits "CFL 0x%02X: reserved bits set (Stream §2.2)" cfl))
+
+                            (and (not routing?) (not (zero? (bit-and (long cfl) 0x30))))
+                            (conj (problem :unused-bits "CFL 0x%02X: SDM set without Routing (Stream §2.2)" cfl))
+
+                            (and (not routing?) (not (zero? (bit-or (long scwc) (long service-id) (long service-mode)))))
+                            (conj (problem :unused-bits "SCWC, service ID or mode set without Routing (Stream §2.2)"))))
+        {c :channel route-problems :problems route-events :pipeline}
+        (if routing? (route c0 m) {:channel c0 :problems [] :pipeline #{}})
+        ts-back? (and (not sequel?) (:last-ts s) (before? timestamp (:last-ts s)))
+        ts-problems (when ts-back?
+                      [(problem :timestamps "timestamp %d after %d: they increase monotonically on a connection (Hello §6, Stream §2.1)"
+                                timestamp (:last-ts s))])
+        void-chunk? (= chunk-type chunk-void)
+        gap-problems (when (and (not sequel?) (not void-chunk?) (not routing?) (:open? c) (:config-ts c)
+                                (not (before? timestamp (:config-ts c)))
+                                (> (wrap32 (- (long timestamp) (long (:config-ts c)))) config-resend-us))
+                       [(problem :config "%d ms after the last configuration: it is resent every 200 or 250 ms (Stream §2.2)"
+                                 (quot (wrap32 (- (long timestamp) (long (:config-ts c)))) 1000))])
+        ;; Hello §6.3.3 CCErr: any message but a void one, on a channel not routed
+        closed-channel? (and (not void-chunk?) (not (:open? c)))
+        msg (-> msg
+                (merge (select-keys m [:channel-id :has-config? :chunk-type :timestamp :duration-us]))
+                (cond-> has-config? (assoc :service-id service-id :service-mode service-mode
+                                           :tags (:tags m) :close? close?)
+                  (:chunk-flags m) (assoc :once? (and (not= chunk-type chunk-wave) (bit-test (:chunk-flags m) 0)))
+                  sequel? (assoc :last-fragment? (:last-fragment? m))
+                  (:open? c) (assoc :routed-service (:service-id c)))
+                (update :problems into (concat config-problems route-problems ts-problems gap-problems))
+                (update :pipeline into route-events)
+                (cond-> ts-back? (update :input conj :bp-err))
+                (cond-> closed-channel?
+                  (-> (update :problems conj (problem :config "a message on channel %d, which isn't open: Routing opens a channel (Stream §2.2, Hello §6.3.3 CCErr)"
+                                                      channel-id))
+                      (update :input conj :cc-err))))
+        {:keys [bytes]} msg
+        ^bytes b bytes
+        [msg c]
+        (cond
+          (or void-chunk? closed-channel?) [msg c]
+
+          (#{chunk-wave chunk-frame-samples chunk-frame-first} chunk-type)
+          (let [{:keys [problems pipeline accept? void?]} (chunk-checks m c)
+                msg (-> msg (update :problems into problems) (update :pipeline into pipeline))
+                c (cond-> c void? (assoc :open? false :layout nil :pending nil))]
+            (cond
+              (not accept?) [msg c]
+              (nil? (:layout c)) [(-> msg
+                                      (update :problems conj (problem :config "data, but no usable configuration describes it (Stream §3.4)"))
+                                      (update :pipeline conj :cfg-err))
+                                  c]
+              (= chunk-type chunk-wave) [msg c]
+              (= chunk-type chunk-frame-samples)
+              [(cond-> (frame msg b (:data-from m) (:data-to m) c)
+                 (:pending c)
+                 (-> (update :problems conj (problem :fragments "a whole frame before the fragmented one ended (Stream §2.1)"))
+                     (update :pipeline conj :frg-err)))
+               (dissoc c :pending)]
+              :else [(cond-> msg
+                       (:pending c)
+                       (-> (update :problems conj (problem :fragments "a first fragment before the last one's frame ended (Stream §2.1)"))
+                           (update :pipeline conj :frg-err)))
+                     (assoc c :pending {:first-ts timestamp :next 1 :duration-us (:duration-us m)
+                                        :parts [(java.util.Arrays/copyOfRange b (int (:data-from m)) (int (:data-to m)))]})]))
+
+          (= chunk-type chunk-sequel)
+          (let [{:keys [pending]} c
+                expected (when pending (wrap32 (+ (long (:first-ts pending)) (long (:next pending)))))]
+            (cond
+              (nil? pending)
+              [(-> msg (update :problems conj (problem :fragments "a sequel fragment with no first fragment (Stream §2.1)"))
+                   (update :pipeline conj :frg-err))
+               c]
+
+              (not= timestamp expected)
+              [(-> msg (update :problems conj (problem :fragments "sequel timestamp %d, but the first fragment's plus its number is %d (Stream §2.1)"
+                                                       timestamp expected))
+                   (update :pipeline conj :frg-err))
+               (dissoc c :pending)]
+
+              :else
+              (let [part (java.util.Arrays/copyOfRange b (int (:data-from m)) (int (:data-to m)))
+                    parts (conj (:parts pending) part)]
+                (if (:last-fragment? m)
+                  (let [whole (byte-array (reduce + (map #(alength ^bytes %) parts)))]
+                    (reduce (fn [^long at ^bytes p] (System/arraycopy p 0 whole at (alength p)) (+ at (alength p))) 0 parts)
+                    [(-> (frame msg whole 0 (alength whole) c)
+                         (assoc :fragments (count parts) :duration-us (:duration-us pending)
+                                :timestamp (:first-ts pending)))
+                     (dissoc c :pending)])
+                  [msg (assoc c :pending (assoc pending :next (inc (long (:next pending))) :parts parts))]))))
+
+          :else
+          [(cond-> msg
+             (:open? c) (-> (update :problems conj (problem :chunk-type "chunk type 0x%02X: not one a laser graphic service accepts (Stream §2.1, §3.2, §3.3)" chunk-type))
+                            (update :pipeline conj :ckt-err)))
+           c])
+        s (cond-> (assoc-in s [:channels channel-id] c)
+            (not sequel?) (assoc :last-ts timestamp))]
+    (if close?
+      [(update msg :closed-channels (fnil conj []) channel-id) (update s :channels dissoc channel-id)]
+      [msg s])))
+
+
+;; Acknowledgements (Hello §6.3.3)
+
+(def ^:private input-bits
+  {:cc-err 13 :bp-err 11 :mv-err 8 :seq-type-1 4 :seq-type-2 5 :seq-type-3 6 :new 0})
+
+(def ^:private pipeline-bits
+  {:pvl-err 13 :mcl-err 11 :dcm-err 9 :ckt-err 8 :cfg-err 7 :frg-err 6 :sm-err 4 :cnl-clsd 1 :cnl-rted 0})
+
+(defn- flags-of [bits events]
+  (reduce (fn [acc e] (if-let [b (bits e)] (bit-or acc (bit-shift-left 1 (long b))) acc)) 0 events))
+
+(defn- ack
+  "The acknowledgement fields for msg, with the events since the last one
+   (Hello §6.3.3): result, input event flags, pipeline event flags of the
+   message's channel, and the status flags."
+  [msg input-events pipeline-events open-channels?]
+  {:result (cond (:malformed? msg) 0xEE (:empty-close? msg) 0xEB :else 0x00)
+   :input-flags (flags-of input-bits input-events)
+   :pipeline-flags (flags-of pipeline-bits pipeline-events)
+   :status-flags (if open-channels? 0x01 0x00)})
+
+
+;; Datagrams
+
+(defn- sequence-check
+  "Hello §2.1, §6: +1 per packet on a connection, wrapping at 16 bits; the
+   first packet's number is arbitrary. {:problems :events :duplicate?
+   :ahead?}: ahead? when sq is the next number or later, so the connection
+   keeps the highest number seen and a late packet isn't taken for lost ones
+   (§6.3.3 SeqErr types: 1 not +1, 2 a duplicate, 3 missing numbers)."
+  [s sq]
+  (if-let [last-seq (:seq s)]
+    (let [expected (bit-and (inc (long last-seq)) 0xFFFF)
+          dup? (= sq last-seq)
+          ahead? (< (bit-and (- (long sq) expected) 0xFFFF) 0x8000)]
+      (if (= sq expected)
+        {:ahead? true}
+        {:problems [(problem :sequence "%d, expected %d%s (Hello §6)" sq expected
+                             (cond dup? ": a duplicate, discarded" ahead? ": packets missing" :else ": late"))]
+         :events (cond dup? #{:seq-type-1 :seq-type-2}
+                       ahead? #{:seq-type-1 :seq-type-3}
+                       :else #{:seq-type-1})
+         :duplicate? dup?
+         :ahead? (and ahead? (not dup?))}))
+    {:ahead? true}))
+
+(def ^:private hello-requests
+  "Hello §2.1's requests a server answers outside IDN-RT: ping, client
+   group, scan, service map, and the parameter requests."
+  #{0x08 0x0C 0x10 0x12 0x20 0x22 0x28})
+
+(defn decode-step
+  "Read one datagram {:port :ns :bytes} (and :address when the receiver knows
+   it) given state, from {} on. Returns [msg state'].
+
+   A sender is [address port], or its port without an address: each is one
+   connection (Hello §7.1). msg has :cmd and :seq, :problems (the rules it
+   breaks, see check), and for a channel message its headers; a frame
+   (single or reassembled from fragments) has :frame? and its :samples.
+   :closed-channels are those a close shut; :ack the acknowledgement to
+   send for a 0x41 or 0x45 (Hello §6.3)."
+  [state {:keys [address port ns ^bytes bytes] :as d}]
+  (let [n (alength bytes)
+        sender (if address [address port] port)
+        base (assoc (dissoc d :bytes) :cmd nil :seq nil :problems [] :input #{} :pipeline #{})]
+    (if (< n 4)
+      [(-> base (update :problems conj (problem :hello-header "%d octets: an IDN-Hello packet has 4 at least, smaller ones are discarded (Hello §2.1)" n))
+           (assoc :discarded? true))
+       state]
+      (let [cmd (u8 bytes 0)
+            flags (u8 bytes 1)
+            sq (u16 bytes 2)
+            payload (java.util.Arrays/copyOfRange bytes 4 n)
+            base (assoc base :cmd cmd :seq sq)
+            base (cond-> base
+                   (not (zero? (bit-and flags 0xF0)))
+                   (update :problems conj (problem :unused-bits "Hello flags 0x%02X: bits 7-4 are 0000 (Hello §2.1)" flags)))
+            s0 (get-in state [:senders sender])
+            timed-out? (and s0 ns (:last-ns s0) (> (- (long ns) (long (:last-ns s0))) link-timeout-ns))
+            s (when-not timed-out? s0)
+            rt? (or (message-cmds cmd) (= cmd cmd-abort))]
+        (cond
+          (= cmd cmd-void) [base state]
+
+          ;; Received when the receiver doesn't answer Hello requests itself
+          (hello-requests cmd) [(assoc base :hello-request? true) state]
+
+          (not rt?)
+          [(update base :problems conj
+                   (if (= cmd cmd-ack)
+                     (problem :hello-header "command 0x47 is the acknowledgement a server sends (Hello §6.3.3), not a request")
+                     (problem :hello-header "command 0x%02X: not an IDN-RT command (Hello §2.1)" cmd)))
+           state]
+
+          :else
+          (let [{seq-found :problems seq-events :events :keys [duplicate? ahead?]} (sequence-check s sq)
+                base (-> base
+                         (update :problems into seq-found)
+                         (update :input into seq-events)
+                         (cond-> timed-out? (assoc :closed-channels (vec (keys (:channels s0))) :timed-out? true)))
+                parsed (when (and (message-cmds cmd) (pos? (alength payload))) (parse-message payload))
+                [msg s']
+                (cond
+                  ;; Hello §6: the server SHOULD discard duplicates
+                  duplicate?
+                  [(assoc base :duplicate? true) s]
+
+                  (= cmd cmd-abort)
+                  [(cond-> (update base :closed-channels (fnil into []) (keys (:channels s)))
+                     (pos? (alength payload))
+                     (update :problems conj (problem :hello-header "an abort has no payload, this one %d octets (Hello §6.2.3)" (alength payload))))
+                   s]
+
+                  (and (nil? parsed) (#{cmd-close cmd-close-ack} cmd) (nil? s))
+                  [(-> base (update :problems conj (problem :hello-header "an empty close without a connection (Hello §6.2.2)"))
+                       (assoc :empty-close? true))
+                   nil]
+
+                  (nil? parsed) [base (or s {})]
+
+                  (:malformed parsed)
+                  [(-> base (update :problems conj {:rule :message-size :detail (:malformed parsed)})
+                       (assoc :malformed? true))
+                   ;; Hello §6.1: discarded, and it opens no connection
+                   s]
+
+                  (:content-id parsed)
+                  [(-> base
+                       (update :problems conj (problem :content-id "content ID 0x%04X: not a channel message (CNL bit 7 clear, Stream §2, §2.1)"
+                                                       (:content-id parsed)))
+                       (update :input conj :mv-err))
+                   (or s {})]
+
+                  :else
+                  (process-message (assoc base :bytes payload) parsed (or s {})))
+                msg (dissoc msg :bytes)
+                new? (and s' (nil? s))
+                msg (cond-> msg new? (-> (assoc :new-connection? true) (update :input conj :new)))
+                s' (when s' (assoc s' :seq (if (or ahead? (nil? (:seq s'))) sq (:seq s'))
+                                   :last-ns ns
+                                   :input (into (:input s' #{}) (:input msg))))
+                channel (:channel-id msg)
+                pipeline (into (get-in s' [:pipeline channel] #{}) (:pipeline msg))
+                s' (if (and s' channel) (assoc-in s' [:pipeline channel] pipeline) s')
+                ;; Hello §6.1: a malformed packet doesn't reach the session
+                closing? (and (closing-cmds cmd) (not (:malformed? msg)) (not duplicate?))
+                msg (cond-> msg
+                      (and closing? s') (update :closed-channels (fnil into []) (keys (:channels s')))
+                      (ack-cmds cmd)
+                      (assoc :ack (ack msg (:input s' #{})
+                                       (cond-> pipeline
+                                         (and channel (or closing? (not (get-in s' [:channels channel :open?]))))
+                                         (conj :cnl-clsd))
+                                       (and (not closing?) (some :open? (vals (:channels s')))))))
+                s' (when s'
+                     (cond-> s'
+                       (ack-cmds cmd) (-> (assoc :input #{}) (update :pipeline dissoc channel))))]
+            [(update msg :closed-channels #(some-> % distinct vec))
+             (if (or closing? (nil? s'))
+               (update state :senders dissoc sender)
+               (assoc-in state [:senders sender] s'))]))))))
+
+(defn expire
+  "state with the senders that sent nothing for the link timeout (Hello
+   §7.2, 1 s) before now-ns dropped, and those senders: [state' senders]."
+  [state now-ns]
+  (let [gone (keep (fn [[sender s]] (when (> (- (long now-ns) (long (or (:last-ns s) 0))) link-timeout-ns) sender))
+                   (:senders state))]
+    [(update state :senders #(apply dissoc % gone)) (vec gone)]))
+
+(defn decode-all
+  "Decode recorded datagrams in arrival order (see decode-step)."
+  [datagrams]
+  (first
+   (reduce (fn [[acc state] d]
+             (let [[msg state] (decode-step state d)]
+               [(conj acc msg) state]))
+           [[] {}]
+           datagrams)))
+
+(defn check
+  "What in datagrams ({:address :port :ns :bytes}, in arrival order) breaks
+   the IDN-RT and IDN-Stream rules: [{:rule :address :port :seq :detail} …],
+   empty when nothing does.
+   - :hello-header: 4 octets at least, an IDN-RT command, an abort without
+     payload, an empty close only on a connection (Hello §2.1, §6.2)
+   - :sequence: +1 per packet on a connection, wrapping at 16 bits; a close,
+     an abort or the 1 s link timeout ends the connection (Hello §2.1, §6, §7.2)
+   - :message-size: total size = the packet minus its header, in
+     0x0008-0xFF00, headers that fit (Hello §6.1, Stream §2.1)
+   - :content-id: CNL bit 7 set, a channel message (Stream §2, §2.1)
+   - :timestamps: never decrease on a connection, wrapping at 32 bits, sequel
+     fragments left out (Hello §6, Stream §2.1)
+   - :config: a channel is opened by a routed configuration before it gets
+     data (void chunks aside); then one comes at most 250 ms after the last
+     (by the messages' timestamps: the rule for unreliable connections, as
+     UDP is), changes no faster than every 100 ms, and its tags are defined
+     and include X, Y and a colour (Stream §2.2, §3.4)
+   - :scm: a chunk's SCM matches the configuration's SDM (Stream §6.7)
+   - :chunk-type: frames on a discrete channel, waves on a continuous one
+     (Stream §3.2, §3.3)
+   - :fragments: a first fragment, then sequels timestamped first + 1, 2, …,
+     the last with CCLF set (Stream §2.1)
+   - :frame: a non-empty frame has 2 samples at least, a whole number of
+     them, and an invisible first one (Stream §6.2). Wave chunks aren't
+     checked yet (§6.1: 20 samples at least, timestamps continuous)
+   - :unused-bits: the upper Hello flags, the reserved CFL and chunk flag
+     bits, and SDM, SCWC, service ID and mode without Routing are zero
+     (Hello §2.1, Stream §2.2, §6.1, §6.2)
+   :skip leaves out the rules a test breaks on purpose."
+  [datagrams & {:keys [skip]}]
+  (let [skip (set skip)]
+    (into []
+          (comp (mapcat (fn [{:keys [address port seq problems]}]
+                          (map #(cond-> (assoc % :port port :seq seq) address (assoc :address address))
+                               problems)))
+                (remove (comp skip :rule)))
+          (decode-all datagrams))))
+
+
+;; LaserPoints
+
+(defn- unit-signed ^double [^long v ^long bits]
+  (Math/max -1.0 (Math/min 1.0 (/ (double v) (double (dec (bit-shift-left 1 (dec bits))))))))
+
+(defn- unit-unsigned ^double [^long v ^long bits]
+  (/ (double v) (double (dec (bit-shift-left 1 bits)))))
+
+(defn points
+  "A frame message's samples as LaserPoints [x y r g b]: x and y in -1..1,
+   colours in 0..1. nil when it has no samples.
+
+   Stream §3.4.7: X and Y are left-aligned signed numbers, the most negative
+   -10 V, the most positive +10 V; they are scaled by 127 (8 bits) or 32767
+   (16 bits) and -128 or -32768 clamped to -1. Colours are unsigned, the most
+   positive full output (§3.4.8). A hint (§3.4.6) divides colours by 4 to the
+   power of its CSCL bits, and in format 1 a clear SHT bit closes the
+   shutter; an intensity of 0 blanks the beam (§3.4.9). Colours other than
+   the ISP-DB25 red, green and blue aren't drawn."
+  [{:keys [samples depths hints intensities]}]
+  (when samples
+    (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} depths]
+      (into []
+            (map-indexed
+             (fn [i [x y r g b]]
+               (let [hint (when hints (nth hints i))
+                     shift (colour-shift hint)
+                     dark? (blanked? hint hint-format (when intensities (nth intensities i)))
+                     colour (fn [v bits] (if dark? 0.0 (unit-unsigned (bit-shift-right (long v) shift) bits)))]
+                 [(unit-signed x xb) (unit-signed y yb) (colour r rb) (colour g gb) (colour b bb)])))
+            samples))))

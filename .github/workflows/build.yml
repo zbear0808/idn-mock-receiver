@@ -1,0 +1,149 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '25'
+
+jobs:
+  # A standalone JAR per platform (JavaFX is platform-specific), and from it
+  # a self-contained app with its own Java runtime (jpackage app-image)
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            platform: win
+            app-name: IDNMockReceiver
+          - os: macos-latest
+            label: macos-arm64
+            platform: mac-arm
+            app-name: IDN Mock Receiver
+          - os: macos-15-intel
+            label: macos-x64
+            platform: mac
+            app-name: IDN Mock Receiver
+          - os: ubuntu-latest
+            label: linux-x64
+            platform: linux
+            app-name: idn-mock-receiver
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: DeLaGuardo/setup-clojure@6d46099eae24853c33c0482f2bb54edf4f1a4c74 # 13.7.0
+        with:
+          cli: '1.12.4.1582'
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: ${{ runner.os }}-${{ matrix.platform }}-clojure-${{ hashFiles('**/deps.edn') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.platform }}-clojure-
+
+      - name: Version
+        run: echo "APP_VERSION=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
+
+      - name: Build the JAR
+        run: clojure -T:build uber :platform :${{ matrix.platform }}
+
+      - name: Smoke-test the JAR
+        run: java -jar target/idn-mock-receiver-${APP_VERSION}-standalone.jar --help
+
+      - name: Package the app (jpackage)
+        run: |
+          rm -rf jpackage-input dist
+          mkdir jpackage-input
+          cp target/idn-mock-receiver-${APP_VERSION}-standalone.jar jpackage-input/
+          ARGS=(
+            --type app-image
+            --input jpackage-input
+            --name "${{ matrix.app-name }}"
+            --main-jar "idn-mock-receiver-${APP_VERSION}-standalone.jar"
+            --main-class idn_mock.main
+            --dest dist
+            --app-version "$APP_VERSION"
+            --vendor "IDN Mock Receiver"
+            --description "A mock IDN laser DAC with a viewer"
+            --java-options "-Djavafx.enablePreview=true"
+            --java-options "-Djavafx.suppressPreviewWarning=true"
+            --java-options "--enable-native-access=ALL-UNNAMED"
+          )
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            ARGS+=(--mac-package-identifier io.github.zbear0808.idnmock)
+          fi
+          jpackage "${ARGS[@]}"
+          ls -la dist
+
+      - name: Smoke-test the app
+        run: |
+          case "$RUNNER_OS" in
+            macOS)   "dist/${{ matrix.app-name }}.app/Contents/MacOS/${{ matrix.app-name }}" --help ;;
+            Windows) "dist/${{ matrix.app-name }}/${{ matrix.app-name }}.exe" --help ;;
+            Linux)   "dist/${{ matrix.app-name }}/bin/${{ matrix.app-name }}" --help ;;
+          esac
+
+      - name: Archive
+        run: |
+          mkdir -p out
+          cp target/idn-mock-receiver-${APP_VERSION}-standalone.jar \
+             "out/idn-mock-receiver-${APP_VERSION}-${{ matrix.label }}.jar"
+          case "$RUNNER_OS" in
+            macOS)   ditto -c -k --keepParent "dist/${{ matrix.app-name }}.app" \
+                       "out/idn-mock-receiver-${APP_VERSION}-${{ matrix.label }}.zip" ;;
+            Windows) (cd dist && 7z a -tzip "../out/idn-mock-receiver-${APP_VERSION}-${{ matrix.label }}.zip" "${{ matrix.app-name }}") ;;
+            Linux)   tar -C dist -czf "out/idn-mock-receiver-${APP_VERSION}-${{ matrix.label }}.tar.gz" "${{ matrix.app-name }}" ;;
+          esac
+          ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: idn-mock-receiver-${{ matrix.label }}
+          path: out/*
+          retention-days: 14
+
+  # On a v* tag: a GitHub release with every platform's JAR and app
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh artifacts
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

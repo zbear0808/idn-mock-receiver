@@ -1,0 +1,63 @@
+{:paths ["src" "resources"]
+
+ :deps {org.clojure/clojure {:mvn/version "1.12.4"}
+        cljfx/cljfx {:mvn/version "1.10.6"}}
+
+ :aliases
+ {;; JavaFX for the viewer. Always add one: cljfx's POM lists JavaFX only in
+  ;; Maven profiles, which tools.deps ignores. Same version as laser-show.
+  :mac {:extra-deps {org.openjfx/javafx-base$mac {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-controls$mac {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-graphics$mac {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-swing$mac {:mvn/version "28-ea+11"}}}
+  :mac-arm {:extra-deps {org.openjfx/javafx-base$mac-aarch64 {:mvn/version "28-ea+11"}
+                         org.openjfx/javafx-controls$mac-aarch64 {:mvn/version "28-ea+11"}
+                         org.openjfx/javafx-graphics$mac-aarch64 {:mvn/version "28-ea+11"}
+                         org.openjfx/javafx-swing$mac-aarch64 {:mvn/version "28-ea+11"}}}
+  :win {:extra-deps {org.openjfx/javafx-base$win {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-controls$win {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-graphics$win {:mvn/version "28-ea+11"}
+                     org.openjfx/javafx-swing$win {:mvn/version "28-ea+11"}}}
+  :linux {:extra-deps {org.openjfx/javafx-base$linux {:mvn/version "28-ea+11"}
+                       org.openjfx/javafx-controls$linux {:mvn/version "28-ea+11"}
+                       org.openjfx/javafx-graphics$linux {:mvn/version "28-ea+11"}
+                       org.openjfx/javafx-swing$linux {:mvn/version "28-ea+11"}}}
+
+  ;; clj -M:<platform>:run [--port 7255] [--host 0.0.0.0] [--name Mock] [--headless]
+  :run {:jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                   "--enable-native-access=ALL-UNNAMED"]
+        :main-opts ["-m" "idn-mock.main"]}
+
+  :dev {:extra-paths ["dev"]}
+
+  ;; The viewer, headless, fed by laser-show's driver, saved as a PNG:
+  ;; clj -M:<platform>:test:interop:dev:snapshot out.png
+  :snapshot {:main-opts ["-m" "snapshot"]}
+
+  :test {:extra-paths ["test"]
+         :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+         :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                    "--enable-native-access=ALL-UNNAMED"
+                    "-Dglass.platform=headless" "-Dprism.order=sw" "-Djava.awt.headless=true"]
+         :main-opts ["-m" "cognitect.test-runner" "-d" "test"]}
+
+  ;; The real sender and discovery client: laser-show's encoder streams to the
+  ;; mock, and its Scan finds it. Needs the checkout next to this one:
+  ;; clj -M:<platform>:test:interop
+  :interop {:extra-paths ["interop"]
+            :extra-deps {laser-show/laser-show {:local/root "../laser-idn-project"}}
+            :main-opts ["-m" "cognitect.test-runner" "-d" "interop" "-e" ":laser-show-finding"]}
+
+  ;; What the mock finds wrong in laser-show, failing until laser-show is
+  ;; fixed: clj -M:<platform>:test:interop:findings
+  :findings {:main-opts ["-m" "cognitect.test-runner" "-d" "interop" "-i" ":laser-show-finding"]}
+
+  :kondo {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.10.26"}}
+          :main-opts ["-m" "clj-kondo.main"]}
+
+  ;; clj -T:build uber :platform :<platform>
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}}
+          :ns-default build}}
+
+ ;; laser-show's svglib comes from jitpack, so :interop needs it
+ :mvn/repos {"jitpack" {:url "https://jitpack.io"}}}

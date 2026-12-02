@@ -1,0 +1,10 @@
+.cpcache/
+.clj-kondo/.cache/
+.lsp/
+.nrepl-port
+target/
+.DS_Store
+*.png
+dist/
+jpackage-input/
+out/
