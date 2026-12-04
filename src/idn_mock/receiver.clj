@@ -191,6 +191,16 @@
   [rx & opts]
   (filterv :frame? (apply messages rx opts)))
 
+(defn senders
+  "Source ports that sent a frame. Same options as messages."
+  [rx & opts]
+  (set (map :port (apply frames rx opts))))
+
+(defn ms-ago
+  "System/nanoTime of ms milliseconds ago, for :since-ns."
+  [ms]
+  (- (System/nanoTime) (* (long ms) 1000000)))
+
 (defn violations
   "wire/check on every datagram in :received (same options)."
   [rx & opts]

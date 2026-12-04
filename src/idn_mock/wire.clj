@@ -436,11 +436,14 @@
                       [(problem :timestamps "timestamp %d after %d: they increase monotonically on a connection (Hello §6, Stream §2.1)"
                                 timestamp (:last-ts s))])
         void-chunk? (= chunk-type chunk-void)
-        gap-problems (when (and (not sequel?) (not void-chunk?) (not routing?) (:open? c) (:config-ts c)
-                                (not (before? timestamp (:config-ts c)))
-                                (> (wrap32 (- (long timestamp) (long (:config-ts c)))) config-resend-us))
-                       [(problem :config "%d ms after the last configuration: it is resent every 200 or 250 ms (Stream §2.2)"
-                                 (quot (wrap32 (- (long timestamp) (long (:config-ts c)))) 1000))])
+        ;; Stream §2.2 counts from one configuration to the next, so a late
+        ;; one breaks the rule too; the message that closes the channel
+        ;; needs none
+        gap-problems (when (and (not sequel?) (not void-chunk?) (not close?) (:open? c0) (:config-ts c0)
+                                (not (before? timestamp (:config-ts c0)))
+                                (> (wrap32 (- (long timestamp) (long (:config-ts c0)))) config-resend-us))
+                       [(problem :config "%d µs after the last configuration: it is present every 200 or 250 ms (Stream §2.2)"
+                                 (wrap32 (- (long timestamp) (long (:config-ts c0)))))])
         ;; Hello §6.3.3 CCErr: any message but a void one, on a channel not routed
         closed-channel? (and (not void-chunk?) (not (:open? c)))
         msg (-> msg
@@ -583,7 +586,8 @@
 
    A sender is [address port], or its port without an address: each is one
    connection (Hello §7.1). msg has :cmd and :seq, :problems (the rules it
-   breaks, see check), and for a channel message its headers; a frame
+   breaks, see check), and for a channel message its headers (any other
+   command keeps its :payload, nil when empty); a frame
    (single or reassembled from fragments) has :frame? and its :samples.
    :closed-channels are those a close shut; :ack the acknowledgement to
    send for a 0x41 or 0x45 (Hello §6.3)."
@@ -599,7 +603,11 @@
             flags (u8 bytes 1)
             sq (u16 bytes 2)
             payload (java.util.Arrays/copyOfRange bytes 4 n)
-            base (assoc base :cmd cmd :seq sq)
+            ;; A command that carries no channel message keeps its payload,
+            ;; nil when it has none
+            base (cond-> (assoc base :cmd cmd :seq sq)
+                   (not (#{cmd-channel-message cmd-channel-message-ack} cmd))
+                   (assoc :payload (when (pos? (alength payload)) payload)))
             base (cond-> base
                    (not (zero? (bit-and flags 0xF0)))
                    (update :problems conj (problem :unused-bits "Hello flags 0x%02X: bits 7-4 are 0000 (Hello §2.1)" flags)))
@@ -696,15 +704,33 @@
                    (:senders state))]
     [(update state :senders #(apply dissoc % gone)) (vec gone)]))
 
+(defn- decode-all*
+  "[messages state]: datagrams decoded in arrival order, and the state after
+   the last."
+  [datagrams]
+  (reduce (fn [[acc state] d]
+            (let [[msg state] (decode-step state d)]
+              [(conj acc msg) state]))
+          [[] {}]
+          datagrams))
+
 (defn decode-all
   "Decode recorded datagrams in arrival order (see decode-step)."
   [datagrams]
-  (first
-   (reduce (fn [[acc state] d]
-             (let [[msg state] (decode-step state d)]
-               [(conj acc msg) state]))
-           [[] {}]
-           datagrams)))
+  (first (decode-all* datagrams)))
+
+(defn- unfinished
+  "Problems for the fragmented frames state still waits on the last fragment
+   of: the stream ended first (Stream §2.1)."
+  [state]
+  (for [[sender {:keys [channels]}] (:senders state)
+        [channel {:keys [pending]}] channels
+        :when pending]
+    (cond-> {:rule :fragments :channel-id channel
+             :detail (format "the frame at %d got no last fragment before the stream ended (Stream §2.1)"
+                             (:first-ts pending))}
+      (vector? sender) (assoc :address (first sender) :port (second sender))
+      (not (vector? sender)) (assoc :port sender))))
 
 (defn check
   "What in datagrams ({:address :port :ns :bytes}, in arrival order) breaks
@@ -720,15 +746,17 @@
    - :timestamps: never decrease on a connection, wrapping at 32 bits, sequel
      fragments left out (Hello §6, Stream §2.1)
    - :config: a channel is opened by a routed configuration before it gets
-     data (void chunks aside); then one comes at most 250 ms after the last
-     (by the messages' timestamps: the rule for unreliable connections, as
-     UDP is), changes no faster than every 100 ms, and its tags are defined
-     and include X, Y and a colour (Stream §2.2, §3.4)
+     data (void chunks aside); from one configuration to the next, and to
+     any message after it, at most 250 ms by the messages' timestamps (the
+     rule for unreliable connections, as UDP is; the message that closes the
+     channel aside); changes no faster than every 100 ms; and its tags are
+     defined and include X, Y and a colour (Stream §2.2, §3.4)
    - :scm: a chunk's SCM matches the configuration's SDM (Stream §6.7)
    - :chunk-type: frames on a discrete channel, waves on a continuous one
      (Stream §3.2, §3.3)
    - :fragments: a first fragment, then sequels timestamped first + 1, 2, …,
-     the last with CCLF set (Stream §2.1)
+     the last with CCLF set, before any other frame on the channel and
+     before the stream ends (Stream §2.1)
    - :frame: a non-empty frame has 2 samples at least, a whole number of
      them, and an invisible first one (Stream §6.2). Wave chunks aren't
      checked yet (§6.1: 20 samples at least, timestamps continuous)
@@ -737,13 +765,15 @@
      (Hello §2.1, Stream §2.2, §6.1, §6.2)
    :skip leaves out the rules a test breaks on purpose."
   [datagrams & {:keys [skip]}]
-  (let [skip (set skip)]
+  (let [skip (set skip)
+        [msgs state] (decode-all* datagrams)]
     (into []
-          (comp (mapcat (fn [{:keys [address port seq problems]}]
-                          (map #(cond-> (assoc % :port port :seq seq) address (assoc :address address))
-                               problems)))
-                (remove (comp skip :rule)))
-          (decode-all datagrams))))
+          (remove (comp skip :rule))
+          (concat (mapcat (fn [{:keys [address port seq problems]}]
+                            (map #(cond-> (assoc % :port port :seq seq) address (assoc :address address))
+                                 problems))
+                          msgs)
+                  (unfinished state)))))
 
 
 ;; LaserPoints

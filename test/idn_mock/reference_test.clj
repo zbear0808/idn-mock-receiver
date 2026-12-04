@@ -97,11 +97,23 @@
     (testing "its samples are read with frame 121's configuration"
       (is (= 404 (count (:samples msg)))))))
 
-(deftest a-real-producers-stream-keeps-the-rules-test
+(deftest a-real-producers-stream-test
   (let [datagrams (mapv datagram ["discrete-mode-121.bin" "discrete-mode-123.bin"
-                                  "discrete-mode-125.bin" "discrete-mode-127.bin"])]
-    (is (= [270 271 272 273] (map :seq (wire/decode-all datagrams))))
-    (is (= [] (wire/check datagrams)))))
+                                  "discrete-mode-125.bin" "discrete-mode-127.bin"])
+        msgs (wire/decode-all datagrams)]
+    (testing "one sequence number more each time (Hello §6), and rising timestamps (Stream §2.1)"
+      (is (= [270 271 272 273] (map :seq msgs)))
+      (is (apply < (map :timestamp msgs))))
+    (testing "the configuration comes with every third message, 301 680 µs apart"
+      (is (= [true false false true] (map :has-config? msgs)))
+      (is (= 301680 (- (long (:timestamp (nth msgs 3))) (long (:timestamp (nth msgs 0)))))))
+    (testing "check finds that and nothing else: Stream §2.2 says the configuration SHALL be
+              present every 200 or 250 ms on unreliable links, from one to the next. This
+              producer's deviation, recorded, not a tolerance: the rule stays 250 ms
+              (laser-idn-project plans/2026-12-02-idn-conformance/00-overview.md@40257272, C2)"
+      (let [found (wire/check datagrams)]
+        (is (= [{:rule :config :port 40119 :seq 273}] (mapv #(select-keys % [:rule :port :seq]) found)))
+        (is (str/includes? (str (:detail (first found))) "301680"))))))
 
 (deftest points-of-a-real-frame-test
   (let [[msg] (wire/decode-all [(datagram "discrete-mode-121.bin")])

@@ -130,3 +130,19 @@
       (is (rx/wait-for! #(= :timed-out (some-> @(:streams r) first val :closed?)) 3000))
       (is (nil? (-> @(:streams r) first val :points)))
       (finally (.close s) (rx/stop! r)))))
+
+(deftest senders-and-payloads-test
+  (let [r (rx/start!)
+        s (client)]
+    (try
+      (send! s r (p/packet 0x40 1 (p/message {:config {} :data (p/frame-samples p/square)})))
+      (send! s r (p/packet 0x44 2))
+      (is (rx/wait-for! #(= 2 @(:arrived r)) 2000))
+      (is (= #{(.getLocalPort s)} (rx/senders r)))
+      (is (= #{(.getLocalPort s)} (rx/senders r :since-ns (rx/ms-ago 5000))))
+      (testing "a close with no message keeps a nil payload"
+        (let [close (last (rx/messages r))]
+          (is (= 0x44 (:cmd close)))
+          (is (contains? close :payload))
+          (is (nil? (:payload close)))))
+      (finally (.close s) (rx/stop! r)))))

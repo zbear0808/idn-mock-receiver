@@ -280,3 +280,9 @@
     (is (= #{:content-id} (rules [msg])))
     (is (= 0x00 (:result (:ack msg))))
     (is (pos? (bit-and 0x0100 (long (:input-flags (:ack msg)))))) "MVErr"))
+
+(deftest a-frame-unfinished-when-the-stream-ends-test
+  (let [octets (p/frame-samples p/square)
+        first-only [(p/datagram (p/packet 0x40 1 (p/message {:chunk 0x03 :ts 5000 :config {} :data (subvec octets 0 10)})))]]
+    (is (= [:fragments] (map :rule (wire/check first-only))))
+    (is (= [] (wire/check (map-indexed (fn [i b] (p/datagram b (* i ms))) (fragmented)))))))
