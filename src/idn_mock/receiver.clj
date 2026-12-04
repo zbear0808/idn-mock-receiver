@@ -7,8 +7,7 @@
    a request was received\"), and laser-show takes their source port as the
    unit's.
 
-   start! defaults to 127.0.0.1 on a free port, which is what tests want, as
-   laser-show's fake-dac does. A mock that other software discovers binds
+   start! defaults to 127.0.0.1 on a free port, which is what tests want. A mock that other software discovers binds
    0.0.0.0:7255 (:host \"0.0.0.0\" :port 7255): a scan is often a broadcast
    (Hello §4.1), which a loopback-only socket never sees.
 
@@ -149,13 +148,15 @@
                                         :ns (System/nanoTime)
                                         :bytes bytes}]
                                  (when-not (and respond? (answer-hello! socket pkt bytes unit hellos))
+                                   ;; Recorded first, so a datagram that breaks
+                                   ;; the decoder still counts, and check sees it
+                                   (swap! received conj-kept keep-n d)
+                                   (swap! arrived inc)
                                    (let [[msg st] (wire/decode-step @state d)]
                                      (vreset! state st)
                                      (when respond?
                                        (when (ack! socket pkt msg bytes) (swap! acks inc)))
-                                     (swap! streams stream-update msg))
-                                   (swap! received conj-kept keep-n d)
-                                   (swap! arrived inc))
+                                     (swap! streams stream-update msg)))
                                  (expire!))
                                (catch SocketTimeoutException _ (expire!))
                                (catch SocketException _)
@@ -177,7 +178,7 @@
   (.join thread 1000))
 
 
-;; Queries, as laser-show's fake-dac has them
+;; Queries
 
 (defn messages
   "Every datagram in :received, decoded (wire/decode-all). With :since-ns,
@@ -202,9 +203,21 @@
   (- (System/nanoTime) (* (long ms) 1000000)))
 
 (defn violations
-  "wire/check on every datagram in :received (same options)."
-  [rx & opts]
-  (apply wire/check @(:received rx) opts))
+  "wire/check on every datagram in :received (same options). With
+   :commands, the Hello requests answered are problems too, when their
+   command isn't one of them; and so is anything the receiver failed on
+   (:errors), always."
+  [rx & {:keys [commands] :as opts}]
+  (vec (concat (apply wire/check @(:received rx) (mapcat identity opts))
+               (when commands
+                 (for [{:keys [cmd from problems]} @(:hellos rx)
+                       :when (not (contains? commands cmd))]
+                   {:rule :hello-header :from from
+                    :detail (format "command 0x%02X, but this sender sends only %s (answered%s)"
+                                    cmd (pr-str (sort (map #(format "0x%02X" %) commands)))
+                                    (if (seq problems) (str ": " (first problems)) ""))}))
+               (for [e @(:errors rx)]
+                 {:rule :receiver :detail e}))))
 
 (defn wait-for!
   "Call pred every few ms until it returns truthy or timeout-ms passes.

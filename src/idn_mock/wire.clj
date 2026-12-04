@@ -411,6 +411,15 @@
                  (seq found) (conj :cfg-err)
                  (and service-mode (not graphic?)) (conj :sm-err))}))
 
+(defn- cut-short
+  "Problems for the channels whose fragmented frame is still waiting on its
+   last fragment when why (a string) ends them (Stream §2.1)."
+  [channels why]
+  (for [[channel {:keys [pending]}] channels
+        :when pending]
+    (problem :fragments "the frame at %d on channel %d got no last fragment before %s (Stream §2.1)"
+             (:first-ts pending) channel why)))
+
 (defn- process-message
   "Message m (parse-message) on sender connection s: [msg s']."
   [msg m s]
@@ -488,6 +497,7 @@
                        (-> (update :problems conj (problem :fragments "a first fragment before the last one's frame ended (Stream §2.1)"))
                            (update :pipeline conj :frg-err)))
                      (assoc c :pending {:first-ts timestamp :next 1 :duration-us (:duration-us m)
+                                        :once? (bit-test (long (:chunk-flags m)) 0)
                                         :parts [(java.util.Arrays/copyOfRange b (int (:data-from m)) (int (:data-to m)))]})]))
 
           (= chunk-type chunk-sequel)
@@ -513,7 +523,7 @@
                     (reduce (fn [^long at ^bytes p] (System/arraycopy p 0 whole at (alength p)) (+ at (alength p))) 0 parts)
                     [(-> (frame msg whole 0 (alength whole) c)
                          (assoc :fragments (count parts) :duration-us (:duration-us pending)
-                                :timestamp (:first-ts pending)))
+                                :once? (:once? pending) :timestamp (:first-ts pending)))
                      (dissoc c :pending)])
                   [msg (assoc c :pending (assoc pending :next (inc (long (:next pending))) :parts parts))]))))
 
@@ -525,7 +535,10 @@
         s (cond-> (assoc-in s [:channels channel-id] c)
             (not sequel?) (assoc :last-ts timestamp))]
     (if close?
-      [(update msg :closed-channels (fnil conj []) channel-id) (update s :channels dissoc channel-id)]
+      [(-> msg
+           (update :closed-channels (fnil conj []) channel-id)
+           (update :problems into (cut-short {channel-id c} "its channel closed")))
+       (update s :channels dissoc channel-id)]
       [msg s])))
 
 
@@ -612,7 +625,19 @@
                    (not (zero? (bit-and flags 0xF0)))
                    (update :problems conj (problem :unused-bits "Hello flags 0x%02X: bits 7-4 are 0000 (Hello §2.1)" flags)))
             s0 (get-in state [:senders sender])
-            timed-out? (and s0 ns (:last-ns s0) (> (- (long ns) (long (:last-ns s0))) link-timeout-ns))
+            ;; A message's own timestamp, when it has one that counts (not a
+            ;; sequel fragment's)
+            ts (when (and (message-cmds cmd) (>= (alength payload) 8) (< (u8 payload 3) chunk-sequel))
+                 (u32 payload 4))
+            ;; Hello §7.2: a link is timed out by a second without packets.
+            ;; Recorded datagrams are judged by when they arrived, but a
+            ;; receiver that stalls (a pause of the JVM it runs in) delays
+            ;; them all; a sender's timestamps match when it sent (Hello §6),
+            ;; so they must show the silence too
+            timed-out? (and s0 ns (:last-ns s0)
+                            (> (- (long ns) (long (:last-ns s0))) link-timeout-ns)
+                            (or (nil? ts) (nil? (:last-ts s0))
+                                (> (wrap32 (- (long ts) (long (:last-ts s0)))) (quot link-timeout-ns 1000))))
             s (when-not timed-out? s0)
             rt? (or (message-cmds cmd) (= cmd cmd-abort))]
         (cond
@@ -633,7 +658,8 @@
                 base (-> base
                          (update :problems into seq-found)
                          (update :input into seq-events)
-                         (cond-> timed-out? (assoc :closed-channels (vec (keys (:channels s0))) :timed-out? true)))
+                         (cond-> timed-out? (-> (assoc :closed-channels (vec (keys (:channels s0))) :timed-out? true)
+                                                (update :problems into (cut-short (:channels s0) "its link timed out")))))
                 parsed (when (and (message-cmds cmd) (pos? (alength payload))) (parse-message payload))
                 [msg s']
                 (cond
@@ -642,7 +668,9 @@
                   [(assoc base :duplicate? true) s]
 
                   (= cmd cmd-abort)
-                  [(cond-> (update base :closed-channels (fnil into []) (keys (:channels s)))
+                  [(cond-> (-> base
+                               (update :closed-channels (fnil into []) (keys (:channels s)))
+                               (update :problems into (cut-short (:channels s) "an abort")))
                      (pos? (alength payload))
                      (update :problems conj (problem :hello-header "an abort has no payload, this one %d octets (Hello §6.2.3)" (alength payload))))
                    s]
@@ -681,7 +709,9 @@
                 ;; Hello §6.1: a malformed packet doesn't reach the session
                 closing? (and (closing-cmds cmd) (not (:malformed? msg)) (not duplicate?))
                 msg (cond-> msg
-                      (and closing? s') (update :closed-channels (fnil into []) (keys (:channels s')))
+                      (and closing? s') (-> (update :closed-channels (fnil into []) (keys (:channels s')))
+                                            (update :problems into (when-not (= cmd cmd-abort)
+                                                                     (cut-short (:channels s') "the connection closed"))))
                       (ack-cmds cmd)
                       (assoc :ack (ack msg (:input s' #{})
                                        (cond-> pipeline
@@ -763,16 +793,27 @@
    - :unused-bits: the upper Hello flags, the reserved CFL and chunk flag
      bits, and SDM, SCWC, service ID and mode without Routing are zero
      (Hello §2.1, Stream §2.2, §6.1, §6.2)
-   :skip leaves out the rules a test breaks on purpose."
-  [datagrams & {:keys [skip]}]
+   :skip leaves out the rules a test breaks on purpose. :commands, a set,
+   is every Hello command the sender may send (#{0x40 0x44} for one that
+   streams and closes): any other is a :hello-header problem, Void and the
+   Hello requests included.
+   A link times out when the datagrams arrived a second apart and the
+   sender's timestamps say so too (decode-step)."
+  [datagrams & {:keys [skip commands]}]
   (let [skip (set skip)
-        [msgs state] (decode-all* datagrams)]
+        [msgs state] (decode-all* datagrams)
+        sent (fn [{:keys [cmd] :as msg}]
+               (if (and commands cmd (not (contains? commands cmd)))
+                 (update msg :problems conj
+                         (problem :hello-header "command 0x%02X, but this sender sends only %s"
+                                  cmd (pr-str (sort (map #(format "0x%02X" %) commands)))))
+                 msg))]
     (into []
           (remove (comp skip :rule))
           (concat (mapcat (fn [{:keys [address port seq problems]}]
                             (map #(cond-> (assoc % :port port :seq seq) address (assoc :address address))
                                  problems))
-                          msgs)
+                          (map sent msgs))
                   (unfinished state)))))
 
 

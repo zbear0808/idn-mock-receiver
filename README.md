@@ -70,7 +70,6 @@ clj -M:<platform>:test                      # decoder, rules, Hello replies, rec
 clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
 clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
-clj -M:<platform>:test:interop:findings     # what the mock finds wrong in laser-show (fails until fixed)
 clj -M:<platform>:test:interop:dev:snapshot out.png   # the viewer, headless, as a PNG
 clj -M:kondo --lint src test interop dev --parallel --fail-level warning
 clj -T:build uber :platform :<platform>     # target/idn-mock-receiver-<version>-standalone.jar
@@ -86,12 +85,16 @@ checked out next to this repo.
 
 ### What it found in laser-show
 
-- With fragmentation on (off by default), laser-show writes a frame chunk
+- With fragmentation on (off by default), laser-show wrote a frame chunk
   header into every sequel fragment as well as the first. The specs split the
   chunk (header and samples) across the fragments (Stream §2.1, §6, §6.2), so
-  a receiver reads those octets as samples (`:findings`).
+  a receiver read those octets as samples. Fixed in laser-idn-project
+  `b1e9aa6a`; `fragmented-frames-arrive-whole-test` keeps it so.
 - Names from discovery keep their zero padding, and a unit reached on two
   interfaces is listed twice.
+
+laser-idn-project's tests use this receiver as their loopback DAC, through a
+git dependency pinned to a commit.
 
 ## Layout
 

@@ -185,8 +185,9 @@
     (is (= 0xEB (:result (:ack (first (decode (p/packet 0x45 1)))))))))
 
 (deftest the-link-times-out-after-a-second-test
+  ;; Silent for a second by arrival and by the sender's own timestamps
   (let [[_ msg] (wire/decode-all [(p/datagram opened 0)
-                                  (p/datagram (p/packet 0x40 2 (p/message {:ts 1 :data (p/frame-samples p/square)}))
+                                  (p/datagram (p/packet 0x40 2 (p/message {:ts 1001000 :data (p/frame-samples p/square)}))
                                               (* 1001 ms))])]
     (is (:timed-out? msg))
     (is (= [0] (:closed-channels msg)))
@@ -286,3 +287,142 @@
         first-only [(p/datagram (p/packet 0x40 1 (p/message {:chunk 0x03 :ts 5000 :config {} :data (subvec octets 0 10)})))]]
     (is (= [:fragments] (map :rule (wire/check first-only))))
     (is (= [] (wire/check (map-indexed (fn [i b] (p/datagram b (* i ms))) (fragmented)))))))
+
+
+;; Rules laser-idn-project's fake-dac tests checked, kept here
+
+(deftest short-datagrams-and-hello-flags-test
+  (is (= #{:hello-header} (rules (decode (byte-array 3)))))
+  (is (= #{:unused-bits} (rules (decode (p/packet 0x40 0x20 1 [])))) "the upper half of the Hello flags"))
+
+(deftest sequence-numbers-wrap-test
+  (is (= #{} (rules (decode (p/packet 0x40 0xFFFF (p/message {:config {} :chunk 0x00}))
+                            (p/packet 0x40 0 (p/message {:ts 1 :chunk 0x00})))))))
+
+(deftest skip-leaves-a-rule-out-test
+  (let [ds (map-indexed (fn [i b] (p/datagram b (* i ms)))
+                        [opened (p/packet 0x40 5 (p/message {:chunk 0x00 :ts 1}))])]
+    (is (= #{:sequence} (set (map :rule (wire/check ds)))))
+    (is (= [] (wire/check ds :skip [:sequence])))))
+
+(deftest timestamps-test
+  (testing "never decreasing on a connection"
+    (is (= #{:timestamps} (rules (decode (p/packet 0x40 1 (p/message {:ts 2000 :config {} :chunk 0x00}))
+                                         (p/packet 0x40 2 (p/message {:ts 1000 :chunk 0x00})))))))
+  (testing "they wrap at 32 bits"
+    (is (= #{} (rules (decode (p/packet 0x40 1 (p/message {:ts 0xFFFFFFF0 :config {} :chunk 0x00}))
+                              (p/packet 0x40 2 (p/message {:ts 0x10 :chunk 0x00}))))))))
+
+(deftest a-close-needs-no-configuration-test
+  (is (= #{} (rules (decode opened
+                            (p/packet 0x40 2 (p/message {:ts 200000 :data (p/frame-samples p/square)}))
+                            (p/packet 0x40 3 (p/message {:ts 400000 :chunk 0x00
+                                                         :config {:cfl 0x02 :service 0 :mode 0 :tags []}})))))
+      "however late"))
+
+(deftest frame-contents-test
+  (is (= #{:frame} (rules (decode (p/packet 0x40 1 (p/message {:config {} :data (p/sample [0 0 0 0 0])})))))
+      "a single sample")
+  (is (= #{:frame} (rules (decode (p/packet 0x40 1 (p/message {:config {} :data (pop (p/frame-samples p/square))})))))
+      "part of a sample"))
+
+(deftest fragment-order-test
+  (let [octets (p/frame-samples p/square)
+        first-fragment (p/packet 0x40 1 (p/message {:chunk 0x03 :ts 5000 :config {} :data (subvec octets 0 10)}))]
+    (testing "a sequel needs a first fragment before it"
+      (is (= #{:fragments} (rules (decode (p/packet 0x40 1 (p/message {:config {} :chunk 0x00}))
+                                          (p/packet 0x40 2 (p/message {:chunk 0xC0 :ts 5001 :cclf true
+                                                                       :data (subvec octets 10)})))))))
+    (testing "the frame gets its last fragment before the next frame on its channel"
+      (is (= #{:fragments} (rules (decode first-fragment
+                                          (p/packet 0x40 2 (p/message {:ts 6000 :data octets})))))))
+    (testing "before its channel closes"
+      (is (= #{:fragments} (rules (decode first-fragment
+                                          (p/packet 0x40 2 (p/message {:ts 6000 :chunk 0x00
+                                                                       :config {:cfl 0x02 :service 0 :mode 0 :tags []}})))))))
+    (testing "before the connection closes, or aborts"
+      (is (= #{:fragments} (rules (decode first-fragment (p/packet 0x44 2)))))
+      (is (= #{:fragments} (rules (decode first-fragment (p/packet 0x46 2))))))
+    (testing "and before its link times out"
+      (is (= #{:fragments :config}
+             (rules (wire/decode-all [(p/datagram first-fragment 0)
+                                      (p/datagram (p/packet 0x40 2 (p/message {:ts 2000000 :data octets})) (* 1500 ms))])))))))
+
+(deftest a-stalled-receiver-is-no-timeout-test
+  ;; The datagrams arrived 1.2 s apart, but the sender's timestamps are 16 ms
+  ;; apart: the receiver stalled, the sender didn't fall silent
+  (let [[_ msg] (wire/decode-all [(p/datagram opened 0)
+                                  (p/datagram (p/packet 0x40 2 (p/message {:ts 16000 :data (p/frame-samples p/square)}))
+                                              (* 1200 ms))])]
+    (is (not (:timed-out? msg)))
+    (is (:frame? msg))
+    (is (= [] (:problems msg)))))
+
+(deftest commands-a-sender-may-send-test
+  (let [ds (map-indexed (fn [i b] (p/datagram b (* i ms)))
+                        ;; Void and Hello requests aren't IDN-RT packets: no sequence numbers
+                        [opened (p/packet 0x00 7) (p/packet 0x08 8) (p/packet 0x44 2)])]
+    (is (= [] (wire/check ds)))
+    (is (= ["command 0x00, but this sender sends only (\"0x40\" \"0x44\")"
+            "command 0x08, but this sender sends only (\"0x40\" \"0x44\")"]
+           (map :detail (wire/check ds :commands #{0x40 0x44}))))))
+
+
+;; The fragments of laser-idn-project's IDN conformance plan, from literal
+;; octets: its contract C1's five points at 8/8
+;; (plans/2026-12-02-idn-conformance/00-overview.md@40257272 there)
+
+(def ^:private c1-configuration
+  "SCWC 3, Routing, service 1, graphic discrete; tags X Y R G B NOP."
+  [0x03 0x01 0x01 0x02 0x42 0x00 0x42 0x10 0x52 0x7E 0x52 0x14 0x51 0xCC 0x40 0x00])
+
+(def ^:private c1-chunk
+  "The chunk: flags 0, duration 160 µs, then five samples of X Y R G B NOP."
+  [0x00 0x00 0x00 0xA0
+   0x81 0x81 0x00 0x00 0x00 0x00
+   0x00 0x00 0xFF 0xFF 0xFF 0x00
+   0x40 0x40 0xFF 0x00 0x00 0x00
+   0x7F 0x7F 0x00 0xFF 0x00 0x00
+   0xC0 0x40 0x00 0x00 0xFF 0x00])
+
+(def ^:private c1-samples
+  [[-127 -127 0 0 0] [0 0 255 255 255] [64 64 255 0 0] [127 127 0 255 0] [-64 64 0 0 255]])
+
+(defn- c1-cut
+  "The chunk with its configuration on channel 0, cut after the given octets
+   of the chunk: a first fragment (0x03, CNL 0xC0, timestamp 4096), then
+   sequels (0xC0, timestamp 4096 + n, CCLF on the last), sequence 1, 2, …"
+  [& cuts]
+  (let [bounds (concat [0] cuts [(count c1-chunk)])
+        parts (mapv #(subvec c1-chunk %1 %2) bounds (rest bounds))
+        last-i (dec (count parts))
+        octets (fn [cnl chunk-type ts data]
+                 (let [total (+ 8 (count data))]
+                   (concat [(bit-shift-right total 8) (bit-and total 0xFF) cnl chunk-type
+                            (bit-and (bit-shift-right ts 24) 0xFF) (bit-and (bit-shift-right ts 16) 0xFF)
+                            (bit-and (bit-shift-right ts 8) 0xFF) (bit-and ts 0xFF)]
+                           data)))]
+    (vec (map-indexed (fn [i part]
+                        {:port 1000 :ns i
+                         :bytes (p/packet 0x40 (inc i)
+                                          (if (zero? i)
+                                            (octets 0xC0 0x03 4096 (concat c1-configuration part))
+                                            (octets (if (= i last-i) 0xC0 0x80) 0xC0 (+ 4096 i) part)))})
+                      parts))))
+
+(deftest c1-fragments-test
+  (testing "two fragments cut at a sample, as laser-show cuts"
+    (let [[first-fragment sequel] (wire/decode-all (c1-cut 16))]
+      (is (= {:chunk-type 0x03 :has-config? true :timestamp 4096} (select-keys first-fragment [:chunk-type :has-config? :timestamp])))
+      (is (not (:frame? first-fragment)))
+      (is (= {:chunk-type 0xC0 :last-fragment? true :frame? true :fragments 2 :timestamp 4096 :duration-us 160
+              :once? false :samples c1-samples}
+             (select-keys sequel [:chunk-type :last-fragment? :frame? :fragments :timestamp :duration-us :once? :samples])))
+      (is (nil? (:tags sequel)) "CCLF on a sequel: the last fragment, not a configuration")))
+  (testing "three, cut inside samples 1 and 2, as DexLogic's sender cuts at any octet (Stream §6)"
+    (let [msgs (wire/decode-all (c1-cut 11 21))]
+      (is (= [nil nil c1-samples] (mapv :samples msgs)))
+      (is (= [nil false true] (mapv :last-fragment? msgs)))))
+  (testing "both keep every rule"
+    (is (= [] (wire/check (c1-cut 16))))
+    (is (= [] (wire/check (c1-cut 11 21))))))

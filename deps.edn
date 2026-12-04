@@ -51,11 +51,7 @@
   ;; clj -M:<platform>:test:interop
   :interop {:extra-paths ["interop"]
             :extra-deps {laser-show/laser-show {:local/root "../laser-idn-project"}}
-            :main-opts ["-m" "cognitect.test-runner" "-d" "interop" "-e" ":laser-show-finding"]}
-
-  ;; What the mock finds wrong in laser-show, failing until laser-show is
-  ;; fixed: clj -M:<platform>:test:interop:findings
-  :findings {:main-opts ["-m" "cognitect.test-runner" "-d" "interop" "-i" ":laser-show-finding"]}
+            :main-opts ["-m" "cognitect.test-runner" "-d" "interop"]}
 
   :kondo {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.10.26"}}
           :main-opts ["-m" "clj-kondo.main"]}

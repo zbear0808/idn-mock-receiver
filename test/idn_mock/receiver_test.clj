@@ -146,3 +146,31 @@
           (is (contains? close :payload))
           (is (nil? (:payload close)))))
       (finally (.close s) (rx/stop! r)))))
+
+(deftest two-senders-and-stop-test
+  (let [r (rx/start!)
+        a (client)
+        b (client)]
+    (try
+      (send! a r (p/packet 0x40 1 (p/message {:config {} :data (p/frame-samples p/square)})))
+      (send! b r (p/packet 0x40 1 (p/message {:config {} :data (p/frame-samples p/square)})))
+      (send! a r (p/packet 0x40 2 (p/message {:ts 10 :data (p/frame-samples p/square)})))
+      (is (rx/wait-for! #(= 3 (count (rx/frames r))) 2000))
+      (testing "each sender is its own connection, its sequence its own"
+        (is (= #{(.getLocalPort a) (.getLocalPort b)} (rx/senders r)))
+        (is (= [] (rx/violations r))))
+      (finally (.close a) (.close b) (rx/stop! r))))
+  (let [r (rx/start!)]
+    (rx/stop! r)
+    (is (not (.isAlive ^Thread (:thread r))) "stop! ends the receiver thread")))
+
+(deftest violations-with-commands-test
+  (let [r (rx/start!)
+        s (client)]
+    (try
+      (send! s r (byte-array [0x08 0 0 1]))
+      (is (= 0x09 (bit-and 0xFF (aget (.getData (reply s)) 0))))
+      (is (= [] (rx/violations r)) "a ping is fine on its own")
+      (is (= [:hello-header] (map :rule (rx/violations r :commands #{0x40 0x44})))
+          "but not from a sender that only streams")
+      (finally (.close s) (rx/stop! r)))))

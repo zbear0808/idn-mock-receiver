@@ -38,12 +38,11 @@
         (is (= [] (rx/violations r))))
       (finally (rx/stop! r)))))
 
-(deftest ^:laser-show-finding fragmented-frames-arrive-whole-test
-  ;; Fails today: laser-show's fragmentation (off by default) writes a chunk
-  ;; header into every sequel fragment as well as the first. Stream §6 and
-  ;; §6.2 split the chunk, header and samples, across the fragments, so the
-  ;; header is in the first only; a receiver reads the extra octets as
-  ;; samples. Run with: clj -M:<platform>:test:interop:findings
+(deftest fragmented-frames-arrive-whole-test
+  ;; laser-show's fragmentation (off by default) once wrote a chunk header
+  ;; into every sequel fragment as well as the first; Stream §6 and §6.2
+  ;; split the chunk across the fragments, so the header is in the first
+  ;; only (fixed in laser-idn-project b1e9aa6a)
   (let [r (rx/start!)
         {:keys [open send-frame! close!]} idn-driver/driver
         session (open {:host "127.0.0.1" :port (:port r) :fragmentation-enabled? true :target-mtu 600}
