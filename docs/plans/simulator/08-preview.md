@@ -71,7 +71,10 @@ units shows them dark until the preview is started again (units are
 started once); the live track looks ahead only the latency, so a frame
 that comes late starts late rather than in the past.
 
-On the M1: 12 ms a frame at 960x540 with the demo show.
+On the M1: 12 ms a frame at 960x540 with the demo show at first, about
+2.5 now (05-renderer.md, Speed). The status line splits it into the
+scanners' part and the GPU's; `--max-fps 0` renders as fast as it can, the
+scanners of each frame running while the GPU draws the one before.
 
 ## Done when
 

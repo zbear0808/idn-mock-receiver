@@ -78,3 +78,23 @@
       (is (< 960 (first (o/project camera [1 2 0])))))
     (testing "behind the camera is nowhere"
       (is (nil? (o/project camera [0 2 20]))))))
+
+(deftest beam-fn-is-projector-fn-test
+  ;; The renderer's unboxed twin gives the same doubles and the same
+  ;; verdict, through every part of the zone
+  (let [zone {:scale [0.9 1.1] :offset [0.1 -0.05] :rotate-deg 12 :keystone [0.1 -0.2]
+              :flip-x? true :masks [{:min [-0.2 -0.2] :max [0.1 0.3]}]}
+        rng (java.util.Random. 7)
+        out (double-array 3)]
+    (doseq [mapping [:galvo :flat]
+            z [{} zone]]
+      (let [p (assoc projector :mapping mapping :zone z :rotation {:pan 20 :tilt -10 :roll 5})
+            slow (o/projector-fn p)
+            ^idn_mock.sim.optics.Beam fast (o/beam-fn p)
+            differ (for [_ (range 2000)
+                         :let [x (- (* 2.6 (.nextDouble rng)) 1.3) y (- (* 2.6 (.nextDouble rng)) 1.3)
+                               [dx dy dz shown?] (slow x y)
+                               code (.aim fast x y out)]
+                         :when (or (not= ({false 0 true 1 :clipped 2} shown?) code) (not= [dx dy dz] (vec out)))]
+                     [x y])]
+        (is (empty? (doall differ)) (pr-str mapping z))))))

@@ -12,12 +12,14 @@
 
 (def ^:private usage
   "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
-                                [--size WxH] [--latency-ms N] [--snapshot PNG --after S]
+                                [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
 
   Starts the units the scene names (on --host, default 0.0.0.0), and shows
   what they're sent, live, in the scene. Saving the scene file updates it.
   Drag to orbit, scroll to zoom, shift-drag to pan; C: the scene's camera,
-  O: the overlay, P: copy the camera.
+  O: the overlay, P: copy the camera. --max-fps (default 60) caps the
+  render; 0 renders as fast as it can, and the status line shows the
+  headroom.
 
 clj -M:<platform>:sim render [options]
 
@@ -58,6 +60,7 @@ clj -M:<platform>:sim render [options]
         "--size" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--size is WxH, not" b))]
                    (recur more (assoc opts :size [(parse-long w) (parse-long h)])))
         "--latency-ms" (recur more (assoc opts :latency-ms (long (num))))
+        "--max-fps" (recur more (assoc opts :max-fps (long (num))))
         "--snapshot" (recur more (assoc opts :snapshot b))
         "--after" (recur more (assoc opts :after-s (num)))
         (fail! "Unknown option:" a)))))
@@ -145,7 +148,7 @@ clj -M:<platform>:sim render [options]
                 (doseq [r (:units (:units l))]
                   (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
-                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :snapshot :after-s]))]
+                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s]))]
                   @done
                   (close)
                   (stop-live! l)))

@@ -125,6 +125,45 @@ video at 30 fps renders a minute in a few minutes, which will do for step
 6; the preview (step 8) wants half resolution, or the expansion in a
 compute shader and fans drawn as sheets.
 
+### Speed, after the preview
+
+The preview took 12 ms a frame at 960x540 with the demo show, twenty-odd
+beams. Where it went, and what changed:
+
+- **Noise.** Hashing the haze's 48 lattice points a pixel was two thirds
+  of the beam pass. They're baked into a tiling 128^3 `r16float` texture
+  at start (`noise.wgsl`, on the GPU) and sampled twice with the
+  hardware's trilinear filter.
+- **Stacked quads.** A still beam is a step a sample, so the fan drew a
+  hundred quads on every line. Steps going the same way in the same rows'
+  shutter windows are merged before upload (`render/steps-data`): the
+  fan's 1974 steps are 23.
+- **Overlapping quads.** A moving beam's steps are 0.75 px apart and each
+  quad at least 5 px wide, so every pixel was shaded by seven-odd steps,
+  hundreds near the projector. Runs of steps turning steadily are drawn
+  as one sweep, the Gaussian across the beam integrated over it in closed
+  form (`beams.wgsl`): the demo's circles went from 4133 quads and 6.8M
+  fragments to 300 and 0.67M. `:merge? false` draws the steps as they
+  are; `render-test` checks the two agree.
+- **The CPU.** `beams/steps` boxed every direction and allocated a vector
+  a step (4.7 ms a frame). Unboxed (`optics/beam-fn`, the same doubles as
+  `projector-fn`) it's under 1 ms, and `film/frame-at` runs the projectors
+  on cores of their own.
+- One submit a frame, the read-back's copy in it; no bloom passes when
+  `:bloom` is 0.
+
+On the M1 at 960x540, best of 20 (the GPU was shared with a Blender
+render throughout, so these are noisy):
+
+| ms | before | after |
+|---|---|---|
+| `render/frame!`, the circles | 12.9 | 2.0 |
+| `render/frame!`, the fan | 8.0 | 1.6 |
+| A live frame, scanners and render, median | 11.4 | 2.5 |
+
+What's left is mostly fixed: clearing, bloom and tone-mapping an
+`rgba32float` image, the copy back and the wait for it, about 1 ms.
+
 ## Done when
 
 The tests pass on the M1, a still frame of `docs/scenes/example.edn` with

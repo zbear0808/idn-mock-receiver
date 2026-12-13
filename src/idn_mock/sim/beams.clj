@@ -26,99 +26,161 @@
 
 (def ^:const floats-per-step 8)
 
+(defn- slab-near
+  "Where the ray (origin o, direction d) enters the slab lo..hi on one axis."
+  ^double [^double o ^double d ^double lo ^double hi]
+  (if (< (Math/abs d) 1e-12)
+    (if (and (<= lo o) (<= o hi)) Double/NEGATIVE_INFINITY 1.0)
+    (let [a (/ (- lo o) d) b (/ (- hi o) d)] (Math/min a b))))
+
+(defn- slab-far ^double [^double o ^double d ^double lo ^double hi]
+  (if (< (Math/abs d) 1e-12)
+    (if (and (<= lo o) (<= o hi)) Double/POSITIVE_INFINITY 0.0)
+    (let [a (/ (- lo o) d) b (/ (- hi o) d)] (Math/max a b))))
+
+(defn- box-exit*
+  "box-exit of o[0..2] along d[0..2], box as [x0 y0 z0 x1 y1 z1]."
+  ^double [^doubles o ^doubles d ^doubles box]
+  (let [ox (aget o 0) oy (aget o 1) oz (aget o 2)
+        dx (aget d 0) dy (aget d 1) dz (aget d 2)
+        near (Math/max (Math/max (Math/max 0.0 (slab-near ox dx (aget box 0) (aget box 3)))
+                                 (slab-near oy dy (aget box 1) (aget box 4)))
+                       (slab-near oz dz (aget box 2) (aget box 5)))
+        far (Math/min (Math/min (slab-far ox dx (aget box 0) (aget box 3))
+                                (slab-far oy dy (aget box 1) (aget box 4)))
+                      (slab-far oz dz (aget box 2) (aget box 5)))]
+    (if (> far near) far 0.0)))
+
+(defn- box-array ^doubles [{[x0 y0 z0] :min [x1 y1 z1] :max}]
+  (double-array [x0 y0 z0 x1 y1 z1]))
+
 (defn box-exit
   "How far from origin, along unit vector dir, the ray leaves box ({:min
    :max}), or 0 when it misses it."
-  ^double [[ox oy oz] [dx dy dz] {[x0 y0 z0] :min [x1 y1 z1] :max}]
-  (let [slab (fn [^double o ^double d ^double lo ^double hi]
-               (if (< (Math/abs d) 1e-12)
-                 (if (<= lo o hi) [Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY] [1.0 0.0])
-                 (let [a (/ (- lo o) d) b (/ (- hi o) d)]
-                   [(Math/min a b) (Math/max a b)])))
-        [ax bx] (slab (double ox) (double dx) (double x0) (double x1))
-        [ay by] (slab (double oy) (double dy) (double y0) (double y1))
-        [az bz] (slab (double oz) (double dz) (double z0) (double z1))
-        near (max 0.0 (double ax) (double ay) (double az))
-        far (min (double bx) (double by) (double bz))]
-    (if (> far near) far 0.0)))
+  ^double [[ox oy oz] [dx dy dz] box]
+  (box-exit* (double-array [ox oy oz]) (double-array [dx dy dz]) (box-array box)))
 
 (def ^:private ^:const near-m
   ;; Closer than this to the camera a beam is wide on the image and passes
   ;; quickly: its motion there doesn't set the step size
   2.0)
 
+(defn- project!
+  "Where the point at, r along d from o, lands on the image: [px py depth]
+   into out, false when it's behind the camera. cam: the camera's view and
+   projection matrices and its image's width and height, in one
+   double[34]."
+  [^doubles cam ^doubles o ^doubles d r ^doubles out]
+  (let [r (double r)
+        x (+ (aget o 0) (* r (aget d 0))) y (+ (aget o 1) (* r (aget d 1))) z (+ (aget o 2) (* r (aget d 2)))
+        vx (+ (* (aget cam 0) x) (* (aget cam 4) y) (* (aget cam 8) z) (aget cam 12))
+        vy (+ (* (aget cam 1) x) (* (aget cam 5) y) (* (aget cam 9) z) (aget cam 13))
+        vz (+ (* (aget cam 2) x) (* (aget cam 6) y) (* (aget cam 10) z) (aget cam 14))
+        cx (+ (* (aget cam 16) vx) (* (aget cam 20) vy) (* (aget cam 24) vz) (aget cam 28))
+        cy (+ (* (aget cam 17) vx) (* (aget cam 21) vy) (* (aget cam 25) vz) (aget cam 29))
+        cw (+ (* (aget cam 19) vx) (* (aget cam 23) vy) (* (aget cam 27) vz) (aget cam 31))]
+    (when (pos? cw)
+      (aset out 0 (* (+ 1.0 (/ cx cw)) 0.5 (aget cam 32)))
+      (aset out 1 (* (- 1.0 (/ cy cw)) 0.5 (aget cam 33)))
+      (aset out 2 (- vz))
+      true)))
+
 (defn- screen-move
   "How far, in pixels, the beam moves on the image between directions a and
-   b, where it moves most of the points looked at along it (a quarter, a
-   half, three quarters and all of the way to where it leaves the haze),
-   leaving out those behind or within near-m of the camera; nil when none
-   is in front."
-  [project origin a b reach]
-  (let [at (fn [[dx dy dz] ^double r]
-             (let [[ox oy oz] origin]
-               [(+ (double ox) (* r (double dx))) (+ (double oy) (* r (double dy))) (+ (double oz) (* r (double dz)))]))
-        moves (for [f [0.25 0.5 0.75 1.0]
-                    :let [r (* (double reach) (double f))
-                          pa (project (at a r))
-                          pb (project (at b r))]
-                    :when (and pa pb (> (double (nth pa 2)) near-m) (> (double (nth pb 2)) near-m))]
-                (Math/hypot (- (double (first pa)) (double (first pb)))
-                            (- (double (second pa)) (double (second pb)))))]
-    (when (seq moves) (reduce max moves))))
+   b (a[0..2], b[0..2]), where it moves most of the points looked at along
+   it (a quarter, a half, three quarters and all of the way to where it
+   leaves the haze), leaving out those behind or within near-m of the
+   camera; 0 when none is in front. pa and pb are scratch."
+  [^doubles cam ^doubles o ^doubles a ^doubles b reach ^doubles pa ^doubles pb]
+  (loop [i 1 most -1.0]
+    (if (> i 4)
+      (Math/max most 0.0)
+      (let [f (* 0.25 i)
+            r (* (double reach) f)
+            most (if (and (project! cam o a r pa) (project! cam o b r pb)
+                          (> (aget pa 2) near-m) (> (aget pb 2) near-m))
+                   (Math/max most (Math/hypot (- (aget pa 0) (aget pb 0)) (- (aget pa 1) (aget pb 1))))
+                   most)]
+        (recur (inc i) most)))))
 
 (defn steps
   "The beam steps of projector p in the window [t0, t1) (ns), from samples
    as idn-mock.sim.track/window gives them. opts:
    - :camera, :box - the scene's camera and haze box
-   - :project - optics/projector of the camera, to make it once a frame
    - :step-px - the most a step may move on the image (default 0.75)
    - :max-steps - a segment's most (default 4096)
    Returns {:origin :steps float[] :count n :light [r g b] (joules)
-            :clipped n (steps clipped to the scan's edge)}."
+            :clipped n (steps clipped to the scan's edge)}.
+
+   Primitive all the way: it runs for every sample of every projector each
+   frame."
   [{:keys [position power-w] :as p} {:keys [n ^longs t ^doubles x ^doubles y ^doubles r ^doubles g ^doubles b]}
-   t0 t1 {:keys [camera box step-px max-steps] :or {step-px 0.75 max-steps 4096} :as opts}]
+   t0 t1 {:keys [camera box step-px max-steps] :or {step-px 0.75 max-steps 4096}}]
   (let [t0 (long t0) t1 (long t1) n (long n)
-        beam (optics/projector-fn p)
-        project (or (:project opts) (optics/projector camera))
+        ^idn_mock.sim.optics.Beam beam (optics/beam-fn p)
+        [w h] (:resolution camera)
+        cam (double-array (concat (optics/view camera) (optics/projection camera) [w h]))
+        o (double-array position)
+        bx (box-array box)
         pr (double (:r power-w)) pg (double (:g power-w)) pb (double (:b power-w))
-        out (java.util.ArrayList.)
-        light (double-array 3)
-        clipped (volatile! 0)
         step-px (double step-px)
-        max-steps (long max-steps)]
-    (loop [i 1]
-      (when (< i n)
+        max-steps (long max-steps)
+        da (double-array 3) db (double-array 3) dm (double-array 3) de (double-array 3)
+        sa (double-array 3) sb (double-array 3)
+        out (object-array [(float-array (* 64 floats-per-step))])
+        light (double-array 3)]
+    (loop [i 1 c 0 clipped 0]
+      (if (< i n)
         (let [ta (aget t (dec i)) tb (aget t i)
               ca (max ta t0) cb (min tb t1)
               cr (aget r i) cg (aget g i) cb* (aget b i)]
-          (when (and (< ca cb) (< ta tb) (or (>= cr 1e-6) (>= cg 1e-6) (>= cb* 1e-6)))
+          (if (and (< ca cb) (< ta tb) (or (>= cr 1e-6) (>= cg 1e-6) (>= cb* 1e-6)))
             (let [span (double (- tb ta))
                   ua (/ (double (- ca ta)) span)
                   ub (/ (double (- cb ta)) span)
                   xa (aget x (dec i)) ya (aget y (dec i))
                   dx (- (aget x i) xa) dy (- (aget y i) ya)
-                  dir-at (fn [^double u] (beam (+ xa (* u dx)) (+ ya (* u dy))))
-                  da (dir-at ua) db (dir-at ub)
-                  mid (dir-at (* 0.5 (+ ua ub)))
-                  reach (box-exit position (subvec mid 0 3) box)
-                  moved (or (when (pos? reach) (screen-move project position (subvec da 0 3) (subvec db 0 3) reach)) 0.0)
+                  _ (.aim beam (+ xa (* ua dx)) (+ ya (* ua dy)) da)
+                  _ (.aim beam (+ xa (* ub dx)) (+ ya (* ub dy)) db)
+                  um (* 0.5 (+ ua ub))
+                  _ (.aim beam (+ xa (* um dx)) (+ ya (* um dy)) dm)
+                  reach (box-exit* o dm bx)
+                  moved (if (pos? reach) (double (screen-move cam o da db reach sa sb)) 0.0)
                   k (long (min max-steps (max 1 (long (Math/ceil (/ moved step-px))))))
                   seg-s (/ (double (- cb ca)) 1e9)
-                  dt (/ seg-s (double k))]
-              (dotimes [j k]
-                (let [u (+ ua (* (/ (+ 0.5 (double j)) (double k)) (- ub ua)))
-                      [ex ey ez shown?] (dir-at u)]
-                  (when shown?
-                    (when (= :clipped shown?) (vswap! clipped inc))
-                    (let [er (* cr pr dt) eg (* cg pg dt) eb (* cb* pb dt)
-                          ts (+ (/ (double (- ca t0)) 1e9) (* (+ 0.5 (double j)) dt))]
-                      (aset light 0 (+ (aget light 0) er))
-                      (aset light 1 (+ (aget light 1) eg))
-                      (aset light 2 (+ (aget light 2) eb))
-                      (.add out (float-array [ex ey ez ts er eg eb 0.0])))))))))
-        (recur (inc i))))
-    (let [c (.size out)
-          a (float-array (* floats-per-step c))]
-      (dotimes [i c]
-        (System/arraycopy (.get out i) 0 a (* floats-per-step i) floats-per-step))
-      {:origin position :steps a :count c :light (vec light) :clipped @clipped})))
+                  dt (/ seg-s (double k))
+                  er (* cr pr dt) eg (* cg pg dt) eb (* cb* pb dt)
+                  start-s (/ (double (- ca t0)) 1e9)
+                  ^floats a (let [^floats a (aget out 0)
+                                  need (* (+ c k) floats-per-step)]
+                              (if (<= need (alength a))
+                                a
+                                (let [a (java.util.Arrays/copyOf a (int (max need (* 2 (alength a)))))]
+                                  (aset out 0 a)
+                                  a)))
+                  [c clipped] (loop [j 0 c c clipped clipped]
+                                (if (< j k)
+                                  (let [u (+ ua (* (/ (+ 0.5 (double j)) (double k)) (- ub ua)))
+                                        shown (.aim beam (+ xa (* u dx)) (+ ya (* u dy)) de)]
+                                    (if (zero? shown)
+                                      (recur (inc j) c clipped)
+                                      (let [ts (+ start-s (* (+ 0.5 (double j)) dt))
+                                            o (* c floats-per-step)]
+                                        (aset light 0 (+ (aget light 0) er))
+                                        (aset light 1 (+ (aget light 1) eg))
+                                        (aset light 2 (+ (aget light 2) eb))
+                                        (aset a o (float (aget de 0)))
+                                        (aset a (+ o 1) (float (aget de 1)))
+                                        (aset a (+ o 2) (float (aget de 2)))
+                                        (aset a (+ o 3) (float ts))
+                                        (aset a (+ o 4) (float er))
+                                        (aset a (+ o 5) (float eg))
+                                        (aset a (+ o 6) (float eb))
+                                        (aset a (+ o 7) (float 0.0))
+                                        (recur (inc j) (inc c) (if (== 2 shown) (inc clipped) clipped)))))
+                                  [c clipped]))]
+              (recur (inc i) (long c) (long clipped)))
+            (recur (inc i) c clipped)))
+        {:origin position
+         :steps (java.util.Arrays/copyOf ^floats (aget out 0) (int (* c floats-per-step)))
+         :count c :light (vec light) :clipped clipped}))))

@@ -182,3 +182,36 @@
         rows (fn [ys] (reduce + (for [y ys x (range 150 170)] (red img x y))))]
     (is (pos? (rows (range 10 40))) "the top rows saw it")
     (is (zero? (rows (range 140 170))) "the bottom rows didn't")))
+
+;; Drawing runs of steps as one
+
+(defn- close-images?
+  "The same light within rel of the total, column by column."
+  [^floats a ^floats b rel]
+  (let [ta (total a)]
+    (and (< (Math/abs (- ta (total b))) (* rel ta))
+         (every? #(< (Math/abs (- (column a %) (column b %))) (* rel ta 0.05)) (range 0 w 8)))))
+
+(deftest a-still-beam-merged-is-its-steps-test
+  ;; Forty samples in one place: one quad, not forty, the same light
+  (let [beam [(samples 0 0 0 41)]
+        merged (render base beam)
+        apart (render base beam {:merge? false})]
+    (is (close-images? merged apart 1e-4))))
+
+(deftest a-sweep-is-its-steps-test
+  ;; A beam turning steadily across a quarter of the scan: sweeps, or the
+  ;; steps 0.75 px apart they're made of, give the same picture
+  (let [lit (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 1.0 :drift-m-s [0 0 0] :seed 3})]
+    (doseq [[what s] [["even haze" base] ["lumpy haze" lit]]
+            smp [{:n 2 :t (long-array [0 shutter-ns])
+                  :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+                  :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
+                 ;; Edge on: the beam turns in a plane through the camera
+                 (samples -0.2 0.2 0 2)
+                 (samples -0.1 0.1 -0.1 5)]]
+      (testing what
+        (let [merged (render s [smp])
+              apart (render s [smp] {:merge? false})]
+          (is (pos? (total apart)))
+          (is (close-images? merged apart 0.01)))))))

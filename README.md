@@ -177,7 +177,9 @@ clj -M:<platform>:sim preview --scene docs/scenes/example.edn --host 127.0.0.1
 
 It starts the scene's units, and redraws the scene when its file is saved.
 Drag to orbit, scroll to zoom, shift-drag to pan; C goes back to the
-scene's camera, O hides the overlay, P copies the camera as EDN.
+scene's camera, O hides the overlay, P copies the camera as EDN. It renders
+at most 60 frames a second; `--max-fps 0` renders as fast as it can, and
+the status line shows what a frame costs, the scanners' part and the GPU's.
 
 ![The live preview: beams, projector markers and their scan edges](docs/images/sim-preview.png)
 

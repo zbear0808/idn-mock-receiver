@@ -8,11 +8,11 @@
    frame to the next, as the real ones do."
   (:require [idn-mock.record :as record]
             [idn-mock.sim.beams :as beams]
-            [idn-mock.sim.optics :as optics]
             [idn-mock.sim.replay :as replay]
             [idn-mock.sim.scene :as scene]
             [idn-mock.sim.timeline :as timeline]
-            [idn-mock.sim.track :as track]))
+            [idn-mock.sim.track :as track])
+  (:import [java.util.concurrent Callable ExecutionException ForkJoinPool]))
 
 (def ^:private eye-ms
   ;; How long the eye holds a scanned image, about: what someone in the room
@@ -100,20 +100,28 @@
 
 (defn frame-at
   "[film' job]: the frame whose window is [t0, t1) (ns, on the units'
-   clock), numbered k. Windows go forward."
+   clock), numbered k. Windows go forward.
+
+   Each projector's scanner and steps on a core of its own: they share
+   nothing, and a frame waits for the slowest rather than for all of them."
   [{:keys [scene tracks] :as film} t0 t1 k]
   (let [t0 (long t0) t1 (long t1)
         cam (:camera scene)
-        opts {:camera cam :box (get-in scene [:haze :box]) :project (optics/projector cam)}
-        [tracks projectors] (reduce (fn [[trs ps] [tr p]]
-                                      (let [[tr samples] (track/window tr t0 t1)]
-                                        [(conj trs tr)
-                                         (conj ps (assoc (beams/steps p samples t0 t1 opts)
-                                                         :beam (:beam p) :wavelength-nm (:wavelength-nm p)))]))
-                                    [[] []]
-                                    (map vector tracks (:projectors scene)))]
-    [(assoc film :tracks tracks)
-     {:camera cam :haze (:haze scene) :projectors projectors
+        opts {:camera cam :box (get-in scene [:haze :box])}
+        one (fn [tr p]
+              (let [[tr samples] (track/window tr t0 t1)]
+                [tr (assoc (beams/steps p samples t0 t1 opts)
+                           :beam (:beam p) :wavelength-nm (:wavelength-nm p))]))
+        done (if (next tracks)
+               ;; The common pool's threads are daemons: nothing to shut down
+               (let [pool (ForkJoinPool/commonPool)
+                     tasks (mapv (fn [tr p] (.submit pool ^Callable (fn [] (one tr p)))) tracks (:projectors scene))]
+                 (mapv (fn [^java.util.concurrent.Future f]
+                         (try (.get f) (catch ExecutionException e (throw (or (.getCause e) e)))))
+                       tasks))
+               (mapv one tracks (:projectors scene)))]
+    [(assoc film :tracks (mapv first done))
+     {:camera cam :haze (:haze scene) :projectors (mapv second done)
       :shutter-s (/ (shutter-ns cam) 1e9) :rolling-s (/ (rolling-ns cam) 1e9)
       :time-s (/ (- t0 (long (:start-ns film))) 1e9) :frame-number k}]))
 

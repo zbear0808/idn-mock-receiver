@@ -106,35 +106,42 @@
 ;; Rendering
 
 (defn- render-loop!
-  "Render the live film into frame (an atom) until running stops."
-  [{:keys [r feed *film *scene-next *orbit *use-orbit? *frame running latency-ns width height]}]
-  (loop [k 0]
-    (when @running
-      (let [started (System/nanoTime)]
-        (try
-          (when-let [s @*scene-next]
-            (reset! *scene-next nil)
-            (swap! *film film/with-scene s))
-          (swap! *film film/feed (live/take-events! feed))
-          (let [f @*film
-                base (get-in f [:scene :camera])
-                cam (cond-> (assoc base :resolution [width height])
-                      @*use-orbit? (orbit-camera @*orbit))
-                f (assoc-in f [:scene :camera] cam)
-                t1 (- (System/nanoTime) (long latency-ns))
-                t0 (- t1 (film/shutter-ns cam))
-                [f job] (film/frame-at f t0 t1 k)
-                bgra (render/frame! r job)]
-            (swap! *film assoc :tracks (:tracks f))
-            (reset! *frame {:bgra bgra :camera cam :ms (/ (- (System/nanoTime) started) 1e6) :k k}))
-          (catch Throwable t
-            (reset! *frame {:error (str t)})
-            (Thread/sleep 500)))
-        ;; At most 60 frames a second: the FX pulse shows no more
-        (let [spent (- (System/nanoTime) started)
-              wait (- 16000000 spent)]
-          (when (pos? wait) (Thread/sleep (quot wait 1000000))))
-        (recur (inc k))))))
+  "Render the live film into frame (an atom) until running stops, at most
+   max-fps frames a second (0: as fast as it goes). One frame is in flight:
+   the scanners and steps of the next run while the GPU draws this one,
+   and the GPU's thread puts each frame in the atom as soon as it's done."
+  [{:keys [r feed *film *scene-next *orbit *use-orbit? *frame running latency-ns width height max-fps]}]
+  (let [budget-ns (if (pos? (long max-fps)) (quot 1000000000 (long max-fps)) 0)]
+    (loop [k 0 ^java.util.concurrent.Future in-flight nil]
+      (when @running
+        (let [started (System/nanoTime)
+              in-flight
+              (try
+                (when-let [s @*scene-next]
+                  (reset! *scene-next nil)
+                  (swap! *film film/with-scene s))
+                (swap! *film film/feed (live/take-events! feed))
+                (let [f @*film
+                      base (get-in f [:scene :camera])
+                      cam (cond-> (assoc base :resolution [width height])
+                            @*use-orbit? (orbit-camera @*orbit))
+                      f (assoc-in f [:scene :camera] cam)
+                      t1 (- (System/nanoTime) (long latency-ns))
+                      t0 (- t1 (film/shutter-ns cam))
+                      [f job] (film/frame-at f t0 t1 k)
+                      cpu-ms (/ (- (System/nanoTime) started) 1e6)]
+                  (swap! *film assoc :tracks (:tracks f))
+                  (when in-flight (.get in-flight))
+                  (render/submit-frame! r job (fn [bgra gpu-ms]
+                                                (reset! *frame {:bgra bgra :camera cam :k k
+                                                                :cpu-ms cpu-ms :gpu-ms gpu-ms}))))
+                (catch Throwable t
+                  (reset! *frame {:error (str (if (instance? java.util.concurrent.ExecutionException t) (.getCause t) t))})
+                  (Thread/sleep 500)
+                  nil))]
+          (let [wait (- budget-ns (- (System/nanoTime) started))]
+            (when (pos? wait) (Thread/sleep (quot wait 1000000) (int (mod wait 1000000)))))
+          (recur (inc k) in-flight))))))
 
 ;; The scene file
 
@@ -191,10 +198,12 @@
 
 (defn status-line
   "The status line: the units, the render, the scene's problems."
-  [units {:keys [ms error]} problems]
+  [units {:keys [cpu-ms gpu-ms error]} problems]
   (str (str/join "   " (for [rx units]
                          (str (get-in rx [:unit :name]) " " (:host rx) ":" (:port rx) " " @(:arrived rx) " datagrams")))
-       (when ms (format "   %.1f ms a frame" (double ms)))
+       (when gpu-ms
+         (format "   %.1f ms a frame (scanners %.1f, GPU %.1f)"
+                 (+ (double cpu-ms) (double gpu-ms)) (double cpu-ms) (double gpu-ms)))
        (when error (str "   render failed: " error))
        (when (seq problems)
          (str "   scene: " (count problems) (if (= 1 (count problems)) " problem: " " problems, first: ")
@@ -266,11 +275,12 @@
   "Open the preview of scene-file's scene, live from units (an
    idn-mock.units map) through feed (idn-mock.sim.live, started). opts:
    :size [w h] (default half the scene camera's), :latency-ms (50),
+   :max-fps (60; 0 renders as fast as it can, for a measure of the headroom),
    :snapshot a PNG to save the window to after :after-s seconds (then it
    closes, for the README's picture and for checking by eye)
    on-close is called when the window is closed. Returns a function that
    closes everything it started."
-  [scene-file units feed on-close & [{:keys [size latency-ms snapshot after-s] :or {latency-ms 50 after-s 5}}]]
+  [scene-file units feed on-close & [{:keys [size latency-ms max-fps snapshot after-s] :or {latency-ms 50 max-fps 60 after-s 5}}]]
   (let [s (scene/read-scene scene-file)
         [cw ch] (get-in s [:camera :resolution])
         [width height] (or size [(quot (long cw) 2) (quot (long ch) 2)])
@@ -278,6 +288,7 @@
         r (render/renderer {:width width :height height :format :bgra8unorm})
         ctx {:r r :feed feed :units (:units units) :width width :height height
              :latency-ns (* 1000000 (long latency-ms))
+             :max-fps max-fps
              ;; The scanner looks ahead no further than the latency: frames
              ;; that come later than that start late, not at a time gone by
              :*film (atom (film/film s [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms))}))

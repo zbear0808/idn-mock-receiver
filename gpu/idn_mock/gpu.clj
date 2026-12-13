@@ -31,6 +31,8 @@
             WGPUPassTimestampWrites WGPUPipelineLayout WGPUPipelineLayoutDescriptor
             WGPUPowerPreference WGPUPrimitiveTopology WGPUQuerySet
             WGPUQuerySetDescriptor WGPUQueryType WGPUQueue WGPURenderPassColorAttachment
+            WGPUAddressMode WGPUFilterMode WGPUMipmapFilterMode WGPUSampler
+            WGPUSamplerBindingType WGPUSamplerDescriptor
             WGPURenderPassDepthStencilAttachment WGPURenderPassDescriptor
             WGPURenderPassEncoder WGPURenderPipeline WGPURenderPipelineDescriptor
             WGPURequestAdapterCallback WGPURequestAdapterOptions
@@ -136,7 +138,8 @@
    :rgba16float {:format WGPUTextureFormat/RGBA16Float :bytes 8}
    :rgba8unorm {:format WGPUTextureFormat/RGBA8Unorm :bytes 4}
    :bgra8unorm {:format WGPUTextureFormat/BGRA8Unorm :bytes 4}
-   :r32uint {:format WGPUTextureFormat/R32Uint :bytes 4}})
+   :r32uint {:format WGPUTextureFormat/R32Uint :bytes 4}
+   :r16float {:format WGPUTextureFormat/R16Float :bytes 2}})
 
 (defn- format-of ^WGPUTextureFormat [k]
   (or (:format (formats k)) (throw (ex-info (str "unknown texture format " k) {:format k}))))
@@ -147,7 +150,8 @@
 
 (def ^:private feature-names
   {:float32-blendable WGPUFeatureName/Float32Blendable
-   :timestamp-query WGPUFeatureName/TimestampQuery})
+   :timestamp-query WGPUFeatureName/TimestampQuery
+   :shader-f16 WGPUFeatureName/ShaderF16})
 
 (defn- kebab
   "WebGPU's spelling of a jWebGPU enum constant: Float32Blendable ->
@@ -300,27 +304,31 @@
     b))
 
 (defn texture
-  "A 2D texture. `format` is a key of `formats`; `usage` a set:
-  :render-attachment :texture-binding :storage-binding :copy-src :copy-dst."
-  ^WGPUTexture [{:keys [^WGPUDevice device] :as ctx} label width height format usage]
+  "A 2D texture, or 3D with `:depth`. `format` is a key of `formats`; `usage`
+  a set: :render-attachment :texture-binding :storage-binding :copy-src
+  :copy-dst."
+  ^WGPUTexture [{:keys [^WGPUDevice device] :as ctx} label width height format usage & {:keys [depth]}]
   (let [descriptor (doto (WGPUTextureDescriptor.)
                      (.setLabel label)
-                     (.setDimension WGPUTextureDimension/_2D)
+                     (.setDimension (if depth WGPUTextureDimension/_3D WGPUTextureDimension/_2D))
                      (.setFormat (format-of format))
                      (.setMipLevelCount 1)
                      (.setSampleCount 1)
                      (.setUsage ^WGPUTextureUsage (flags WGPUTextureUsage/None texture-usages usage)))
-        _ (doto (.getSize descriptor) (.setWidth (int width)) (.setHeight (int height)) (.setDepthOrArrayLayers 1))
+        _ (doto (.getSize descriptor) (.setWidth (int width)) (.setHeight (int height)) (.setDepthOrArrayLayers (int (or depth 1))))
         t (WGPUTexture.)]
     (.createTexture device descriptor t)
     (dispose! descriptor)
     (check! ctx (str "texture " label))
     t))
 
-(defn view ^WGPUTextureView [ctx ^WGPUTexture t]
+(defn view
+  "A view of all of t; `:dimension :3d` for a 3D texture (jWebGPU can't ask
+  a texture its dimension)."
+  ^WGPUTextureView [ctx ^WGPUTexture t & {:keys [dimension]}]
   (let [descriptor (doto (WGPUTextureViewDescriptor.)
                      (.setFormat (.getFormat t))
-                     (.setDimension WGPUTextureViewDimension/_2D)
+                     (.setDimension (if (= :3d dimension) WGPUTextureViewDimension/_3D WGPUTextureViewDimension/_2D))
                      (.setBaseMipLevel 0) (.setMipLevelCount 1)
                      (.setBaseArrayLayer 0) (.setArrayLayerCount 1)
                      (.setAspect WGPUTextureAspect/All))
@@ -329,6 +337,26 @@
     (dispose! descriptor)
     (check! ctx "texture view")
     v))
+
+(defn sampler
+  "A sampler that filters linearly and repeats: what a tiling texture wants."
+  ^WGPUSampler [{:keys [^WGPUDevice device] :as ctx} label]
+  (let [descriptor (doto (WGPUSamplerDescriptor.)
+                     (.setLabel label)
+                     (.setAddressModeU WGPUAddressMode/Repeat)
+                     (.setAddressModeV WGPUAddressMode/Repeat)
+                     (.setAddressModeW WGPUAddressMode/Repeat)
+                     (.setMagFilter WGPUFilterMode/Linear)
+                     (.setMinFilter WGPUFilterMode/Linear)
+                     (.setMipmapFilter WGPUMipmapFilterMode/Nearest)
+                     (.setLodMinClamp 0.0)
+                     (.setLodMaxClamp 32.0)
+                     (.setMaxAnisotropy 1))
+        smp (WGPUSampler.)]
+    (.createSampler device descriptor smp)
+    (dispose! descriptor)
+    (check! ctx (str "sampler " label))
+    smp))
 
 (defn query-set
   "`n` timestamp queries."
@@ -349,6 +377,7 @@
       WGPUBuffer (do (.destroy ^WGPUBuffer o) (.release ^WGPUBuffer o))
       WGPUTexture (do (.destroy ^WGPUTexture o) (.release ^WGPUTexture o))
       WGPUTextureView (.release ^WGPUTextureView o)
+      WGPUSampler (.release ^WGPUSampler o)
       WGPUQuerySet (do (.destroy ^WGPUQuerySet o) (.release ^WGPUQuerySet o))
       WGPUShaderModule (.release ^WGPUShaderModule o)
       WGPUBindGroup (.release ^WGPUBindGroup o)
@@ -373,9 +402,11 @@
 
 (defn bind-group-layout
   "`entries`: [{:binding 0 :visibility #{:vertex} :buffer :read-only-storage}
-  {:binding 1 :visibility #{:fragment} :texture :unfilterable-float}]."
+  {:binding 1 :visibility #{:fragment} :texture :unfilterable-float}
+  {:binding 2 :visibility #{:fragment} :texture :float :dimension :3d}
+  {:binding 3 :visibility #{:fragment} :sampler :filtering}]."
   ^WGPUBindGroupLayout [{:keys [^WGPUDevice device] :as ctx} label entries]
-  (let [es (for [{:keys [binding visibility buffer texture]} entries]
+  (let [es (for [{:keys [binding visibility buffer texture sampler dimension]} entries]
              (let [e (WGPUBindGroupLayoutEntry.)]
                (.setBinding e (int binding))
                (.setVisibility e ^WGPUShaderStage (flags WGPUShaderStage/None stages visibility))
@@ -385,8 +416,13 @@
                (when texture
                  (doto (.getTexture e)
                    (.setSampleType ^WGPUTextureSampleType (sample-types texture))
-                   (.setViewDimension WGPUTextureViewDimension/_2D)
+                   (.setViewDimension (if (= :3d dimension) WGPUTextureViewDimension/_3D WGPUTextureViewDimension/_2D))
                    (.setMultisampled 0)))
+               (when sampler
+                 (doto (.getSampler e)
+                   (.setType (case sampler
+                               :filtering WGPUSamplerBindingType/Filtering
+                               :non-filtering WGPUSamplerBindingType/NonFiltering))))
                e))
         es (doall es)
         vector (WGPUVectorBindGroupLayoutEntry.)
@@ -399,11 +435,12 @@
     layout))
 
 (defn bind-group
-  "`entries`: [{:binding 0 :buffer b} {:binding 1 :view v}]; a buffer is bound
-  whole unless :size (and :offset) say otherwise."
+  "`entries`: [{:binding 0 :buffer b} {:binding 1 :view v} {:binding 2
+  :sampler s}]; a buffer is bound whole unless :size (and :offset) say
+  otherwise."
   ^WGPUBindGroup [{:keys [^WGPUDevice device] :as ctx} label ^WGPUBindGroupLayout layout entries]
   (let [es (doall
-            (for [{:keys [binding ^WGPUBuffer buffer ^WGPUTextureView view offset size]} entries]
+            (for [{:keys [binding ^WGPUBuffer buffer ^WGPUTextureView view ^WGPUSampler sampler offset size]} entries]
               (let [e (WGPUBindGroupEntry.)]
                 (.setBinding e (int binding))
                 (when buffer
@@ -411,6 +448,7 @@
                   (.setOffset e (long (or offset 0)))
                   (.setSize e (long (or size (u32 (.getSize buffer))))))
                 (when view (.setTextureView e view))
+                (when sampler (.setSampler e sampler))
                 e)))
         vector (WGPUVectorBindGroupEntry.)
         _ (doseq [^WGPUBindGroupEntry e es] (.push_back vector e))
@@ -583,6 +621,19 @@
     (dispose! source destination size)
     row))
 
+(defn copy-buffer-to-texture!
+  "Copies `b`, rows of `row` octets (a multiple of 256), `height` rows a
+  layer, into all of a `width` x `height` x `depth` texture."
+  [^WGPUCommandEncoder encoder ^WGPUBuffer b ^WGPUTexture t width height depth row]
+  (let [source (doto (WGPUTexelCopyBufferInfo.) (.setBuffer b))
+        _ (doto (.getLayout source) (.setOffset 0) (.setBytesPerRow (int row)) (.setRowsPerImage (int height)))
+        destination (doto (WGPUTexelCopyTextureInfo.)
+                      (.setTexture t) (.setMipLevel 0) (.setAspect WGPUTextureAspect/All))
+        _ (.set (.getOrigin destination) 0 0 0)
+        size (doto (WGPUExtent3D.) (.setWidth (int width)) (.setHeight (int height)) (.setDepthOrArrayLayers (int depth)))]
+    (.copyBufferToTexture encoder source destination size)
+    (dispose! source destination size)))
+
 (defn resolve-queries!
   "Resolves `n` timestamps from `q` into `b` (usage :query-resolve), 8 octets each."
   [^WGPUCommandEncoder encoder ^WGPUQuerySet q n ^WGPUBuffer b]
@@ -608,7 +659,13 @@
                     (onCallback [s message] (deliver status [s message])))]
      (.mapAsync b WGPUMapMode/Read 0 (int size) WGPUCallbackMode/AllowProcessEvents callback)
      (check! ctx "mapAsync")
-     (pump! ctx #(realized? status) timeout-ms "mapAsync")
+     (try
+       (pump! ctx #(realized? status) timeout-ms "mapAsync")
+       (catch Exception e
+         ;; A map left pending fails the next submit that uses the buffer,
+         ;; and wgpu-native aborts the process for it: give it up
+         (.unmap b)
+         (throw e)))
      (let [[s message] @status]
        (when-not (= WGPUMapAsyncStatus/Success s)
          (throw (ex-info (str "mapAsync: " s " " message) {:gpu/status (str s)}))))
@@ -622,6 +679,8 @@
   "The rows of a padded read-back, packed: `height` rows of `octets`."
   ^bytes [^ByteBuffer padded ^long row ^long octets ^long height]
   (let [out (byte-array (* octets height))]
-    (dotimes [y height]
-      (.get padded (* y row) out (* y octets) octets))
+    (if (= row octets)
+      (.get padded 0 out 0 (* octets height))
+      (dotimes [y height]
+        (.get padded (* y row) out (* y octets) octets)))
     out))

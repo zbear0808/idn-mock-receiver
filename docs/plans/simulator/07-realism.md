@@ -95,9 +95,10 @@ bands.
 ## Status
 
 Done, as planned unless said:
-1. Drifting haze: procedural value noise in the shader (two drifting
-   layers, three octaves each), not a 3D texture: no upload, and the
-   wrapper has no 3D textures. Its density is `density * (1 + amount * (2n
+1. Drifting haze: value noise, three octaves, baked into a tiling 3D
+   texture at start (`noise.wgsl`) and sampled at two drifting layers.
+   At first it was hashed in the shader, which was two thirds of the
+   beam pass (05-renderer.md, Speed). Its density is `density * (1 + amount * (2n
    - 1))`, so the mean stays the scene's. Falloff at the box's faces.
 2. Henyey-Greenstein with a back-scatter lobe (`idn-mock.sim.light/phase`,
    the same in WGSL).

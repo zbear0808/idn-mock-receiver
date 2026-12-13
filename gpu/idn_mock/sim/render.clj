@@ -19,7 +19,7 @@
             [idn-mock.sim.beams :as beams]
             [idn-mock.sim.light :as light]
             [idn-mock.sim.optics :as optics])
-  (:import [com.github.xpenatan.webgpu WGPURenderPassEncoder]
+  (:import [com.github.xpenatan.webgpu WGPUBuffer WGPUComputePassEncoder WGPURenderPassEncoder]
            [java.nio ByteBuffer]
            [java.util.concurrent Callable ExecutorService Executors ExecutionException ThreadFactory]))
 
@@ -32,7 +32,9 @@
 
 (def ^:private frame-octets 240)
 (def ^:private projector-octets 80)
-(def ^:private step-octets (* 4 beams/floats-per-step))
+(def ^:private step-octets
+  ;; beams.wgsl's Step
+  48)
 
 (defn- on-gpu
   "(f) on the renderer's thread; its value, or what it threw."
@@ -45,13 +47,44 @@
   (slurp (or (io/resource (str "idn_mock/sim/" file))
              (throw (ex-info (str "no shader " file " on the classpath") {:file file})))))
 
-(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer projector-buffer]} capacity]
+(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer projector-buffer noise-view noise-sampler]} capacity]
   (let [b (gpu/buffer ctx "steps" (* (long capacity) step-octets) #{:storage :copy-dst})]
     {:steps-buffer b
      :capacity capacity
      :group (gpu/bind-group ctx "beams" bgl [{:binding 0 :buffer frame-buffer}
                                              {:binding 1 :buffer b}
-                                             {:binding 2 :buffer projector-buffer}])}))
+                                             {:binding 2 :buffer projector-buffer}
+                                             {:binding 3 :view noise-view}
+                                             {:binding 4 :sampler noise-sampler}])}))
+
+(def ^:private noise-size
+  ;; Texels each way of noise.wgsl's texture (its SIZE)
+  128)
+
+(defn- noise-texture
+  "The haze's tiling noise (noise.wgsl), made on the GPU once."
+  [ctx]
+  (let [n (long noise-size)
+        row (* 2 n)
+        ^WGPUBuffer b (gpu/buffer ctx "noise texels" (* row n n) #{:storage :copy-src})
+        t (gpu/texture ctx "noise" n n :r16float #{:texture-binding :copy-dst} :depth n)
+        module (gpu/shader ctx "noise.wgsl" (shader-source "noise.wgsl"))
+        bgl (gpu/bind-group-layout ctx "noise" [{:binding 0 :visibility #{:compute} :buffer :storage}])
+        pipeline (gpu/compute-pipeline ctx {:label "noise" :module module :layout (gpu/pipeline-layout ctx "noise" [bgl])})
+        group (gpu/bind-group ctx "noise" bgl [{:binding 0 :buffer b}])]
+    (gpu/submit! ctx (fn [encoder]
+                       (gpu/compute-pass! encoder {}
+                                          (fn [^WGPUComputePassEncoder pass]
+                                            (.setPipeline pass pipeline)
+                                            (.setBindGroup pass 0 group)
+                                            ;; jWebGPU spells dispatchWorkgroups so
+                                            (.setDispatchWorkgroups pass (int (quot (quot n 2) 64)) (int n) (int n))))
+                       (gpu/copy-buffer-to-texture! encoder b t n n n row)))
+    ;; Released, not destroyed: the copy may still be running, and wgpu
+    ;; frees them once it's done
+    (.release b)
+    (gpu/release! group pipeline bgl module)
+    t))
 
 (defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
@@ -62,7 +95,10 @@
         module (gpu/shader ctx "beams.wgsl" (shader-source "beams.wgsl"))
         bgl (gpu/bind-group-layout ctx "beams" [{:binding 0 :visibility #{:vertex :fragment} :buffer :uniform}
                                                 {:binding 1 :visibility #{:vertex} :buffer :read-only-storage}
-                                                {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}])
+                                                {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}
+                                                {:binding 3 :visibility #{:fragment} :texture :float :dimension :3d}
+                                                {:binding 4 :visibility #{:fragment} :sampler :filtering}])
+        noise (noise-texture ctx)
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
         ldr (gpu/texture ctx "frame" width height format #{:render-attachment :copy-src})
         tone-module (gpu/shader ctx "tonemap.wgsl" (shader-source "tonemap.wgsl"))
@@ -85,6 +121,9 @@
                                                              :targets [{:format :rgba16float}]}))
         st {:ctx ctx :opts opts
             :bgl bgl
+            :noise noise
+            :noise-view (gpu/view ctx noise :dimension :3d)
+            :noise-sampler (gpu/sampler ctx "noise")
             :frame-buffer (gpu/buffer ctx "frame" frame-octets #{:uniform :copy-dst})
             :projector-buffer (gpu/buffer ctx "projectors" (* (long max-projectors) projector-octets) #{:storage :copy-dst})
             :pipeline (gpu/render-pipeline ctx {:label "beams" :module module
@@ -166,9 +205,10 @@
     (put-floats! b [w h (/ (* 2.0 tan-half) (double h)) (/ (* exposure-per-watt (double exposure)) (double shutter-s))])
     (put-floats! b [density (/ density (double (:albedo haze))) (:anisotropy haze) (:back-scatter haze)])
     (let [{:keys [amount scale-m seed drift-m-s]} (:noise haze)]
-      ;; The seed moves the noise far along a diagonal: another haze, the
-      ;; same one for the same seed
-      (put-floats! b [amount (/ 1.0 (double scale-m)) (* 101.37 (double (mod (long seed) 1000))) time-s])
+      ;; The seed moves the noise along a diagonal: another haze, the same
+      ;; one for the same seed. Within the texture's period (16 cells), so
+      ;; the shader's coordinates stay small
+      (put-floats! b [amount (/ 1.0 (double scale-m)) (mod (* 101.37 (double (mod (long seed) 1000))) 16.0) time-s])
       (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
     (put-floats! b [shutter-s rolling-s 0 0])
     (.flip b)))
@@ -184,31 +224,152 @@
     (when (empty? projectors) (put-floats! b (repeat 20 0)))
     (.flip b)))
 
-(defn- steps-data
-  "All the projectors' steps in one buffer, each step's last float its
-   projector's index."
-  ^ByteBuffer [projectors]
-  (let [n (reduce + (map :count projectors))
-        b (gpu/direct-buffer (* (max 1 (long n)) step-octets))
-        fb (.asFloatBuffer b)]
-    (doseq [[i {:keys [^floats steps count]}] (map-indexed vector projectors)]
-      (dotimes [k count]
-        (aset steps (+ (* k beams/floats-per-step) 7) (float i)))
-      (.put fb steps 0 (int (* (long count) beams/floats-per-step))))
-    (.limit b (int (* (max 1 (long n)) step-octets)))
-    b))
+(defn- row-cell
+  "Which rows' shutter windows a step at t (s from the window's start) falls
+   in, as a number: steps with the same one are drawn in the same rows
+   (beams.wgsl: row y is open over [(y + 0.5) / height * rolling, that +
+   shutter)). With no rolling shutter every row is open over the whole
+   window."
+  ^long [^double t ^double rolling ^double shutter ^long height]
+  (if (<= rolling 0.0)
+    0
+    (let [opened (fn ^long [^double t] (Math/max 0 (Math/min height (inc (long (Math/floor (- (/ (* t height) rolling) 0.5)))))))]
+      ;; Rows opened by t, less those closed by then
+      (+ (* (opened t) (inc height)) (opened (- t shutter))))))
 
-(defn- render! [{:keys [ctx pipeline hdr-view ldr-view tone-pipeline tone-group tone-params
-                        frame-buffer projector-buffer bloom] :as st}
-                {:keys [camera haze projectors shutter-s rolling-s time-s frame-number]}]
-  (let [n (long (reduce + (map :count projectors)))
+(def ^:private sweep-floats
+  ;; beams.wgsl's Step: dir t, light projector, dir1 duration
+  12)
+
+(def ^:private max-sweep
+  ;; Steps in one sweep at most: beams/steps cuts them 0.75 px apart, so a
+  ;; sweep turns through a dozen pixels, and the linear sweep the shader
+  ;; integrates stays within a fraction of a pixel of the beam's path
+  16)
+
+(defn- sweepable?
+  "Can step k (of the 8-float steps in a) extend the sweep of n steps from
+   step i? The same light each, evenly spaced in time, and every direction
+   within a fifth of a step's turn of the line from step i's to step k's,
+   so that the beam turned steadily."
+  [^floats a ^long i ^long n ^long k]
+  (let [per 8
+        si (* i per) sk (* k per) sl (* (+ i (dec n)) per)
+        same (fn [^long o] (let [x (aget a (+ si o)) y (aget a (+ sk o))]
+                             (<= (Math/abs (- x y)) (* 1e-5 (Math/max (Math/abs x) (Math/abs y))))))
+        dt (if (> n 1) (- (aget a (+ si per 3)) (aget a (+ si 3))) (- (aget a (+ sk 3)) (aget a (+ si 3))))
+        gap (- (aget a (+ sk 3)) (aget a (+ sl 3)))
+        m (double (- k i))
+        vx (/ (- (aget a sk) (aget a si)) m)
+        vy (/ (- (aget a (+ sk 1)) (aget a (+ si 1))) m)
+        vz (/ (- (aget a (+ sk 2)) (aget a (+ si 2))) m)
+        turn (Math/sqrt (+ (* vx vx) (* vy vy) (* vz vz)))
+        tol (* 0.2 turn)]
+    (and (< n (long max-sweep))
+         (same 4) (same 5) (same 6)
+         (pos? dt) (<= (Math/abs (- gap dt)) (* 1e-3 dt))
+         (pos? turn)
+         (loop [j 1]
+           (or (> j n)
+               (let [sj (* (+ i j) per)
+                     ex (- (aget a sj) (+ (aget a si) (* j vx)))
+                     ey (- (aget a (+ sj 1)) (+ (aget a (+ si 1)) (* j vy)))
+                     ez (- (aget a (+ sj 2)) (+ (aget a (+ si 2)) (* j vz)))]
+                 (and (<= (Math/sqrt (+ (* ex ex) (* ey ey) (* ez ez))) tol)
+                      (recur (inc j)))))))))
+
+(defn- steps-data
+  "All the projectors' steps in one buffer, as beams.wgsl's Steps, and how
+   many there are: [buffer n]. Runs of steps become one each, so the GPU
+   shades each pixel once rather than once for every quad over it:
+   - a beam that holds still: the steps after the first that go the same
+     way, in the same rows' shutter windows, add their light to it (a
+     still beam is a step a sample, a hundred quads on one line);
+   - a beam that turns steadily: steps of the same light, evenly spaced,
+     along a line, become a sweep from half a step before the first to
+     half a step after the last.
+   :merge? false draws every step as it is (for comparing)."
+  [projectors {:keys [rolling-s shutter-s height merge?] :or {merge? true}}]
+  (let [total (long (reduce + (map :count projectors)))
+        per (long beams/floats-per-step)
+        sw (long sweep-floats)
+        out (float-array (* (max 1 total) sw))
+        rolling (double (or rolling-s 0.0)) shutter (double shutter-s) height (long height)
+        ;; The run of n steps from step i of a, as sweep number at in out;
+        ;; still? when it's one step or a still beam's merged ones
+        emit! (fn [^floats a i n still? ^doubles light at projector]
+                (let [i (long i) n (long n)
+                      si (* i per) sl (* (+ i (dec n)) per) o (* (long at) sw)]
+                  (if still?
+                    (do (dotimes [c 3]
+                          (aset out (+ o c) (aget a (+ si c)))
+                          (aset out (+ o 8 c) (aget a (+ si c))))
+                        (aset out (+ o 3) (aget a (+ si 3)))
+                        (aset out (+ o 11) (float 0.0)))
+                    (let [half (/ 0.5 (double (dec n)))
+                          dt (- (aget a (+ si per 3)) (aget a (+ si 3)))]
+                      (dotimes [c 3]
+                        (let [v (- (aget a (+ sl c)) (aget a (+ si c)))]
+                          (aset out (+ o c) (float (- (aget a (+ si c)) (* half v))))
+                          (aset out (+ o 8 c) (float (+ (aget a (+ sl c)) (* half v))))))
+                      (aset out (+ o 3) (float (- (aget a (+ si 3)) (* 0.5 dt))))
+                      (aset out (+ o 11) (float (* n dt)))))
+                  (dotimes [c 3] (aset out (+ o 4 c) (float (aget light c))))
+                  (aset out (+ o 7) (float projector))))
+        n (loop [[p & more] projectors pi 0 at 0]
+            (if-not p
+              at
+              (let [^floats a (:steps p)
+                    c (long (:count p))
+                    light (double-array 3)
+                    take! (fn [^long k] (dotimes [ch 3] (aset light ch (double (aget a (+ (* k per) 4 ch))))))
+                    add! (fn [^long k] (dotimes [ch 3] (aset light ch (+ (aget light ch) (aget a (+ (* k per) 4 ch))))))
+                    cell (fn ^long [^long k] (row-cell (aget a (+ (* k per) 3)) rolling shutter height))
+                    at (if (zero? c)
+                         at
+                         (do (take! 0)
+                             (loop [k 1 i 0 n 1 still? true at at]
+                               (if (>= k c)
+                                 (do (emit! a i n still? light at pi) (inc at))
+                                 (let [sk (* k per) si (* i per)
+                                       same-way? (and (== (aget a sk) (aget a si))
+                                                      (== (aget a (+ sk 1)) (aget a (+ si 1)))
+                                                      (== (aget a (+ sk 2)) (aget a (+ si 2))))]
+                                   (cond
+                                     (not merge?)
+                                     (do (emit! a i n still? light at pi)
+                                         (take! k)
+                                         (recur (inc k) k 1 true (inc at)))
+
+                                     (and still? same-way? (== (cell k) (cell i)))
+                                     (do (add! k) (recur (inc k) i (inc n) true at))
+
+                                     (and (or (== n 1) (not still?)) (not same-way?) (sweepable? a i n k))
+                                     (do (add! k) (recur (inc k) i (inc n) false at))
+
+                                     :else
+                                     (do (emit! a i n still? light at pi)
+                                         (take! k)
+                                         (recur (inc k) k 1 true (inc at)))))))))]
+                (recur more (inc pi) (long at)))))
+        b (gpu/direct-buffer (* (max 1 (long n)) sw 4))]
+    (.put (.asFloatBuffer b) out 0 (int (* (long n) sw)))
+    (.limit b (int (* (max 1 (long n)) sw 4)))
+    [b n]))
+
+(defn- render! [{:keys [ctx pipeline hdr-view ldr ldr-view ldr-readback tone-pipeline tone-group tone-params
+                        frame-buffer projector-buffer bloom opts] :as st}
+                {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?]}]
+  (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
+                                          :height (second (:resolution camera))})
+        n (long n)
         st (if (> n (long (:capacity st)))
              (do (gpu/release! (:steps-buffer st) (:group st))
                  (merge st (make-steps-buffer ctx st (* 2 n))))
              st)]
     (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
-    (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 (steps-data projectors)))
+    (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
     (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) 0]) (.flip)))
     (gpu/submit! ctx
                  (fn [encoder]
@@ -218,7 +379,8 @@
                                          (.setPipeline pass pipeline)
                                          (.setBindGroup pass 0 (:group st))
                                          (.draw pass 6 (int n) 0 0))))
-                   (doseq [{:keys [pipeline group target]} bloom]
+                   ;; No bloom, no glow to make: the tone map adds none of it
+                   (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
                      (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}
                                        (fn [^WGPURenderPassEncoder pass]
                                          (.setPipeline pass pipeline)
@@ -228,12 +390,16 @@
                                      (fn [^WGPURenderPassEncoder pass]
                                        (.setPipeline pass tone-pipeline)
                                        (.setBindGroup pass 0 tone-group)
-                                       (.draw pass 3 1 0 0)))))
+                                       (.draw pass 3 1 0 0)))
+                   ;; The frame's read-back in the same submit: one trip to
+                   ;; the GPU a frame, not two
+                   (gpu/copy-texture-to-buffer! encoder ldr ldr-readback (:width opts) (:height opts) 4)))
     st))
 
-(defn- read-ldr [{:keys [ctx ldr ldr-readback ^ByteBuffer ldr-out ldr-row opts]}]
+(defn- read-ldr
+  "The frame render! drew, once the GPU has finished it."
+  [{:keys [ctx ldr-readback ^ByteBuffer ldr-out ldr-row opts]}]
   (let [{:keys [width height]} opts]
-    (gpu/submit! ctx #(gpu/copy-texture-to-buffer! % ldr ldr-readback width height 4))
     (gpu/unpad (gpu/read-buffer! ctx ldr-readback (* (long ldr-row) (long height)) ldr-out 10000)
                ldr-row (* 4 (long width)) height)))
 
@@ -261,7 +427,8 @@
    (beams/steps, with each projector's :beam and :wavelength-nm).
    Returns the frame as byte[] RGBA (or BGRA, see renderer), rows top to
    bottom; with :float? true,
-   {:rgba byte[] :light float[]} with the float image as well."
+   {:rgba byte[] :light float[]} with the float image as well. :merge?
+   false draws each step on its own, not runs of them as one (steps-data)."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []
               (let [st (render! @state job)]
@@ -269,3 +436,17 @@
                 (if float?
                   {:rgba (read-ldr st) :light (read-hdr st)}
                   (read-ldr st))))))
+
+(defn submit-frame!
+  "frame! without waiting: renders job on the renderer's thread, then calls
+   (f frame gpu-ms) there, with how long the GPU's part took. Returns a
+   Future of f's value, so a caller can keep one frame in flight while it
+   gets the next ready."
+  ^java.util.concurrent.Future [{:keys [^ExecutorService executor state]} job f]
+  (.submit executor
+           ^Callable (fn []
+                       (let [started (System/nanoTime)
+                             st (render! @state job)]
+                         (reset! state st)
+                         (let [frame (read-ldr st)]
+                           (f frame (/ (- (System/nanoTime) started) 1e6)))))))

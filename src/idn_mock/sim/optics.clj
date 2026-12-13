@@ -123,6 +123,66 @@
             d (rotate m (direction mapping (* hx (double zx)) (* hy (double zy))))]
         (conj d shown?)))))
 
+(definterface Beam
+  (^long aim [^double x ^double y ^doubles out]))
+
+(defn beam-fn
+  "projector-fn without the boxing, for the renderer's inner loop: (.aim b x
+   y out) puts the direction in out[0..2] and returns 0 when the sample
+   doesn't show, 1 when it does, 2 when it was clipped. The same arithmetic
+   in the same order, so the same doubles."
+  ^Beam [{:keys [rotation scan-deg mapping]
+          {:keys [scale offset rotate-deg keystone flip-x? flip-y? masks]
+           :or {scale [1 1] offset [0 0] rotate-deg 0 keystone [0 0]}} :zone}]
+  (let [[sx sy] (map double scale)
+        [ox oy] (map double offset)
+        [kx ky] (map double keystone)
+        sx (double sx) sy (double sy) ox (double ox) oy (double oy) kx (double kx) ky (double ky)
+        a (rad (double rotate-deg))
+        c (Math/cos a) s (Math/sin a)
+        fx (if flip-x? -1.0 1.0)
+        fy (if flip-y? -1.0 1.0)
+        ^doubles masks (double-array (mapcat (fn [{[x0 y0] :min [x1 y1] :max}] [x0 y0 x1 y1]) masks))
+        nm (quot (alength masks) 4)
+        ^doubles m (pose rotation)
+        [scx scy] scan-deg
+        hx (/ (rad (double scx)) 2.0)
+        hy (/ (rad (double scy)) 2.0)
+        galvo? (case mapping :galvo true :flat false)]
+    (reify Beam
+      (aim [_ x y out]
+        (let [x (* fx sx x)
+              y (* fy sy y)
+              xr (- (* c x) (* s y))
+              yr (+ (* s x) (* c y))
+              xk (* xr (+ 1.0 (* ky yr)))
+              yk (* yr (+ 1.0 (* kx xr)))
+              x (+ xk ox)
+              y (+ yk oy)
+              masked? (loop [i 0]
+                        (cond (>= i nm) false
+                              (let [k (* 4 i)]
+                                (and (<= (aget masks k) x (aget masks (+ k 2)))
+                                     (<= (aget masks (+ k 1)) y (aget masks (+ k 3))))) true
+                              :else (recur (inc i))))
+              cx (clip x) cy (clip y)
+              ax (* hx cx) ay (* hy cy)]
+          (if galvo?
+            (let [ca (Math/cos ax)
+                  dx (- (Math/sin ax)) dy (* ca (Math/sin ay)) dz (* ca (Math/cos ay))]
+              (aset out 0 (+ (* (aget m 0) dx) (* (aget m 1) dy) (* (aget m 2) dz)))
+              (aset out 1 (+ (* (aget m 3) dx) (* (aget m 4) dy) (* (aget m 5) dz)))
+              (aset out 2 (+ (* (aget m 6) dx) (* (aget m 7) dy) (* (aget m 8) dz))))
+            (let [tx (- (Math/tan ax)) ty (Math/tan ay)
+                  n (Math/sqrt (+ (* tx tx) (* ty ty) 1.0))
+                  dx (/ tx n) dy (/ ty n) dz (/ 1.0 n)]
+              (aset out 0 (+ (* (aget m 0) dx) (* (aget m 1) dy) (* (aget m 2) dz)))
+              (aset out 1 (+ (* (aget m 3) dx) (* (aget m 4) dy) (* (aget m 5) dz)))
+              (aset out 2 (+ (* (aget m 6) dx) (* (aget m 7) dy) (* (aget m 8) dz)))))
+          (cond masked? 0
+                (or (not (== cx x)) (not (== cy y))) 2
+                :else 1))))))
+
 ;; The camera
 
 (defn- sub [[ax ay az] [bx by bz]] [(- ax bx) (- ay by) (- az bz)])
