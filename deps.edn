@@ -58,7 +58,25 @@
 
   ;; clj -T:build uber :platform :<platform>
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}}
-          :ns-default build}}
+          :ns-default build}
+
+  ;; The simulator's GPU side: jWebGPU (wgpu-native over FFM, Java 25). Every
+  ;; desktop platform's natives are here: the files have different names and
+  ;; jParser's loader picks the one for this OS and arch, so there's one alias,
+  ;; not one per platform. Add a JavaFX alias as well: clj -M:<platform>:sim ...
+  :sim {:extra-paths ["gpu"]
+        :extra-deps {com.github.xpenatan.jWebGPU/webgpu-desktop-ffm {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_arm64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
+        :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                   "--enable-native-access=ALL-UNNAMED"]}
+
+  ;; The GPU spike (docs/plans/simulator/02-gpu-spike.md): a report and
+  ;; target/gpu-check.png. clj -M:<platform>:sim:gpu-check [--no-fx]
+  :gpu-check {:extra-paths ["dev"]
+              :main-opts ["-m" "gpu-check"]}}
 
  ;; laser-show's svglib comes from jitpack, so :interop needs it
  :mvn/repos {"jitpack" {:url "https://jitpack.io"}}}
