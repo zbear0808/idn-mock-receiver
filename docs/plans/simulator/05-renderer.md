@@ -98,6 +98,33 @@ one:
 - light stops at the haze box;
 - a beam farther away is dimmer as 1/d.
 
+## Status
+
+Done: `beams.wgsl`, `tonemap.wgsl`, `idn-mock.sim.render` (its own GPU
+thread, rgba32float, read-back), `idn-mock.sim.beams` and
+`idn-mock.sim.track` on the CPU; `gpu-test/idn_mock/sim/render_test.clj`
+passes on the M1 (`clj -M:mac-arm:sim:gpu-test`). The plan's "beam and fan
+add up to the same light" became the sound version: a sweep's light is
+that of still beams spread over its angles. Henyey-Greenstein is in
+already (g from the scene); the rest of step 7 isn't.
+
+Measured on the M1 at 1920x1080, four projectors each drawing a 4000-point
+circle in a 1/60 s shutter (about 30k steps), docs/scenes/example.edn:
+
+| | ms |
+|---|---|
+| Expanding samples to steps (CPU) | 130-190 |
+| A frame, no beams (clear, tone map, read-back) | 11 |
+| A frame with the steps | 80-93 |
+
+Short of the 20 ms aimed at. Where it goes, for later: every step draws
+its beam's whole length on the image, so fragments are steps x beam length
+x width (a fan of 1000-pixel beams is ~150M fragments, through a heavier
+shader than the spike's quads); and the expansion allocates per step. A
+video at 30 fps renders a minute in a few minutes, which will do for step
+6; the preview (step 8) wants half resolution, or the expansion in a
+compute shader and fans drawn as sheets.
+
 ## Done when
 
 The tests pass on the M1, a still frame of `docs/scenes/example.edn` with

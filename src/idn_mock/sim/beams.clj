@@ -42,40 +42,44 @@
         far (min (double bx) (double by) (double bz))]
     (if (> far near) far 0.0)))
 
+(def ^:private ^:const near-m
+  ;; Closer than this to the camera a beam is wide on the image and passes
+  ;; quickly: its motion there doesn't set the step size
+  2.0)
+
 (defn- screen-move
   "How far, in pixels, the beam moves on the image between directions a and
-   b, measured where it moves most of the points looked at: a third, two
-   thirds and all of the way to where it leaves the haze."
-  [camera origin a b reach]
+   b, where it moves most of the points looked at along it (a quarter, a
+   half, three quarters and all of the way to where it leaves the haze),
+   leaving out those behind or within near-m of the camera; nil when none
+   is in front."
+  [project origin a b reach]
   (let [at (fn [[dx dy dz] ^double r]
              (let [[ox oy oz] origin]
                [(+ (double ox) (* r (double dx))) (+ (double oy) (* r (double dy))) (+ (double oz) (* r (double dz)))]))
-        [w h] (:resolution camera)]
-    (reduce max 0.0
-            (for [f [0.33 0.66 1.0]
-                  :let [r (* (double reach) (double f))
-                        pa (optics/project camera (at a r))
-                        pb (optics/project camera (at b r))]]
-              (if (and pa pb)
+        moves (for [f [0.25 0.5 0.75 1.0]
+                    :let [r (* (double reach) (double f))
+                          pa (project (at a r))
+                          pb (project (at b r))]
+                    :when (and pa pb (> (double (nth pa 2)) near-m) (> (double (nth pb 2)) near-m))]
                 (Math/hypot (- (double (first pa)) (double (first pb)))
-                            (- (double (second pa)) (double (second pb))))
-                ;; Behind the camera: the angle, as pixels at the fov's scale
-                (let [cos (min 1.0 (reduce + (map * a b)))]
-                  (* (Math/acos cos) (/ (double h) (Math/toRadians (double (:fov-deg camera))))
-                     (/ (max (double w) (double h)) (double h)))))))))
+                            (- (double (second pa)) (double (second pb)))))]
+    (when (seq moves) (reduce max moves))))
 
 (defn steps
   "The beam steps of projector p in the window [t0, t1) (ns), from samples
    as idn-mock.sim.track/window gives them. opts:
    - :camera, :box - the scene's camera and haze box
+   - :project - optics/projector of the camera, to make it once a frame
    - :step-px - the most a step may move on the image (default 0.75)
    - :max-steps - a segment's most (default 4096)
    Returns {:origin :steps float[] :count n :light [r g b] (joules)
             :clipped n (steps clipped to the scan's edge)}."
   [{:keys [position power-w] :as p} {:keys [n ^longs t ^doubles x ^doubles y ^doubles r ^doubles g ^doubles b]}
-   t0 t1 {:keys [camera box step-px max-steps] :or {step-px 0.75 max-steps 4096}}]
+   t0 t1 {:keys [camera box step-px max-steps] :or {step-px 0.75 max-steps 4096} :as opts}]
   (let [t0 (long t0) t1 (long t1) n (long n)
         beam (optics/projector-fn p)
+        project (or (:project opts) (optics/projector camera))
         pr (double (:r power-w)) pg (double (:g power-w)) pb (double (:b power-w))
         out (java.util.ArrayList.)
         light (double-array 3)
@@ -97,7 +101,7 @@
                   da (dir-at ua) db (dir-at ub)
                   mid (dir-at (* 0.5 (+ ua ub)))
                   reach (box-exit position (subvec mid 0 3) box)
-                  moved (if (pos? reach) (screen-move camera position (subvec da 0 3) (subvec db 0 3) reach) 0.0)
+                  moved (or (when (pos? reach) (screen-move project position (subvec da 0 3) (subvec db 0 3) reach)) 0.0)
                   k (long (min max-steps (max 1 (long (Math/ceil (/ moved step-px))))))
                   seg-s (/ (double (- cb ca)) 1e9)
                   dt (/ seg-s (double k))]

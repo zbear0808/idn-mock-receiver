@@ -163,20 +163,28 @@
                     0 0 (/ far (- near far)) -1
                     0 0 (/ (* near far) (- near far)) 0]))))
 
-(defn- mat4-apply [^doubles m [x y z w]]
-  (let [x (double x) y (double y) z (double z) w (double w)]
-    (mapv (fn [r] (+ (* (aget m r) x) (* (aget m (+ 4 r)) y) (* (aget m (+ 8 r)) z) (* (aget m (+ 12 r)) w)))
-          (range 4))))
+(defn projector
+  "A function of a point in the room to where it lands on the camera's
+   image: [px py depth], pixels from the top left and the distance along the
+   view, or nil when it is behind the camera. The matrices are made once."
+  [camera]
+  (let [^doubles v (view camera)
+        ^doubles p (projection camera)
+        [w h] (:resolution camera)
+        w (double w) h (double h)]
+    (fn [[x y z]]
+      (let [x (double x) y (double y) z (double z)
+            row (fn ^double [^long r] (+ (* (aget v r) x) (* (aget v (+ 4 r)) y) (* (aget v (+ 8 r)) z) (aget v (+ 12 r))))
+            vx (row 0) vy (row 1) vz (row 2)
+            cx (+ (* (aget p 0) vx) (* (aget p 4) vy) (* (aget p 8) vz) (aget p 12))
+            cy (+ (* (aget p 1) vx) (* (aget p 5) vy) (* (aget p 9) vz) (aget p 13))
+            cw (+ (* (aget p 3) vx) (* (aget p 7) vy) (* (aget p 11) vz) (aget p 15))]
+        (when (pos? cw)
+          [(* (+ 1.0 (/ cx cw)) 0.5 w)
+           (* (- 1.0 (/ cy cw)) 0.5 h)
+           (- vz)])))))
 
 (defn project
-  "Where a point in the room lands on the camera's image: [px py depth] in
-   pixels from the top left, depth the distance along the view, or nil
-   when it is behind the camera."
-  [camera [x y z]]
-  (let [[vx vy vz vw] (mat4-apply (view camera) [x y z 1.0])
-        [cx cy _ cw] (mat4-apply (projection camera) [vx vy vz vw])
-        [w h] (:resolution camera)]
-    (when (pos? (double cw))
-      [(* (+ 1.0 (/ (double cx) (double cw))) 0.5 (double w))
-       (* (- 1.0 (/ (double cy) (double cw))) 0.5 (double h))
-       (- (double vz))])))
+  "Where a point in the room lands on the camera's image (see projector)."
+  [camera point]
+  ((projector camera) point))
