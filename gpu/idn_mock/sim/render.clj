@@ -17,6 +17,7 @@
   (:require [clojure.java.io :as io]
             [idn-mock.gpu :as gpu]
             [idn-mock.sim.beams :as beams]
+            [idn-mock.sim.light :as light]
             [idn-mock.sim.optics :as optics])
   (:import [com.github.xpenatan.webgpu WGPURenderPassEncoder]
            [java.nio ByteBuffer]
@@ -29,8 +30,8 @@
   ;; the camera comes out bright but not white
   4000.0)
 
-(def ^:private frame-octets 192)
-(def ^:private projector-octets 32)
+(def ^:private frame-octets 240)
+(def ^:private projector-octets 80)
 (def ^:private step-octets (* 4 beams/floats-per-step))
 
 (defn- on-gpu
@@ -66,9 +67,22 @@
         ldr (gpu/texture ctx "frame" width height :rgba8unorm #{:render-attachment :copy-src})
         tone-module (gpu/shader ctx "tonemap.wgsl" (shader-source "tonemap.wgsl"))
         tone-bgl (gpu/bind-group-layout ctx "tonemap" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}
-                                                       {:binding 1 :visibility #{:fragment} :buffer :uniform}])
+                                                       {:binding 1 :visibility #{:fragment} :buffer :uniform}
+                                                       {:binding 2 :visibility #{:fragment} :texture :unfilterable-float}])
         tone-params (gpu/buffer ctx "tonemap params" 16 #{:uniform :copy-dst})
         hdr-view (gpu/view ctx hdr)
+        ;; Bloom: a quarter of the size, blurred one way into b, back into a
+        qw (max 1 (quot (long width) 4)) qh (max 1 (quot (long height) 4))
+        glow-a (gpu/texture ctx "glow a" qw qh :rgba16float #{:render-attachment :texture-binding})
+        glow-b (gpu/texture ctx "glow b" qw qh :rgba16float #{:render-attachment :texture-binding})
+        glow-a-view (gpu/view ctx glow-a)
+        glow-b-view (gpu/view ctx glow-b)
+        bloom-module (gpu/shader ctx "bloom.wgsl" (shader-source "bloom.wgsl"))
+        bloom-bgl (gpu/bind-group-layout ctx "bloom" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}])
+        bloom-layout (gpu/pipeline-layout ctx "bloom" [bloom-bgl])
+        bloom-pipeline (fn [entry] (gpu/render-pipeline ctx {:label (str "bloom " entry) :module bloom-module
+                                                             :layout bloom-layout :fragment entry
+                                                             :targets [{:format :rgba16float}]}))
         st {:ctx ctx :opts opts
             :bgl bgl
             :frame-buffer (gpu/buffer ctx "frame" frame-octets #{:uniform :copy-dst})
@@ -79,7 +93,14 @@
             :hdr hdr :hdr-view hdr-view
             :ldr ldr :ldr-view (gpu/view ctx ldr)
             :tone-params tone-params
-            :tone-group (gpu/bind-group ctx "tonemap" tone-bgl [{:binding 0 :view hdr-view} {:binding 1 :buffer tone-params}])
+            :tone-group (gpu/bind-group ctx "tonemap" tone-bgl [{:binding 0 :view hdr-view} {:binding 1 :buffer tone-params}
+                                                                {:binding 2 :view glow-a-view}])
+            :bloom [{:pipeline (bloom-pipeline "fs_down") :target glow-a-view
+                     :group (gpu/bind-group ctx "bloom down" bloom-bgl [{:binding 0 :view hdr-view}])}
+                    {:pipeline (bloom-pipeline "fs_blur_h") :target glow-b-view
+                     :group (gpu/bind-group ctx "bloom h" bloom-bgl [{:binding 0 :view glow-a-view}])}
+                    {:pipeline (bloom-pipeline "fs_blur_v") :target glow-a-view
+                     :group (gpu/bind-group ctx "bloom v" bloom-bgl [{:binding 0 :view glow-b-view}])}]
             :tone-pipeline (gpu/render-pipeline ctx {:label "tonemap" :module tone-module
                                                      :layout (gpu/pipeline-layout ctx "tonemap" [tone-bgl])
                                                      :targets [{:format :rgba8unorm}]})
@@ -112,9 +133,9 @@
   (doseq [x xs] (.putFloat b (float x))))
 
 (defn- frame-uniform
-  "The Frame struct of beams.wgsl for camera, haze and a shutter of
-   shutter-s seconds."
-  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s]
+  "The Frame struct of beams.wgsl for camera, haze, a shutter of shutter-s
+   seconds (its rolling sweep rolling-s), time-s into the film."
+  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s]
   (let [[w h] resolution
         b (gpu/direct-buffer frame-octets)
         vp (let [v (optics/view camera) p (optics/projection camera)
@@ -141,15 +162,24 @@
     (put-floats! b (conj f 0))
     (put-floats! b [x0 y0 z0 0 x1 y1 z1 0])
     (put-floats! b [w h (/ (* 2.0 tan-half) (double h)) (/ (* exposure-per-watt (double exposure)) (double shutter-s))])
-    (put-floats! b [density (/ density (double (:albedo haze))) (:anisotropy haze) 0])
+    (put-floats! b [density (/ density (double (:albedo haze))) (:anisotropy haze) (:back-scatter haze)])
+    (let [{:keys [amount scale-m seed drift-m-s]} (:noise haze)]
+      ;; The seed moves the noise far along a diagonal: another haze, the
+      ;; same one for the same seed
+      (put-floats! b [amount (/ 1.0 (double scale-m)) (* 101.37 (double (mod (long seed) 1000))) time-s])
+      (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
+    (put-floats! b [shutter-s rolling-s 0 0])
     (.flip b)))
 
 (defn- projectors-uniform ^ByteBuffer [projectors]
   (let [b (gpu/direct-buffer (* (max 1 (count projectors)) projector-octets))]
-    (doseq [{:keys [origin beam]} projectors]
+    (doseq [{:keys [origin beam wavelength-nm]} projectors]
       (put-floats! b (concat origin [(/ (double (:diameter-mm beam 4)) 1000.0)
-                                     (/ (double (:divergence-mrad beam 1)) 1000.0) 0 0 0])))
-    (when (empty? projectors) (put-floats! b (repeat 8 0)))
+                                     (/ (double (:divergence-mrad beam 1)) 1000.0) 0 0 0]))
+      (let [m (light/colour-matrix (or wavelength-nm {:r 638 :g 532 :b 460}))]
+        (doseq [j (range 3)]
+          (put-floats! b (concat (subvec m (* 3 j) (* 3 (inc j))) [0])))))
+    (when (empty? projectors) (put-floats! b (repeat 20 0)))
     (.flip b)))
 
 (defn- steps-data
@@ -167,17 +197,17 @@
     b))
 
 (defn- render! [{:keys [ctx pipeline hdr-view ldr-view tone-pipeline tone-group tone-params
-                        frame-buffer projector-buffer] :as st}
-                {:keys [camera haze projectors shutter-s frame-number]}]
+                        frame-buffer projector-buffer bloom] :as st}
+                {:keys [camera haze projectors shutter-s rolling-s time-s frame-number]}]
   (let [n (long (reduce + (map :count projectors)))
         st (if (> n (long (:capacity st)))
              (do (gpu/release! (:steps-buffer st) (:group st))
                  (merge st (make-steps-buffer ctx st (* 2 n))))
              st)]
-    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s))
+    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 (steps-data projectors)))
-    (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) 0 0 0]) (.flip)))
+    (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) 0]) (.flip)))
     (gpu/submit! ctx
                  (fn [encoder]
                    (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
@@ -186,6 +216,12 @@
                                          (.setPipeline pass pipeline)
                                          (.setBindGroup pass 0 (:group st))
                                          (.draw pass 6 (int n) 0 0))))
+                   (doseq [{:keys [pipeline group target]} bloom]
+                     (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}
+                                       (fn [^WGPURenderPassEncoder pass]
+                                         (.setPipeline pass pipeline)
+                                         (.setBindGroup pass 0 group)
+                                         (.draw pass 3 1 0 0))))
                    (gpu/render-pass! encoder {:target ldr-view :clear [0 0 0 1]}
                                      (fn [^WGPURenderPassEncoder pass]
                                        (.setPipeline pass tone-pipeline)
@@ -217,9 +253,10 @@
       (finally (gpu/release! b)))))
 
 (defn frame!
-  "Render a frame: {:camera :haze (the scene's) :shutter-s :frame-number
-   :projectors [{:origin [x y z] :beam {:diameter-mm :divergence-mrad}
-   :steps float[] :count n}]} (beams/steps, with each projector's :beam).
+  "Render a frame: {:camera :haze (the scene's) :shutter-s :rolling-s
+   :time-s :frame-number :projectors [{:origin [x y z] :beam {:diameter-mm
+   :divergence-mrad} :wavelength-nm {:r :g :b} :steps float[] :count n}]}
+   (beams/steps, with each projector's :beam and :wavelength-nm).
    Returns the frame as byte[] RGBA, rows top to bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well."
   [{:keys [state] :as r} {:keys [float?] :as job}]

@@ -92,6 +92,29 @@ when g > 0; the tone map of a negative-component colour has no negative
 or NaN pixels; a rolling shutter splits a still beam that blinks into
 bands.
 
+## Status
+
+Done, as planned unless said:
+1. Drifting haze: procedural value noise in the shader (two drifting
+   layers, three octaves each), not a 3D texture: no upload, and the
+   wrapper has no 3D textures. Its density is `density * (1 + amount * (2n
+   - 1))`, so the mean stays the scene's. Falloff at the box's faces.
+2. Henyey-Greenstein with a back-scatter lobe (`idn-mock.sim.light/phase`,
+   the same in WGSL).
+3. Extinction at the mean density.
+4. Beam size (step 5).
+5. Laser colours: Wyman-Sloan-Shirley's fit, a colour matrix a projector
+   in the shader, white added out of gamut, ACES (Narkowicz's fit).
+6. Bloom: one quarter-size level blurred both ways (13 taps), not five
+   halvings: enough for the glow, three cheap passes.
+7. The galvos' response (`light/galvo`, in the track, state carried).
+   Colour shift: not yet.
+8. Shutter, eye mode, rolling shutter, grain.
+
+Tests: `test/idn_mock/sim/light_test.clj`, and the step 7 part of
+`gpu-test/idn_mock/sim/render_test.clj` (drift, seeds, forward
+scattering, laser colours, bloom, rolling shutter).
+
 ## Done when
 
 The tests pass, and side by side with a phone video of a real beam show in

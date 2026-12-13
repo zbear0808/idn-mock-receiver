@@ -40,7 +40,8 @@
      :start-ns (long start-ns)
      :tracks (mapv (fn [p]
                      (let [f [(get-in p [:unit :name]) (get-in p [:unit :service])]]
-                       (track/track (timeline/feed (timeline/timeline (scanner-opts p)) (get by f [])))))
+                       (track/track (timeline/feed (timeline/timeline (scanner-opts p)) (get by f []))
+                                    {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))})))
                    (:projectors scene))}))
 
 (defn of-recording
@@ -52,12 +53,18 @@
         last-ns (reduce max (long started-ns) (map :ns events))]
     [(film scene events started-ns) (/ (- last-ns (long started-ns)) 1e9)]))
 
+(defn rolling-ns
+  "How much later the bottom row's shutter opens than the top's."
+  ^long [{:keys [rolling-shutter-ms]}]
+  (long (* 1e6 (double (or rolling-shutter-ms 0)))))
+
 (defn frame-window
-  "[t0 t1] of video frame k, in ns, from from-s seconds into the film."
+  "[t0 t1] of video frame k, in ns, from from-s seconds into the film: from
+   the top row's shutter opening to the bottom row's closing."
   [{:keys [scene start-ns]} k from-s]
   (let [cam (:camera scene)
         t0 (+ (long start-ns) (long (* 1e9 (double from-s))) (long (/ (* 1e9 (double k)) (double (:fps cam)))))]
-    [t0 (+ t0 (shutter-ns cam))]))
+    [t0 (+ t0 (shutter-ns cam) (rolling-ns cam))]))
 
 (defn frame
   "[film' job]: video frame k (from from-s seconds in), as render/frame!
@@ -69,12 +76,14 @@
         [tracks projectors] (reduce (fn [[trs ps] [tr p]]
                                       (let [[tr samples] (track/window tr t0 t1)]
                                         [(conj trs tr)
-                                         (conj ps (assoc (beams/steps p samples t0 t1 opts) :beam (:beam p)))]))
+                                         (conj ps (assoc (beams/steps p samples t0 t1 opts)
+                                                         :beam (:beam p) :wavelength-nm (:wavelength-nm p)))]))
                                     [[] []]
                                     (map vector tracks (:projectors scene)))]
     [(assoc film :tracks tracks)
      {:camera cam :haze (:haze scene) :projectors projectors
-      :shutter-s (/ (- t1 t0) 1e9) :frame-number k}]))
+      :shutter-s (/ (shutter-ns cam) 1e9) :rolling-s (/ (rolling-ns cam) 1e9)
+      :time-s (/ (- t0 (long (:start-ns film))) 1e9) :frame-number k}]))
 
 (defn with-camera
   "scene with camera settings overridden (nil ones left as they are)."

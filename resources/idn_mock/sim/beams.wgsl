@@ -10,6 +10,10 @@
 // steradian towards the camera; a metre of beam covers sin(alpha) / s of the
 // image's angle). Across the line the light is spread by a Gaussian of the
 // beam's width, at least a pixel, normalised so that it adds up to one pixel.
+//
+// The haze isn't even: its density is drifting 3D value noise, thinning
+// towards the box's faces. Light is per laser line (joules) and becomes
+// linear sRGB through the projector's colour matrix (its wavelengths).
 
 struct Frame {
   view_proj: mat4x4f,
@@ -20,7 +24,10 @@ struct Frame {
   box_min: vec4f,
   box_max: vec4f,
   viewport: vec4f,    // width, height, radians per pixel, exposure (per joule)
-  haze: vec4f,        // density (scattering per metre), extinction per metre, g, 0
+  haze: vec4f,        // density (scattering per metre), extinction per metre, g, back-scatter
+  noise: vec4f,       // amount, 1 / scale (per metre), seed offset, time (s)
+  drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
+  shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s)
 }
 
 struct Step {
@@ -33,6 +40,9 @@ struct Step {
 struct Projector {
   origin: vec4f,      // xyz; w: the beam's diameter, metres
   beam: vec4f,        // x: divergence, radians (full angle)
+  red: vec4f,         // linear sRGB of a joule of each line
+  green: vec4f,
+  blue: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -45,6 +55,7 @@ struct Varyings {
   @location(1) @interpolate(flat) dir: vec3f,
   @location(2) @interpolate(flat) light: vec3f,
   @location(3) @interpolate(flat) span: vec4f,   // where it enters and leaves the haze (m), diameter (m), divergence
+  @location(4) @interpolate(flat) t: f32,
 }
 
 const PI: f32 = 3.14159265;
@@ -116,7 +127,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   v.position = vec4f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0, 0.5, 1.0);
   v.origin = o;
   v.dir = s.dir;
-  v.light = s.light;
+  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+  v.t = s.t;
   v.span = vec4f(span.x, reach, p.origin.w, p.beam.x);
   return v;
 }
@@ -126,8 +138,58 @@ fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
   return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-6), 1.5));
 }
 
+// The forward lobe, and a little back-scatter so beams seen from behind
+// still show (idn-mock.sim.light/phase)
+fn phase(cos_theta: f32) -> f32 {
+  let b = frame.haze.w;
+  return (1.0 - b) * henyey_greenstein(cos_theta, frame.haze.z) + b * henyey_greenstein(cos_theta, -0.3);
+}
+
+fn hash3(p: vec3i) -> f32 {
+  var h = u32(p.x) * 73856093u ^ u32(p.y) * 19349663u ^ u32(p.z) * 83492791u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return f32(h & 0xffffu) / 65535.0;
+}
+
+// Value noise in 0..1, smooth between lattice points
+fn value_noise(p: vec3f) -> f32 {
+  let i = vec3i(floor(p));
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = mix(mix(hash3(i), hash3(i + vec3i(1, 0, 0)), u.x),
+              mix(hash3(i + vec3i(0, 1, 0)), hash3(i + vec3i(1, 1, 0)), u.x), u.y);
+  let b = mix(mix(hash3(i + vec3i(0, 0, 1)), hash3(i + vec3i(1, 0, 1)), u.x),
+              mix(hash3(i + vec3i(0, 1, 1)), hash3(i + vec3i(1, 1, 1)), u.x), u.y);
+  return mix(a, b, u.z);
+}
+
+fn fbm(p: vec3f) -> f32 {
+  return 0.5 * value_noise(p) + 0.3 * value_noise(p * 2.03 + 17.0) + 0.2 * value_noise(p * 4.01 + 31.0);
+}
+
+// The haze's density at a point, relative to the scene's: two layers of
+// drifting noise (the second smaller and faster), 1 on average, and thinning
+// over the falloff towards the box's faces
+fn density_at(p: vec3f) -> f32 {
+  let k = frame.noise.y;
+  let t = frame.noise.w;
+  let seed = vec3f(frame.noise.z);
+  let n = 0.7 * fbm((p - frame.drift.xyz * t) * k + seed)
+        + 0.3 * fbm((p - frame.drift.xyz * (1.6 * t)) * (2.7 * k) + seed * 1.7);
+  let lumpy = max(1.0 + frame.noise.x * (2.0 * n - 1.0), 0.0);
+  let edge = min(p - frame.box_min.xyz, frame.box_max.xyz - p);
+  let inside = smoothstep(0.0, max(frame.drift.w, 1e-3), min(min(edge.x, edge.y), edge.z));
+  return lumpy * inside;
+}
+
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4f {
+  // A rolling shutter: each row's window opens a little later than the one
+  // above
+  let row_open = in.position.y / frame.viewport.y * frame.shutter.y;
+  if (in.t < row_open || in.t >= row_open + frame.shutter.x) { discard; }
+
   // The pixel's ray
   let ndc = vec2f(in.position.x / frame.viewport.x * 2.0 - 1.0, 1.0 - in.position.y / frame.viewport.y * 2.0);
   let ray = normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
@@ -150,10 +212,11 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
 
   // Along it: scattering, towards the camera, through the haze
   let to_cam = normalize(cam - point);
-  let phase = henyey_greenstein(dot(in.dir, to_cam), frame.haze.z);
+  let scattering = frame.haze.x * density_at(point) * phase(dot(in.dir, to_cam));
+  // Lost on the way, at the mean density (the noise isn't integrated)
   let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
   let sin_alpha = max(sqrt(sin2), 0.01);
-  let along = frame.haze.x * transmittance * phase / (s * sin_alpha);
+  let along = scattering * transmittance / (s * sin_alpha);
 
   return vec4f(in.light * (along * across * frame.viewport.w), 1.0);
 }

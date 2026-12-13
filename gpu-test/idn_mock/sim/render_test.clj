@@ -18,8 +18,11 @@
                              (finally (render/close! r))))))
 
 (def ^:private base
-  (scene/parse "{:haze {:density 0.001 :albedo 1.0 :anisotropy 0.0 :box {:min [-20 -10 -20] :max [20 20 20]}}
-                 :camera {:position [0 3 10] :look-at [0 3 0] :fov-deg 60 :resolution [320 180] :exposure 1.0}
+  ;; Even haze, no bloom or grain: the physics alone
+  (scene/parse "{:haze {:density 0.001 :albedo 1.0 :anisotropy 0.0 :back-scatter 0.0 :falloff-m 0.001
+                        :noise {:amount 0.0} :box {:min [-20 -10 -20] :max [20 20 20]}}
+                 :camera {:position [0 3 10] :look-at [0 3 0] :fov-deg 60 :resolution [320 180] :exposure 1.0
+                          :bloom 0.0 :grain 0.0}
                  :projectors [{:unit {:name \"L\"} :position [-30 3 0] :rotation {:pan 90}
                                :scan-deg [60 60] :beam {:diameter-mm 1 :divergence-mrad 0}}]}"))
 
@@ -34,17 +37,24 @@
    :y (double-array (repeat n y))
    :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))})
 
+(defn- render-job
+  "The frame of scene s with each projector drawing its samples: {:rgba
+   :light}. extra goes into the job (:time-s :rolling-s :window-ns)."
+  [s per-projector & [{:keys [window-ns] :or {window-ns shutter-ns} :as extra}]]
+  (let [cam (:camera s)
+        projectors (mapv (fn [p smp]
+                           (assoc (beams/steps p smp 0 window-ns {:camera cam :box (get-in s [:haze :box])})
+                                  :beam (:beam p) :wavelength-nm (:wavelength-nm p)))
+                         (:projectors s) per-projector)]
+    (render/frame! *r* (merge {:camera cam :haze (:haze s) :projectors projectors
+                               :shutter-s (/ shutter-ns 1e9) :float? true}
+                              (dissoc extra :window-ns)))))
+
 (defn- render
   "The float image (RGBA a pixel) of scene s with each projector drawing its
    samples."
-  ^floats [s per-projector]
-  (let [cam (:camera s)
-        projectors (mapv (fn [p smp]
-                           (assoc (beams/steps p smp 0 shutter-ns {:camera cam :box (get-in s [:haze :box])})
-                                  :beam (:beam p)))
-                         (:projectors s) per-projector)]
-    (:light (render/frame! *r* {:camera cam :haze (:haze s) :projectors projectors
-                                :shutter-s (/ shutter-ns 1e9) :float? true}))))
+  ^floats [s per-projector & [extra]]
+  (:light (render-job s per-projector extra)))
 
 (defn- red ^double [^floats img x y] (aget img (* 4 (+ (long x) (* (long y) w)))))
 
@@ -99,3 +109,76 @@
                       (assoc-in [:camera :position] [0 3 20]))
         far (column (render far-scene [(samples 0 0 0 2)]) 160)]
     (is (< (Math/abs (- 2.0 (/ near far))) 0.05) (str "near " near ", far " far))))
+
+;; Step 7: the realism
+
+(defn- same? [^floats a ^floats b] (java.util.Arrays/equals a b))
+
+(deftest drifting-haze-test
+  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 1.0 :drift-m-s [0.5 0 0] :seed 1})
+        beam [(samples 0 0 0 2)]]
+    (testing "even haze looks the same from one moment to the next"
+      (is (same? (render base beam {:time-s 0.0}) (render base beam {:time-s 1.0}))))
+    (testing "lumpy haze drifts: the beam changes along its length"
+      (is (not (same? (render lumpy beam {:time-s 0.0}) (render lumpy beam {:time-s 1.0})))))
+    (testing "the same seed is the same haze, another seed another"
+      (is (same? (render lumpy beam {:time-s 0.5}) (render lumpy beam {:time-s 0.5})))
+      (is (not (same? (render lumpy beam {:time-s 0.5})
+                      (render (assoc-in lumpy [:haze :noise :seed] 2) beam {:time-s 0.5})))))
+    (testing "its light varies along the beam"
+      (let [img (render lumpy beam {:time-s 0.0})
+            cols (map #(column img %) (range 20 300 10))]
+        (is (< 1.5 (/ (apply max cols) (apply min cols))))))))
+
+(deftest forward-scattering-test
+  ;; The beam comes at the camera at an angle, or goes away from it at the
+  ;; same angle: with g > 0, towards is brighter
+  (let [forward (assoc-in base [:haze :anisotropy] 0.75)
+        towards (-> forward (assoc-in [:projectors 0 :position] [-15 3 -8]) (assoc-in [:projectors 0 :rotation] {:pan 50}))
+        away (-> forward (assoc-in [:projectors 0 :position] [-15 3 8]) (assoc-in [:projectors 0 :rotation] {:pan 130}))]
+    (is (< 3 (/ (total (render towards [(samples 0 0 0 2)])) (total (render away [(samples 0 0 0 2)])))))))
+
+(deftest laser-colours-test
+  (let [green (-> base (assoc-in [:projectors 0 :power-w] {:r 0.0 :g 1.0 :b 0.0}))
+        {:keys [rgba light]} (render-job green [(samples 0 0 0 2)] {})
+        ^floats light light
+        ^bytes rgba rgba]
+    (testing "a 532 nm line is outside sRGB: the light has a negative channel"
+      (is (some neg? (for [i (range 0 (alength light) 4)] (aget light i)))))
+    (testing "and the frame is green, with nothing broken"
+      (let [px (for [i (range 0 (alength rgba) 4)] (mapv #(bit-and (aget rgba (+ i %)) 0xFF) [0 1 2]))
+            lit (filter #(< 40 (second %)) px)]
+        (is (seq lit))
+        (is (every? (fn [[r g b]] (and (> g r) (> g b))) lit))))
+    (testing "and dimmer per watt in blue than in green, as the eye has it"
+      (let [blue (-> base (assoc-in [:projectors 0 :power-w] {:r 0.0 :g 0.0 :b 1.0}))
+            lum (fn [^floats img] (reduce + (for [i (range 0 (alength img) 4)]
+                                              (+ (* 0.2126 (aget img i)) (* 0.7152 (aget img (+ i 1))) (* 0.0722 (aget img (+ i 2)))))))]
+        (is (< 5 (/ (lum light) (lum (render blue [(samples 0 0 0 2)])))))))))
+
+(deftest bloom-test
+  (let [glowing (assoc-in base [:camera :bloom] 0.5)
+        plain (:rgba (render-job base [(samples 0 0 0 2)] {}))
+        glow (:rgba (render-job glowing [(samples 0 0 0 2)] {}))
+        ^bytes plain plain ^bytes glow glow
+        row (fn [^bytes img y] (bit-and (aget img (* 4 (+ 160 (* y w)))) 0xFF))
+        [_ beam-row] (optics/project (:camera base) [0 3 0])
+        off (+ (long beam-row) 8)]
+    (is (= 0 (row plain off)) "without bloom, eight rows off the beam is dark")
+    (is (< 0 (row glow off)) "with it, the beam glows there")))
+
+(deftest rolling-shutter-test
+  ;; A beam straight up the middle, lit for the first half of the shutter.
+  ;; With the shutter's sweep as long as it is open, the top rows' windows
+  ;; open while it's lit, the bottom ones' after it went dark
+  (let [s (-> base
+              (assoc-in [:projectors 0 :position] [0 -5 0])
+              (assoc-in [:projectors 0 :rotation] {:tilt 90}))
+        half (quot shutter-ns 2)
+        blink {:n 3 :t (long-array [0 half (* 2 shutter-ns)])
+               :x (double-array [0 0 0]) :y (double-array [0 0 0])
+               :r (double-array [0 1 0]) :g (double-array [0 1 0]) :b (double-array [0 1 0])}
+        img (render s [blink] {:rolling-s (/ shutter-ns 1e9) :window-ns (* 2 shutter-ns)})
+        rows (fn [ys] (reduce + (for [y ys x (range 150 170)] (red img x y))))]
+    (is (pos? (rows (range 10 40))) "the top rows saw it")
+    (is (zero? (rows (range 140 170))) "the bottom rows didn't")))

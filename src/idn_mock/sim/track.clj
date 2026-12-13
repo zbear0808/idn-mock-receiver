@@ -9,15 +9,19 @@
    to :lookahead-ns: a scanner that has stopped (a Once frame gone home, a
    void frame, a close) draws nothing more until a frame comes, and a
    segment to that frame is a dark move anyway."
-  (:require [idn-mock.sim.timeline :as timeline]))
+  (:require [idn-mock.sim.light :as light]
+            [idn-mock.sim.timeline :as timeline]))
 
 (set! *warn-on-reflection* true)
 
 (defn track
-  "A track over timeline tl (already fed, or fed as it goes with feed)."
+  "A track over timeline tl (already fed, or fed as it goes with feed).
+   :galvo-ns is the galvos' time constant (light/galvo): the samples come
+   out where the mirrors were, not where they were told to be."
   ([tl] (track tl {}))
-  ([tl {:keys [chunk-ns lookahead-ns] :or {chunk-ns 5000000 lookahead-ns 1000000000}}]
+  ([tl {:keys [chunk-ns lookahead-ns galvo-ns] :or {chunk-ns 5000000 lookahead-ns 1000000000 galvo-ns 0}}]
    {:tl tl :chunk-ns chunk-ns :lookahead-ns lookahead-ns
+    :galvo (light/galvo galvo-ns)
     ;; Samples drawn and not yet passed: columns of vectors would box, so
     ;; chunks of the timeline's arrays, in order
     :chunks [] :until nil}))
@@ -75,14 +79,18 @@
    before t0 (when there is one), those in the window, and the first at or
    after t1 (when it comes within the lookahead). Windows go forward: t0 of
    the next is at or after this t0."
-  [{:keys [tl chunks until chunk-ns lookahead-ns] :as tr} t0 t1]
+  [{:keys [tl chunks until chunk-ns lookahead-ns galvo] :as tr} t0 t1]
   (let [t0 (long t0) t1 (long t1)
         limit (+ t1 (long lookahead-ns))
         [tl chunks until] (loop [tl tl chunks chunks until (or until t0)]
                             (if (or (has-sample-from? chunks t1) (>= (long until) limit))
                               [tl chunks until]
                               (let [to (min limit (+ (max (long until) t1) (long chunk-ns)))
-                                    [tl s] (timeline/advance tl to)]
+                                    [tl s] (timeline/advance tl to)
+                                    ;; Each chunk once, in order: the galvos' state goes on
+                                    s (if (pos? (long (:n s)))
+                                        (let [[x y] (galvo (:t s) (:x s) (:y s) (:n s))] (assoc s :x x :y y))
+                                        s)]
                                 (recur tl (if (pos? (long (:n s))) (conj chunks s) chunks) to))))
         all (concat-chunks chunks)
         kept (cut all (last-at-or-before all t0) (:n all))]
