@@ -75,9 +75,9 @@ Pure, on doubles:
 - `direction`: the angles to a unit vector in the projector's frame,
   forward f, up u, right `r = f x u` (at no rotation f = +z, u = +y, so
   r = -x). `:flat`: `normalize(f + tan(ax) r + tan(ay) u)`, a straight
-  raster on a wall square to the aim. `:galvo`: the y mirror tilts by ay,
-  then the x mirror turns that by ax about u, which gives the pincushion
-  real scanners draw.
+  raster on a wall square to the aim. `:galvo`: the X mirror, which the beam
+  meets first, turns it by ax about u, then the Y mirror tilts that by ay
+  about r: lines of constant y bow, as real scanners draw them.
 - `pose`: pan (about y), tilt (about x), roll (about z) to a rotation
   matrix; a projector's world direction is `pose * direction`.
 - `ray`: a projector and a sample to `{:origin :dir}` in the world.
@@ -95,6 +95,12 @@ Pure, on doubles:
   value with its path; `unit-specs` of three projectors on two units.
 - camera: a point on the look-at axis projects to the centre, one at the
   fov's edge to the edge.
+
+## Status
+
+Done: `idn-mock.sim.scene`, `idn-mock.sim.optics`, `docs/scenes/example.edn`,
+and `--scene` on the mock's own command line (the units a scene names, with
+`--record` if wanted); `sim`'s command line takes it in step 6.
 
 ## Done when
 

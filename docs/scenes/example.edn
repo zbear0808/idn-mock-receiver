@@ -1,0 +1,19 @@
+;; Four projectors on two units, along the front of a stage, aimed out over
+;; the audience; the camera stands in the crowd. Every key left out has a
+;; default (idn-mock.sim.scene).
+{:haze {:box {:min [-14 0 -6] :max [14 10 24]}
+        :density 0.05}
+ :camera {:position [0 1.7 16] :look-at [0 4 0] :fov-deg 70}
+ :projectors
+ [{:name "Outer left" :unit {:name "Left" :port 7255 :service 1}
+   :position [-6 3 0] :rotation {:pan 15 :tilt 10}
+   :power-w {:r 1.5 :g 1.0 :b 1.2}}
+  {:name "Inner left" :unit {:name "Left" :service 2}
+   :position [-2 3 0] :rotation {:pan 5 :tilt 12}
+   :zone {:flip-x? true}}
+  {:name "Inner right" :unit {:name "Right" :port 7256 :service 1}
+   :position [2 3 0] :rotation {:pan -5 :tilt 12}
+   :zone {:flip-x? true}}
+  {:name "Outer right" :unit {:name "Right" :service 2}
+   :position [6 3 0] :rotation {:pan -15 :tilt 10}
+   :power-w {:r 1.5 :g 1.0 :b 1.2}}]}

@@ -4,6 +4,7 @@
   (:require [clojure.string :as str]
             [idn-mock.hello :as hello]
             [idn-mock.record :as record]
+            [idn-mock.sim.scene :as scene]
             [idn-mock.units :as units])
   (:gen-class))
 
@@ -19,6 +20,7 @@
                    a unit of its own: its name, port (default: the one
                    after the unit before) and laser services; repeat it
                    for each unit
+  --scene FILE     the units a simulator scene's projectors name
   --record FILE    record every unit's stream datagrams to FILE, to replay
                    and render later
   --headless       no window: print what arrives once a second
@@ -56,15 +58,22 @@ finds the one on 7255, and a sender reaches the others by their port.")
                   (recur more (assoc opts :units n)))
       "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
       "--record" (recur more (assoc opts :record b))
+      "--scene" (recur more (assoc opts :scene b))
       "--headless" (recur (cons b more) (assoc opts :headless? true))
       ("-h" "--help") (do (println usage) (System/exit 0))
       (fail! "Unknown option:" a))))
 
 (defn- unit-specs
-  "The units to start: --unit's, --units' many, or one."
-  [{:keys [units unit-specs]}]
+  "The units to start: a scene's, --unit's, --units' many, or one."
+  [{:keys [units unit-specs] scene-file :scene}]
   (cond
-    (and units unit-specs) (fail! "--units and --unit don't mix")
+    (< 1 (count (filter some? [units unit-specs scene-file]))) (fail! "--scene, --units and --unit don't mix")
+    scene-file (try (scene/unit-specs (scene/read-scene scene-file))
+                    (catch Exception e
+                      (println (.getMessage e))
+                      (doseq [{:keys [path detail]} (:problems (ex-data e))]
+                        (println " " (pr-str path) detail))
+                      (System/exit 1)))
     unit-specs unit-specs
     units (vec (repeat units {}))
     :else [{}]))

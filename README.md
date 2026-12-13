@@ -62,7 +62,8 @@ clj -M:<platform>:run --units 2 --record show.idnrec
 ```
 
 writes every stream datagram each unit receives, with when it arrived, for
-the simulator to replay (`idn-mock.record`, `idn-mock.sim.replay`).
+the simulator to replay (`idn-mock.record`, `idn-mock.sim.replay`). `--scene FILE` starts the units a
+simulator scene names ([docs/scenes/example.edn](docs/scenes/example.edn)).
 
 In laser-show, **Scan** finds it (on macOS the broadcast scan reaches a mock on
 the same machine), or add an IDN projector at its address and port 7255.
@@ -141,6 +142,8 @@ git dependency pinned to a commit.
 | `idn-mock.units` | Several receivers as one rig, on consecutive ports | new |
 | `idn-mock.record` | The recording file: every unit's stream datagrams, as they arrived | new |
 | `idn-mock.sim.replay` | A recording back into each projector's frames, routed as the units routed them | new |
+| `idn-mock.sim.scene` | The simulator's scene file: haze, camera, projectors and the units that feed them | new |
+| `idn-mock.sim.optics` | A sample's beam: zone, scan angles, pose; the camera's matrices | new |
 | `idn-mock.sim.timeline` | A projector's scanner: which point it draws when (Stream §3.3, §6.2) | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
 | `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
