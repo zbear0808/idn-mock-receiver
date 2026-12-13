@@ -4,7 +4,8 @@
    clj -M:mac-arm:test:interop:dev -m snapshot out.png"
   (:require [idn-mock.receiver :as rx]
             [idn-mock.viewer :as viewer]
-            [laser-show.idn.driver :as idn-driver])
+            [laser-show.idn.driver :as idn-driver]
+            [laser-show.idn.output-config :as output-config])
   (:import [javafx.application Platform]
            [javafx.embed.swing SwingFXUtils]
            [javafx.stage Window]
@@ -19,8 +20,10 @@
   (let [r (rx/start!)
         close (viewer/show! r (fn []))
         {:keys [open send-frame! close!]} idn-driver/driver
-        a (open {:host "127.0.0.1" :port (:port r) :channel-id 0} {:id :a :scan-rate 30000 :fps 60})
-        b (open {:host "127.0.0.1" :port (:port r) :channel-id 1} {:id :b :scan-rate 30000 :fps 60})
+        a (open {:host "127.0.0.1" :port (:port r) :channel-id 0 :service-id 1
+                 :output-config output-config/default-config} {:id :a :scan-rate 30000 :fps 60})
+        b (open {:host "127.0.0.1" :port (:port r) :channel-id 1 :service-id 1
+                 :output-config output-config/default-config} {:id :b :scan-rate 30000 :fps 60})
         star (shape 200 (fn [t] [(* 0.8 (Math/cos t) (+ 0.6 (* 0.4 (Math/cos (* 5 t)))))
                                  (* 0.8 (Math/sin t) (+ 0.6 (* 0.4 (Math/cos (* 5 t)))))])
                     [1.0 0.2 0.2])

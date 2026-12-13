@@ -111,11 +111,18 @@
           (or (nil? (:services opts)) (hello/valid-services? (:services opts)))
           (or (nil? (:unit-id opts)) (= 16 (alength ^bytes (:unit-id opts))))]}
    (let [address (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))
-         socket (doto (DatagramSocket. nil)
-                  (.setReuseAddress true)
-                  (.setSoTimeout 50)
-                  (.setReceiveBufferSize (* 4 1024 1024))
-                  (.bind (InetSocketAddress. address (int port))))
+         socket (let [s (DatagramSocket. nil)]
+                  ;; No SO_REUSEADDR: on macOS Java sets SO_REUSEPORT with it,
+                  ;; and a second unit on a taken port would bind too and
+                  ;; share its datagrams, rather than fail
+                  (try
+                    (doto s
+                      (.setSoTimeout 50)
+                      (.setReceiveBufferSize (* 4 1024 1024))
+                      (.bind (InetSocketAddress. address (int port))))
+                    (catch Exception e
+                      (.close s)
+                      (throw e))))
          unit {:name unit-name
                :unit-id (or (:unit-id opts) (hello/unit-id (str unit-name ":" (.getLocalPort socket))))
                :services (or (:services opts) [{:id 1 :name "Laser" :default? true}])}

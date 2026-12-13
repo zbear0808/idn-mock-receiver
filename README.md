@@ -33,6 +33,28 @@ clj -M:<platform>:run --headless            # no window: a status line a second
 `<platform>` is `mac`, `mac-arm`, `win` or `linux` (the JavaFX build). The
 packaged app takes the same options.
 
+### Several units
+
+A rig has a DAC per projector. One mock can be several units, each with its
+own name, unit ID, services and port:
+
+```bash
+clj -M:<platform>:run --units 4                       # "IDN Mock 1" ... "IDN Mock 4" on 7255-7258
+clj -M:<platform>:run --unit Left --unit Centre=Beam,Graphics --unit Right@7300
+```
+
+They share one address, on their own ports. IDN-Hello servers listen on
+7255 so that scans find them, and may run on other ports too (Hello §7.1),
+so a broadcast scan finds the unit on 7255 only. laser-show's Scan asks port
+7255 (scan and service map), so add the other units as IDN projectors by
+address and port. The viewer shows each unit's channels under its own
+status line.
+
+![Two units, one with two channels](docs/images/viewer-units.png)
+
+A unit won't share a port: if another program has it, the mock says so and
+stops.
+
 In laser-show, **Scan** finds it (on macOS the broadcast scan reaches a mock on
 the same machine), or add an IDN projector at its address and port 7255.
 
@@ -66,7 +88,7 @@ stopped; a second later its link timed out and its channel went dark.*
 ## Test
 
 ```bash
-clj -M:<platform>:test                      # decoder, rules, Hello replies, receiver, the viewer (headless)
+clj -M:<platform>:test                      # decoder, rules, Hello replies, receiver, units, the viewer (headless)
 clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
 clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
@@ -89,7 +111,8 @@ checked out next to this repo.
   header into every sequel fragment as well as the first. The specs split the
   chunk (header and samples) across the fragments (Stream §2.1, §6, §6.2), so
   a receiver read those octets as samples. Fixed in laser-idn-project
-  `b1e9aa6a`; `fragmented-frames-arrive-whole-test` keeps it so.
+  `b1e9aa6a`; laser-show has since dropped application-layer fragmentation
+  (`d444f398`), as Stream §6.2 advises.
 - Names from discovery keep their zero padding, and a unit reached on two
   interfaces is listed twice.
 
@@ -103,9 +126,16 @@ git dependency pinned to a commit.
 | `idn-mock.wire` | IDN-RT and IDN-Stream decoding, connections and channels, the rules, `points` → `[x y r g b]` | grew from `test/laser_show/idn/fake_dac.clj` |
 | `idn-mock.hello` | Ping, client group, scan, service map and acknowledgement replies | new: the app has only the client side |
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
+| `idn-mock.units` | Several receivers as one rig, on consecutive ports | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
 | `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
 | `idn-mock.main` | The command line | new |
+
+## Simulator (in progress)
+
+A simulator that places lasers in 3D and renders what they draw in haze,
+on the GPU, to a video: the plans are in
+[docs/plans/simulator](docs/plans/simulator/00-overview.md).
 
 ## Not yet
 

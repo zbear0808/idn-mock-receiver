@@ -4,6 +4,7 @@
    screen, no display needed. Not a test namespace."
   (:require [clojure.java.io :as io]
             [idn-mock.receiver :as rx]
+            [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
   (:import [java.net DatagramPacket DatagramSocket InetAddress]
            [javafx.application Platform]
@@ -46,9 +47,15 @@
   []
   (fx! #(some-> (scene-root) ^Label (.lookup "#status") .getText)))
 
+(defn unit-status-texts
+  "With several units, each unit's status line, in order."
+  []
+  (fx! #(when-let [root (scene-root)]
+          (mapv (fn [^Label l] (.getText l)) (.lookupAll root ".unit-status")))))
+
 (defn canvases
   "{[address port channel] canvas} of the channels shown, nil the key of the
-   placeholder."
+   placeholder; with several units, {[unit-name key] canvas}."
   []
   (fx! #(when-let [root (scene-root)]
           (into {} (map (fn [^Node n] [(.getUserData n) n])) (.lookupAll root ".stream")))))
@@ -119,5 +126,19 @@
          (close#)
          (rx/wait-for! #(nil? (stage)) 5000)
          (rx/stop! ~r)))))
+
+(defmacro with-units-viewer
+  "Run body with u bound to units started from specs (on free ports) and
+   their viewer open. Closes the viewer and stops the units after."
+  [[u specs] & body]
+  `(let [~u (units/start! ~specs)
+         close# (viewer/show! ~u (fn []))]
+     (try
+       (rx/wait-for! #(stage) 5000)
+       ~@body
+       (finally
+         (close#)
+         (rx/wait-for! #(nil? (stage)) 5000)
+         (units/stop! ~u)))))
 
 (Platform/setImplicitExit false)

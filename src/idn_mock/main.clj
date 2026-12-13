@@ -3,7 +3,7 @@
    discovers and streams to, with a window showing what it receives."
   (:require [clojure.string :as str]
             [idn-mock.hello :as hello]
-            [idn-mock.receiver :as rx])
+            [idn-mock.units :as units])
   (:gen-class))
 
 (def ^:private usage
@@ -12,7 +12,32 @@
   --port N         UDP port (default 7255, where IDN-Hello servers listen)
   --name NAME      the unit's name in scan replies (default \"IDN Mock\")
   --services A,B   one laser service per name (default one, \"Laser\")
-  --headless       no window: print what arrives once a second")
+  --units N        N units on consecutive ports from --port, named
+                   \"<name> 1\" ... \"<name> N\", each with --services
+  --unit NAME[@PORT][=A,B]
+                   a unit of its own: its name, port (default: the one
+                   after the unit before) and laser services; repeat it
+                   for each unit
+  --headless       no window: print what arrives once a second
+
+Several units share one address, on their own ports: a broadcast scan
+finds the one on 7255, and a sender reaches the others by their port.")
+
+(defn- services [names]
+  (vec (map-indexed (fn [i s] {:id (inc i) :name s :default? (zero? i)})
+                    (str/split names #","))))
+
+(defn- fail! [& msg]
+  (apply println msg)
+  (println usage)
+  (System/exit 2))
+
+(defn- parse-unit [s]
+  (if-let [[_ unit-name port svcs] (re-matches #"([^@=]+)(?:@(\d+))?(?:=(.+))?" s)]
+    (cond-> {:name unit-name}
+      port (assoc :port (parse-long port))
+      svcs (assoc :services (services svcs)))
+    (fail! "Not a unit (NAME[@PORT][=A,B]):" s)))
 
 (defn- parse-args [args]
   (loop [[a b & more] args
@@ -22,15 +47,27 @@
       "--host" (recur more (assoc opts :host b))
       "--port" (recur more (assoc opts :port (parse-long b)))
       "--name" (recur more (assoc opts :name b))
-      "--services" (recur more (assoc opts :services
-                                      (vec (map-indexed (fn [i s] {:id (inc i) :name s :default? (zero? i)})
-                                                        (str/split b #",")))))
+      "--services" (recur more (assoc opts :services (services b)))
+      "--units" (let [n (parse-long (str b))]
+                  (when-not (and n (<= 1 n 64)) (fail! "--units takes 1 to 64, not" b))
+                  (recur more (assoc opts :units n)))
+      "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
       "--headless" (recur (cons b more) (assoc opts :headless? true))
       ("-h" "--help") (do (println usage) (System/exit 0))
-      (do (println "Unknown option:" a) (println usage) (System/exit 2)))))
+      (fail! "Unknown option:" a))))
+
+(defn- unit-specs
+  "The units to start: --unit's, --units' many, or one."
+  [{:keys [units unit-specs]}]
+  (cond
+    (and units unit-specs) (fail! "--units and --unit don't mix")
+    unit-specs unit-specs
+    units (vec (repeat units {}))
+    :else [{}]))
 
 (defn- print-status [r]
-  (println (format "%d datagrams, %d Hello requests answered" @(:arrived r) (count @(:hellos r))))
+  (println (format "%s: %d datagrams, %d Hello requests answered"
+                   (units/unit-name r) @(:arrived r) (count @(:hellos r))))
   (doseq [[[address port channel] {:keys [points fps closed? problems]}] (sort-by (comp str key) @(:streams r))]
     (println (format "  %s:%d ch %d: %d points, %.1f fps%s%s"
                      address port channel (count points) (double (or fps 0.0))
@@ -39,16 +76,21 @@
 
 (defn -main [& args]
   (let [opts (parse-args args)
-        r (rx/start! opts)
+        u (try (units/start! (unit-specs opts)
+                             (select-keys opts [:host :port :name :services]))
+               (catch Exception e
+                 (println (.getMessage e))
+                 (System/exit 1)))
         done (promise)]
-    (println (str "IDN mock \"" (:name opts) "\" listening on " (:host r) ":" (:port r)))
-    (.addShutdownHook (Runtime/getRuntime) (Thread. #(rx/stop! r)))
+    (doseq [r (:units u)]
+      (println (str "IDN mock \"" (units/unit-name r) "\" listening on " (:host r) ":" (:port r))))
+    (.addShutdownHook (Runtime/getRuntime) (Thread. #(units/stop! u)))
     (if (:headless? opts)
       (loop []
         (when-not (deref done 1000 nil)
-          (print-status r)
+          (run! print-status (:units u))
           (recur)))
       (let [show! (requiring-resolve 'idn-mock.viewer/show!)]
-        (show! r #(deliver done true))
+        (show! (if (= 1 (count (:units u))) (first (:units u)) u) #(deliver done true))
         @done))
     (System/exit 0)))

@@ -6,12 +6,18 @@
    The status line updates itself on the pulse the same way. cljfx state
    holds only which channels there are.
 
-   For tests: the status label has the id status, and each channel's canvas
+   It shows one receiver, or several units (idn-mock.units), each under its
+   own status line.
+
+   For tests: the status label has the id status, each unit's status line
+   (with several) the style class unit-status, and each channel's canvas
    the style class stream with its [address port channel] as user data (nil
-   for the placeholder shown before any)."
+   for the placeholder shown before any); with several units, [unit-name
+   key]."
   (:require [cljfx.api :as fx]
             [clojure.string :as str]
-            [idn-mock.render :as render])
+            [idn-mock.render :as render]
+            [idn-mock.units :as units])
   (:import [javafx.animation AnimationTimer]
            [javafx.scene Node]
            [javafx.scene.canvas Canvas]
@@ -68,14 +74,14 @@
                                                                  :else "No frame yet"))
                      (when k (render/draw-caption canvas (caption k s)))))))))
 
-(defn- stream-canvas [streams k]
+(defn- stream-canvas [streams k unit-name]
   {:fx/type fx/ext-on-instance-lifecycle
    :fx/key (or k ::none)
    :on-created #(start-canvas! % streams k)
    :on-deleted stop-pulse!
    :desc {:fx/type :canvas :width side :height side
           :style-class ["stream"]
-          :user-data k}})
+          :user-data (if unit-name [unit-name k] k)}})
 
 (defn status
   "The status line for receiver rx."
@@ -85,59 +91,91 @@
          (count @(:hellos rx)) " Hello requests answered   "
          @(:arrived rx) " stream datagrams")))
 
-(defn- start-status! [^Label label rx]
+(defn units-status
+  "The status line over several units: their count and their totals."
+  [rxs]
+  (str (count rxs) " units   "
+       (reduce + (map #(count @(:hellos %)) rxs)) " Hello requests answered   "
+       (reduce + (map #(deref (:arrived %)) rxs)) " stream datagrams"))
+
+(defn- start-status! [^Label label text-fn]
   (on-pulse! label (fn []
-                     (let [text (status rx)]
+                     (let [text (text-fn)]
                        (when-not (= text (.getText label))
                          (.setText label text))))))
 
-(defn- root [{:keys [title rx stream-keys on-close showing]}]
-  {:fx/type :stage
-   :showing showing
-   :title title
-   :width (+ 40 (* 2 side))
-   :height (+ 80 side)
-   :on-close-request (fn [_] (on-close))
-   :scene {:fx/type :scene
-           :fill "#121212"
-           :root {:fx/type :border-pane
-                  :style "-fx-background-color: #121212;"
-                  :top {:fx/type fx/ext-on-instance-lifecycle
-                        :on-created #(start-status! % rx)
-                        :on-deleted stop-pulse!
-                        :desc {:fx/type :label
-                               :id "status"
-                               :style "-fx-text-fill: #aaaaaa; -fx-padding: 6 8 6 8;"}}
-                  :center {:fx/type :scroll-pane
-                           :fit-to-width true
-                           :style "-fx-background: #121212; -fx-background-color: #121212;"
-                           :content {:fx/type :flow-pane
-                                     :hgap 8 :vgap 8
-                                     :padding 8
-                                     :style "-fx-background-color: #121212;"
-                                     :children (mapv #(stream-canvas (:streams rx) %)
-                                                     (or (seq stream-keys) [nil]))}}}}})
+(defn- status-label [id-or-class text-fn]
+  {:fx/type fx/ext-on-instance-lifecycle
+   :on-created #(start-status! % text-fn)
+   :on-deleted stop-pulse!
+   :desc (cond-> {:fx/type :label
+                  :style "-fx-text-fill: #aaaaaa; -fx-padding: 6 8 6 8;"}
+           (= :status id-or-class) (assoc :id "status")
+           (= :unit-status id-or-class) (assoc :style-class ["unit-status"]))})
+
+(defn- canvases
+  "The flow of canvases for one receiver's channels. A canvas's user data is
+   the stream key, or [unit-name key] when unit-name is given."
+  [rx unit-name stream-keys]
+  {:fx/type :flow-pane
+   :hgap 8 :vgap 8
+   :padding 8
+   :style "-fx-background-color: #121212;"
+   :children (mapv #(stream-canvas (:streams rx) % unit-name)
+                   (or (seq stream-keys) [nil]))})
+
+(defn- root [{:keys [title rxs stream-keys on-close showing]}]
+  (let [several? (< 1 (count rxs))]
+    {:fx/type :stage
+     :showing showing
+     :title title
+     :width (+ 40 (* 2 side))
+     ;; Two units' rows fit a 1080-pixel screen; more scroll
+     :height (+ 40 (* (min 2 (count rxs)) (+ side (if several? 40 0))) (if several? 0 40))
+     :on-close-request (fn [_] (on-close))
+     :scene {:fx/type :scene
+             :fill "#121212"
+             :root {:fx/type :border-pane
+                    :style "-fx-background-color: #121212;"
+                    :top (status-label :status (if several?
+                                                 #(units-status rxs)
+                                                 #(status (first rxs))))
+                    :center {:fx/type :scroll-pane
+                             :fit-to-width true
+                             :style "-fx-background: #121212; -fx-background-color: #121212;"
+                             :content (if several?
+                                        {:fx/type :v-box
+                                         :style "-fx-background-color: #121212;"
+                                         :children (vec (mapcat (fn [rx keys]
+                                                                  [(status-label :unit-status #(status rx))
+                                                                   (canvases rx (get-in rx [:unit :name]) keys)])
+                                                                rxs stream-keys))}
+                                        (canvases (first rxs) nil (first stream-keys)))}}}}))
 
 (defn- stream-keys [streams]
   (vec (sort-by str (keys streams))))
 
 (defn show!
-  "Open the viewer on receiver rx. on-close is called when the window is
-   closed. Returns a function that closes it."
-  [rx on-close]
-  (let [*ui (atom {:title (str "IDN Mock Receiver: " (get-in rx [:unit :name]))
-                   :rx rx
+  "Open the viewer on x, a receiver or a units map (idn-mock.units): each
+   unit's status line and channels, under one status line for all of them.
+   on-close is called when the window is closed. Returns a function that
+   closes it."
+  [x on-close]
+  (let [rxs (units/receivers x)
+        *ui (atom {:title (str "IDN Mock Receiver: " (str/join ", " (map #(get-in % [:unit :name]) rxs)))
+                   :rxs rxs
                    :showing true
-                   :stream-keys (stream-keys @(:streams rx))
+                   :stream-keys (mapv #(stream-keys @(:streams %)) rxs)
                    :on-close on-close})
         renderer (fx/create-renderer :middleware (fx/wrap-map-desc root))]
     ;; Every frame swaps :streams, but the canvases change only with the channels
-    (add-watch (:streams rx) ::viewer
-               (fn [_ _ old new]
-                 (when-not (= (count old) (count new) (count (merge old new)))
-                   (swap! *ui assoc :stream-keys (stream-keys new)))))
+    (doseq [[i rx] (map-indexed vector rxs)]
+      (add-watch (:streams rx) ::viewer
+                 (fn [_ _ old new]
+                   (when-not (= (count old) (count new) (count (merge old new)))
+                     (swap! *ui assoc-in [:stream-keys i] (stream-keys new))))))
     (fx/mount-renderer *ui renderer)
     (fn []
-      (remove-watch (:streams rx) ::viewer)
+      (doseq [rx rxs] (remove-watch (:streams rx) ::viewer))
       (swap! *ui assoc :showing false)
       (fx/unmount-renderer *ui renderer))))

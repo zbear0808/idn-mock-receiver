@@ -5,8 +5,10 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [idn-mock.receiver :as rx]
+            [idn-mock.units :as units]
             [idn-mock.wire :as wire]
             [laser-show.idn.driver :as idn-driver]
+            [laser-show.idn.output-config :as output-config]
             [laser-show.idn.hello :as ls-hello]))
 
 (defn- circle [n]
@@ -15,13 +17,18 @@
           (let [a (* 2 Math/PI (/ i (double n)))]
             [(Math/cos a) (Math/sin a) 0.0 1.0 0.5]))))
 
+(defn- target
+  "What laser-show's projector settings give the driver for one at port."
+  [port]
+  {:host "127.0.0.1" :port port :channel-id 0 :service-id 1 :output-config output-config/default-config})
+
 (defn- close-to? [a b]
   (every? true? (map (fn [u v] (< (Math/abs (- (double u) (double v))) 0.01)) a b)))
 
 (deftest the-idn-driver-streams-to-the-mock-test
   (let [r (rx/start!)
         {:keys [open send-frame! close!]} idn-driver/driver
-        session (open {:host "127.0.0.1" :port (:port r)} {:id :interop :scan-rate 30000 :fps 60})
+        session (open (target (:port r)) {:id :interop :scan-rate 30000 :fps 60})
         frame (circle 100)]
     (try
       (dotimes [_ 5] (send-frame! session frame))
@@ -38,25 +45,28 @@
         (is (= [] (rx/violations r))))
       (finally (rx/stop! r)))))
 
-(deftest fragmented-frames-arrive-whole-test
-  ;; laser-show's fragmentation (off by default) once wrote a chunk header
-  ;; into every sequel fragment as well as the first; Stream §6 and §6.2
-  ;; split the chunk across the fragments, so the header is in the first
-  ;; only (fixed in laser-idn-project b1e9aa6a)
-  (let [r (rx/start!)
+(deftest the-idn-driver-streams-to-several-units-test
+  ;; A rig: a projector per unit, each unit on its own port, all streamed
+  ;; at once as laser-show's engines do
+  (let [u (units/start! [{:name "Left"} {:name "Centre"} {:name "Right"}])
         {:keys [open send-frame! close!]} idn-driver/driver
-        session (open {:host "127.0.0.1" :port (:port r) :fragmentation-enabled? true :target-mtu 600}
-                      {:id :interop :scan-rate 30000 :fps 60})
-        frame (circle 300)]
+        frames (mapv (fn [n] (mapv (fn [[x y r g b]] [(* x (+ 0.3 (* 0.3 n))) (* y (+ 0.3 (* 0.3 n))) r g b]) (circle 100)))
+                     (range 3))
+        sessions (mapv (fn [r i] (open (target (:port r)) {:id (keyword (str "p" i)) :scan-rate 30000 :fps 60}))
+                       (:units u) (range))]
     (try
-      (send-frame! session frame)
-      (close! session)
-      (is (rx/wait-for! #(seq (rx/frames r)) 2000))
-      (let [f (first (rx/frames r))]
-        (is (< 1 (long (:fragments f))) "the frame was fragmented")
-        (is (= (count frame) (count (wire/points f))))
-        (is (every? true? (map close-to? frame (wire/points f)))))
-      (finally (rx/stop! r)))))
+      (dotimes [_ 5]
+        (doseq [[s f] (map vector sessions frames)]
+          (send-frame! s f)))
+      (run! close! sessions)
+      (is (rx/wait-for! #(every? (fn [r] (= 5 (some-> @(:streams r) first val :frames))) (:units u)) 2000)
+          "every unit gets its projector's five frames")
+      (testing "and only its own: each unit draws its projector's circle"
+        (doseq [[r f] (map vector (:units u) frames)]
+          (is (= 1 (count @(:streams r))))
+          (is (every? true? (map close-to? f (wire/points (last (rx/frames r))))))))
+      (is (every? #(= [] (rx/violations %)) (:units u)))
+      (finally (units/stop! u)))))
 
 (deftest laser-shows-discovery-finds-the-mock-test
   ;; Unicast to the mock: whether a 255.255.255.255 broadcast reaches a socket

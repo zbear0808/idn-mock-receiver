@@ -101,6 +101,26 @@
           (ui/screenshot! "viewer-problems.png"))
         (finally (.close good) (.close gone))))))
 
+(deftest units-screenshot-test
+  (ui/with-units-viewer [u [{:name "Stage left"} {:name "Stage right"}]]
+    (let [[l r] (:units u)
+          a (ui/sender)
+          ;; A connection to each unit, so a sequence of its own (Hello §6)
+          *l (atom 0)
+          *r (atom 0)]
+      (try
+        (dotimes [_ 30]
+          (ui/send! a l (p/frame-packet (swap! *l inc) 0 (* @*l 8333) rainbow-star))
+          (ui/send! a r (p/frame-packet (swap! *r inc) 0 (* @*r 8333) spiral))
+          (ui/send! a r (p/frame-packet (swap! *r inc) 1 (* @*r 8333) lissajous))
+          (Thread/sleep 16))
+        (is (every? #(= [] (rx/violations %)) (:units u)))
+        (is (rx/wait-for! #(= 3 (count (ui/canvases))) 3000))
+        (settle!)
+        (is (every? #(> (ui/coloured-pixels %) 1000) (vals (ui/canvases))) "every shape is drawn")
+        (ui/screenshot! "viewer-units.png")
+        (finally (.close a))))))
+
 (deftest captions-wrap-test
   (is (every? #(<= (count %) 56)
               (viewer/caption ["127.0.0.1" 50000 0]

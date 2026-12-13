@@ -95,6 +95,31 @@
             (ui/status-text))
         (finally (.close s))))))
 
+(deftest several-units-test
+  (ui/with-units-viewer [u [{:name "Left"} {:name "Right"}]]
+    (let [[l r] (:units u)
+          s (ui/sender)
+          k ["127.0.0.1" (.getLocalPort s) 0]]
+      (try
+        (testing "a placeholder under each unit's own status line"
+          (is (rx/wait-for! #(= #{["Left" nil] ["Right" nil]} (set (keys (ui/canvases)))) 3000))
+          (is (rx/wait-for! #(= [(str "Listening on 127.0.0.1:" (:port l) " as \"Left\"")
+                                 (str "Listening on 127.0.0.1:" (:port r) " as \"Right\"")]
+                                (map (fn [t] (re-find #"^[^\"]*\"[^\"]*\"" t)) (ui/unit-status-texts)))
+                            3000)))
+        (testing "the status line counts every unit"
+          (is (rx/wait-for! #(some-> (ui/status-text) (str/starts-with? "2 units")) 3000)))
+        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (testing "a frame sent to one unit is drawn under it, and only there"
+          (let [canvas (rx/wait-for! #(get (ui/canvases) ["Right" k]) 3000)]
+            (is canvas)
+            (is (rx/wait-for! #(red? (apply ui/pixel canvas (bottom-edge))) 3000)))
+          (is (contains? (ui/canvases) ["Left" nil]) "the other unit still waits"))
+        (ui/send! s l (p/frame-packet 1 0 0 red-square))
+        (testing "then one to the other unit gets a canvas of its own"
+          (is (rx/wait-for! #(= #{["Left" k] ["Right" k]} (set (keys (ui/canvases)))) 3000)))
+        (finally (.close s))))))
+
 (deftest the-close-button-test
   (let [r (rx/start!)
         closed (promise)
