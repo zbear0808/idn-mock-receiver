@@ -75,10 +75,11 @@
   [^DatagramSocket socket ^DatagramPacket pkt ^bytes bytes unit hellos]
   (when-let [req (hello/request bytes)]
     (when-let [^bytes reply (hello/response req unit)]
-      (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt)))
+      ;; Kept before the reply goes, so whoever gets the reply finds it here
       (swap! hellos conj-kept 100 (cond-> {:cmd (:cmd req) :from (str (.getAddress pkt) ":" (.getPort pkt))
                                            :ns (System/nanoTime)}
                                     (seq (:problems req)) (assoc :problems (:problems req))))
+      (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt)))
       true)))
 
 (defn- ack! [^DatagramSocket socket ^DatagramPacket pkt {:keys [ack seq]} ^bytes bytes]
