@@ -55,6 +55,15 @@ status line.
 A unit won't share a port: if another program has it, the mock says so and
 stops.
 
+### Recording
+
+```bash
+clj -M:<platform>:run --units 2 --record show.idnrec
+```
+
+writes every stream datagram each unit receives, with when it arrived, for
+the simulator to replay (`idn-mock.record`, `idn-mock.sim.replay`).
+
 In laser-show, **Scan** finds it (on macOS the broadcast scan reaches a mock on
 the same machine), or add an IDN projector at its address and port 7255.
 
@@ -130,6 +139,9 @@ git dependency pinned to a commit.
 | `idn-mock.hello` | Ping, client group, scan, service map and acknowledgement replies | new: the app has only the client side |
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
 | `idn-mock.units` | Several receivers as one rig, on consecutive ports | new |
+| `idn-mock.record` | The recording file: every unit's stream datagrams, as they arrived | new |
+| `idn-mock.sim.replay` | A recording back into each projector's frames, routed as the units routed them | new |
+| `idn-mock.sim.timeline` | A projector's scanner: which point it draws when (Stream §3.3, §6.2) | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
 | `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
 | `idn-mock.main` | The command line | new |

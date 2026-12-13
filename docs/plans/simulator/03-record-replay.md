@@ -52,7 +52,12 @@ Hello §6.2.2, §7.2).
 
 Several channels on one service (Stream §3.3 allows it, timing is
 implementation dependent): v1 treats their frames as one sequence in
-arrival order.
+arrival order. A fixture goes dark only when no channel draws on it any
+more; a channel routed to another service leaves its old one.
+
+`replay/events` reads the whole recording into memory. For long shows the
+renderer (step 6) wants a cursor that reads records as the render reaches
+them: added there, with the same `step`.
 
 ## The scanner timeline: `idn-mock.sim.timeline`
 
@@ -99,6 +104,14 @@ come from the units as they arrive.
   the frame in progress finishes; empty frame; hidden move inserted only
   when end and start differ; dark after close.
 - replay: the fixture's service follows its channel's routing.
+
+## Status
+
+Done: `idn-mock.record`, `--record`, `idn-mock.sim.replay`,
+`idn-mock.sim.timeline`, with `record-test` and `sim.timeline-test`.
+Segments take the colour of the sample they end at (Stream §6.2: the
+samples after the start point are the segments' vertices and draw
+attributes); the timeline gives the samples, the renderer the segments.
 
 ## Done when
 

@@ -3,6 +3,7 @@
    discovers and streams to, with a window showing what it receives."
   (:require [clojure.string :as str]
             [idn-mock.hello :as hello]
+            [idn-mock.record :as record]
             [idn-mock.units :as units])
   (:gen-class))
 
@@ -18,6 +19,8 @@
                    a unit of its own: its name, port (default: the one
                    after the unit before) and laser services; repeat it
                    for each unit
+  --record FILE    record every unit's stream datagrams to FILE, to replay
+                   and render later
   --headless       no window: print what arrives once a second
 
 Several units share one address, on their own ports: a broadcast scan
@@ -52,6 +55,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
                   (when-not (and n (<= 1 n 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
       "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
+      "--record" (recur more (assoc opts :record b))
       "--headless" (recur (cons b more) (assoc opts :headless? true))
       ("-h" "--help") (do (println usage) (System/exit 0))
       (fail! "Unknown option:" a))))
@@ -76,7 +80,9 @@ finds the one on 7255, and a sender reaches the others by their port.")
 
 (defn -main [& args]
   (let [opts (parse-args args)
-        u (try (units/start! (unit-specs opts)
+        rec (when-let [path (:record opts)] (record/recorder path))
+        u (try (units/start! (cond->> (unit-specs opts)
+                               rec (map-indexed (fn [i spec] (assoc spec :on-datagram (record/hook rec i)))))
                              (select-keys opts [:host :port :name :services]))
                (catch Exception e
                  (println (.getMessage e))
@@ -84,7 +90,11 @@ finds the one on 7255, and a sender reaches the others by their port.")
         done (promise)]
     (doseq [r (:units u)]
       (println (str "IDN mock \"" (units/unit-name r) "\" listening on " (:host r) ":" (:port r))))
-    (.addShutdownHook (Runtime/getRuntime) (Thread. #(units/stop! u)))
+    (when rec
+      (record/start! rec (:units u))
+      (println "Recording to" (:path rec)))
+    (.addShutdownHook (Runtime/getRuntime) (Thread. #(do (units/stop! u)
+                                                         (when rec (record/close! rec)))))
     (if (:headless? opts)
       (loop []
         (when-not (deref done 1000 nil)

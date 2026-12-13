@@ -103,15 +103,18 @@
    - :unit-id - 16 octets; default one made from the name and the port
    - :services - [{:id :name :default?}] in service map replies (default
      one laser service, ID 1)
-   - :respond? - answer Hello requests and acknowledge (default true)"
+   - :respond? - answer Hello requests and acknowledge (default true)
+   - :on-datagram - (fn [d]) called on the receiver thread with each stream
+     datagram as :received keeps it, before it is decoded; it must not
+     block (idn-mock.record queues them)"
   ([] (start! {}))
-  ([{:keys [host port respond?] keep-n :keep unit-name :name :as opts
+  ([{:keys [host port respond? on-datagram] keep-n :keep unit-name :name :as opts
      :or {port 0 unit-name "IDN Mock" respond? true}}]
    {:pre [(or (nil? keep-n) (pos-int? keep-n))
           (or (nil? (:services opts)) (hello/valid-services? (:services opts)))
           (or (nil? (:unit-id opts)) (= 16 (alength ^bytes (:unit-id opts))))]}
    (let [address (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))
-         socket (let [s (DatagramSocket. nil)]
+         ^DatagramSocket socket (let [s (DatagramSocket. nil)]
                   ;; No SO_REUSEADDR: on macOS Java sets SO_REUSEPORT with it,
                   ;; and a second unit on a taken port would bind too and
                   ;; share its datagrams, rather than fail
@@ -159,6 +162,7 @@
                                    ;; the decoder still counts, and check sees it
                                    (swap! received conj-kept keep-n d)
                                    (swap! arrived inc)
+                                   (when on-datagram (on-datagram d))
                                    (let [[msg st] (wire/decode-step @state d)]
                                      (vreset! state st)
                                      (when respond?
