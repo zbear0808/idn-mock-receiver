@@ -92,7 +92,13 @@
   ;; The GPU spike (docs/plans/simulator/02-gpu-spike.md): a report and
   ;; target/gpu-check.png. clj -M:<platform>:sim:gpu-check [--no-fx]
   :gpu-check {:extra-paths ["dev"]
-              :main-opts ["-m" "gpu-check"]}}
+              :main-opts ["-m" "gpu-check"]}
+
+  ;; The renderer under load (docs/plans/simulator/09-performance.md): N
+  ;; projectors, a 30 kpps show each, timed by phase, as sim render and as
+  ;; sim preview. clj -M:<platform>:sim:stress [--n 8,64] [--size 1920x1080]
+  :stress {:extra-paths ["dev"]
+           :main-opts ["-m" "stress"]}}
 
  ;; laser-show's svglib comes from jitpack, so :interop needs it
  :mvn/repos {"jitpack" {:url "https://jitpack.io"}}}
