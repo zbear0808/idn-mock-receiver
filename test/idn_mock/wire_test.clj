@@ -426,3 +426,18 @@
   (testing "both keep every rule"
     (is (= [] (wire/check (c1-cut 16))))
     (is (= [] (wire/check (c1-cut 11 21))))))
+
+(deftest closed-test
+  (let [channel-close (fn [sq] (p/packet 0x40 sq (p/message {:ts 10 :config {:cfl 0x03} :chunk 0x00})))
+        frame (fn [sq] (p/packet 0x40 sq (p/message {:ts 20 :config {} :data (p/frame-samples p/square)})))]
+    (testing "Hello §6.2.2: a graceful close ends the connection"
+      (is (wire/closed? (decode opened (channel-close 2) (p/packet 0x44 3))) "laser-show's pair")
+      (is (wire/closed? (decode opened (p/packet 0x44 2 (p/message {:ts 10 :config {:cfl 0x03} :chunk 0x00}))))
+          "a close that carries the channel's close")
+      (is (wire/closed? (decode opened (p/packet 0x45 2))) "with an acknowledgement asked for"))
+    (testing "anything else is not one"
+      (is (not (wire/closed? (decode opened (p/packet 0x46 2)))) "an abort")
+      (is (not (wire/closed? (decode opened (channel-close 2)))) "a channel close alone")
+      (is (not (wire/closed? (decode opened (p/packet 0x44 2) (frame 7)))) "opened again after it")
+      (is (not (wire/closed? (decode (p/packet 0x44 1)))) "no connection to close")
+      (is (not (wire/closed? []))))))

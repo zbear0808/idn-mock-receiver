@@ -204,6 +204,15 @@
   [rx & opts]
   (set (map :port (apply frames rx opts))))
 
+(defn closed-senders
+  "Source ports whose messages end with a graceful close (wire/closed?).
+   Same options as messages. A port that closed before it sent a frame is
+   here and not in senders."
+  [rx & opts]
+  (into #{}
+        (keep (fn [[port msgs]] (when (wire/closed? msgs) port)))
+        (group-by :port (apply messages rx opts))))
+
 (defn ms-ago
   "System/nanoTime of ms milliseconds ago, for :since-ns."
   [ms]

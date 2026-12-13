@@ -164,6 +164,19 @@
     (rx/stop! r)
     (is (not (.isAlive ^Thread (:thread r))) "stop! ends the receiver thread")))
 
+(deftest closed-senders-test
+  (let [r (rx/start!)
+        a (client)
+        b (client)]
+    (try
+      (send! a r (p/packet 0x40 1 (p/message {:config {} :data (p/frame-samples p/square)})))
+      (send! b r (p/packet 0x40 1 (p/message {:config {} :data (p/frame-samples p/square)})))
+      (send! a r (p/packet 0x44 2))
+      (is (rx/wait-for! #(= 3 @(:arrived r)) 2000))
+      (is (= #{(.getLocalPort a)} (rx/closed-senders r)) "a closed, b is still streaming")
+      (is (= #{} (rx/closed-senders r :since-ns (System/nanoTime))))
+      (finally (.close a) (.close b) (rx/stop! r)))))
+
 (deftest violations-with-commands-test
   (let [r (rx/start!)
         s (client)]

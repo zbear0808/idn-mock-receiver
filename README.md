@@ -79,6 +79,9 @@ and [IDN-Stream](docs/ILDA-IDN-Stream-rev002.pdf) (revision 002):
   timestamps, configuration presence, resend and change rate, SDM/SCM, chunk
   types per service mode, fragments, frame contents and reserved bits
   (`idn-mock.wire/check`). The viewer shows each channel's last problems.
+- **Queries for tests:** the decoded messages, the frames, the senders and
+  which of them closed gracefully (`idn-mock.receiver/closed-senders`), and
+  the violations, each optionally since a time.
 
 ![A sender breaking the rules beside one that fell silent](docs/images/viewer-problems.png)
 

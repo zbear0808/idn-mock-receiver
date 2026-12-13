@@ -749,6 +749,15 @@
   [datagrams]
   (first (decode-all* datagrams)))
 
+(defn closed?
+  "Do one sender's decoded messages, in order, end with a graceful close, a
+   0x44 or 0x45 that closes its connection (Hello §6.2.2)? An abort, a
+   channel closed by its own message, a link that timed out, a close with
+   no connection to close, and anything sent after the close are not one."
+  [msgs]
+  (let [{:keys [cmd empty-close?]} (last msgs)]
+    (boolean (and (#{cmd-close cmd-close-ack} cmd) (not empty-close?)))))
+
 (defn- unfinished
   "Problems for the fragmented frames state still waits on the last fragment
    of: the stream ended first (Stream §2.1)."
