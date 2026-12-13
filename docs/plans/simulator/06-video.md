@@ -46,6 +46,19 @@ renders a recording to a video.
 - `--from`/`--to` give the frame count they say.
 - ffmpeg failing (a bad `--crf`) is an error with ffmpeg's message.
 
+## Status
+
+Done: `idn-mock.sim.film` (frames from a recording, the CPU half),
+`idn-mock.sim.video` (ffmpeg, or PNGs), `idn-mock.sim.main` (`sim render`,
+the CPU computing frame k+1 while the GPU draws k),
+`gpu-test/idn_mock/sim/video_test.clj`, and `dev/demo_show.clj`
+(`clj -M:demo`), a show to record without laser-show. Ctrl-C leaves an
+unfinished file; a stream cursor for long recordings is still to do
+(`replay/events` reads it whole).
+
+On the M1: the demo's 12 s, four projectors, 1080p 30 fps, renders at
+about 40 frames a second (720p: about 60).
+
 ## Done when
 
 A minute of a laser-show recording on two units renders to an MP4 that

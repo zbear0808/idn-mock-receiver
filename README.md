@@ -144,6 +144,10 @@ git dependency pinned to a commit.
 | `idn-mock.sim.replay` | A recording back into each projector's frames, routed as the units routed them | new |
 | `idn-mock.sim.scene` | The simulator's scene file: haze, camera, projectors and the units that feed them | new |
 | `idn-mock.sim.optics` | A sample's beam: zone, scan angles, pose; the camera's matrices | new |
+| `idn-mock.sim.track`, `idn-mock.sim.beams` | Each shutter window's samples, cut into beam steps with their light | new |
+| `idn-mock.sim.film` | A recording and a scene to each video frame's beams | new |
+| `idn-mock.gpu`, `idn-mock.sim.render` (`gpu/`) | WebGPU without a window (jWebGPU), and the beams in haze on it | new |
+| `idn-mock.sim.video`, `idn-mock.sim.main` (`gpu/`) | Frames to ffmpeg or PNGs; `sim render` | new |
 | `idn-mock.sim.timeline` | A projector's scanner: which point it draws when (Stream §3.3, §6.2) | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
 | `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
@@ -151,8 +155,26 @@ git dependency pinned to a commit.
 
 ## Simulator (in progress)
 
-A simulator that places lasers in 3D and renders what they draw in haze,
-on the GPU, to a video: the plans are in
+Lasers placed in 3D, drawing what was streamed to the mock, rendered in haze
+on the GPU (WebGPU: Metal on macOS, DX12 or Vulkan elsewhere) to a video:
+
+```bash
+clj -M:<platform>:run --host 127.0.0.1 --scene docs/scenes/example.edn --record show.idnrec
+clj -M:demo docs/scenes/example.edn 10        # or stream from laser-show; another terminal
+clj -M:<platform>:sim render --scene docs/scenes/example.edn --recording show.idnrec --out show.mp4
+clj -M:<platform>:sim:gpu-test                # the GPU's tests, on this machine
+```
+
+![Four projectors drawing circles: cones in the haze](docs/images/sim-cones.png)
+
+The scene ([docs/scenes/example.edn](docs/scenes/example.edn)) places each
+projector, says which unit and service feed it, its scan angles, zone,
+power and beam, and the haze and the camera. Each projector's scanner plays
+the frames as Stream §3.3 and §6.2 say (repeat, Once, hidden moves, sample
+timing); each instant of its beam adds the light the haze scatters towards
+the camera. `render` needs ffmpeg for a video, and writes PNGs without it.
+The plans, and what's left (drifting haze, laser colours, bloom, galvo
+response, a live preview), are in
 [docs/plans/simulator](docs/plans/simulator/00-overview.md).
 
 ## Not yet

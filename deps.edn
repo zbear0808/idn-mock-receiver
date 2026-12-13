@@ -71,7 +71,13 @@
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
         :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
-                   "--enable-native-access=ALL-UNNAMED"]}
+                   "--enable-native-access=ALL-UNNAMED"]
+        :main-opts ["-m" "idn-mock.sim.main"]}
+
+  ;; A show to record without laser-show (dev/demo_show.clj):
+  ;; clj -M:demo [scene] [seconds] [host]
+  :demo {:extra-paths ["dev" "test"]
+         :main-opts ["-m" "demo-show"]}
 
   ;; The simulator's GPU tests, on this machine's GPU (not CI's):
   ;; clj -M:<platform>:sim:gpu-test
