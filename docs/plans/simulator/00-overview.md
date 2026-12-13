@@ -25,6 +25,15 @@ preview and to ffmpeg for the video.
 | 6 | [Video](06-video.md) | `sim render`: a recording and a scene to an MP4 through ffmpeg, PNGs without it |
 | 7 | [Realism](07-realism.md) | Drifting noise haze, forward scattering, extinction, divergence, laser wavelengths, bloom, galvo response, shutter |
 | 8 | [Preview](08-preview.md) | A live window: the scene from an orbit camera, fed by the units as a sender streams, the scene file reloaded when saved |
+| 9 | [Performance](09-performance.md) | A stress test with many projectors, where the time goes, and the optimisations, measured and ranked |
+| 10 | [AMD and fallbacks](10-amd-and-fallbacks.md) | The check and tests on an AMD iGPU (DX12, Vulkan); `--backend`; atomic accumulation where float32 blending is missing |
+| 11 | [Colour shift](11-colour-shift.md) | `:colour-shift-us`: colours late or early against the galvos, as senders compensate |
+| 12 | [Long recordings](12-long-recordings.md) | A cursor over the recording, the film fed as it goes, `--from` without keeping the past |
+| 13 | [Preview units](13-preview-units.md) | The preview starts, stops and changes units as the scene file does |
+| 14 | [Placing projectors](14-placing-projectors.md) | Select, drag and aim projectors in the preview; the file written back with its comments |
+
+Steps 1-8 are done (each plan ends with its status); 9-14 are what's
+left.
 
 Each plan says what's done when, and how it's tested.
 
