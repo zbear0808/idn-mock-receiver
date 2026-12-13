@@ -82,9 +82,11 @@
       (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt)))
       true)))
 
-(defn- ack! [^DatagramSocket socket ^DatagramPacket pkt {:keys [ack seq]} ^bytes bytes]
+(defn- ack! [^DatagramSocket socket ^DatagramPacket pkt {:keys [ack seq]} ^bytes bytes acks]
   (when ack
     (let [^bytes reply (hello/ack-response {:client-group (bit-and (aget bytes 1) 0x0F) :seq seq} ack)]
+      ;; Counted before it goes, as answer-hello! keeps requests
+      (swap! acks inc)
       (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt))))))
 
 (defn start!
@@ -167,7 +169,7 @@
                                    (let [[msg st] (wire/decode-step @state d)]
                                      (vreset! state st)
                                      (when respond?
-                                       (when (ack! socket pkt msg bytes) (swap! acks inc)))
+                                       (ack! socket pkt msg bytes acks))
                                      (swap! streams stream-update msg)))
                                  (expire!))
                                (catch SocketTimeoutException _ (expire!))
