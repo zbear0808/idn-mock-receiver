@@ -1,13 +1,25 @@
 (ns idn-mock.sim.main
   "clj -M:<platform>:sim render --scene SCENE --recording FILE --out OUT.mp4
    The simulator's command line."
-  (:require [idn-mock.sim.film :as film]
+  (:require [idn-mock.record :as record]
+            [idn-mock.sim.film :as film]
+            [idn-mock.sim.live :as live]
             [idn-mock.sim.render :as render]
-            [idn-mock.sim.video :as video])
+            [idn-mock.sim.scene :as scene]
+            [idn-mock.sim.video :as video]
+            [idn-mock.units :as units])
   (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
 
 (def ^:private usage
-  "clj -M:<platform>:sim render [options]
+  "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
+                                [--size WxH] [--latency-ms N] [--snapshot PNG --after S]
+
+  Starts the units the scene names (on --host, default 0.0.0.0), and shows
+  what they're sent, live, in the scene. Saving the scene file updates it.
+  Drag to orbit, scroll to zoom, shift-drag to pan; C: the scene's camera,
+  O: the overlay, P: copy the camera.
+
+clj -M:<platform>:sim render [options]
 
   --scene FILE         the scene (docs/scenes/example.edn)
   --recording FILE     a recording (the mock's --record)
@@ -41,6 +53,13 @@
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--ffmpeg" (recur more (assoc opts :ffmpeg b))
+        "--record" (recur more (assoc opts :record b))
+        "--host" (recur more (assoc opts :host b))
+        "--size" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--size is WxH, not" b))]
+                   (recur more (assoc opts :size [(parse-long w) (parse-long h)])))
+        "--latency-ms" (recur more (assoc opts :latency-ms (long (num))))
+        "--snapshot" (recur more (assoc opts :snapshot b))
+        "--after" (recur more (assoc opts :after-s (num)))
         (fail! "Unknown option:" a)))))
 
 (defn render-video!
@@ -89,8 +108,47 @@
         (future-cancel producer)
         (render/close! r)))))
 
+(defn start-live!
+  "The scene's units, started on host and fed to a live feed (and a
+   recording when record is a path): {:units :feed :recorder}."
+  [scene-file host record]
+  (let [s (scene/read-scene scene-file)
+        specs (scene/unit-specs s)
+        feed (live/feed (map #(select-keys % [:name :services]) specs))
+        rec (when record (record/recorder record))
+        u (units/start! (map-indexed (fn [i spec]
+                                       (let [to-feed (live/hook feed i)
+                                             to-file (when rec (record/hook rec i))]
+                                         (assoc spec :on-datagram (if to-file (fn [d] (to-feed d) (to-file d)) to-feed))))
+                                     specs)
+                        {:host host})]
+    (live/start! feed)
+    (when rec (record/start! rec (:units u)))
+    {:units u :feed feed :recorder rec}))
+
+(defn stop-live! [{:keys [units feed recorder]}]
+  (units/stop! units)
+  (live/stop! feed)
+  (when recorder (record/close! recorder)))
+
 (defn -main [& [cmd & args]]
   (case cmd
+    "preview" (let [{:keys [scene host record] :as opts} (parse-args args)
+                    _ (when-not scene (fail! "--scene is needed"))
+                    l (try (start-live! scene (or host "0.0.0.0") record)
+                           (catch Exception e
+                             (binding [*out* *err*]
+                               (println (.getMessage e))
+                               (doseq [{:keys [path detail]} (:problems (ex-data e))] (println " " (pr-str path) detail)))
+                             (System/exit 1)))
+                    done (promise)]
+                (doseq [r (:units (:units l))]
+                  (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
+                (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
+                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :snapshot :after-s]))]
+                  @done
+                  (close)
+                  (stop-live! l)))
     "render" (let [opts (parse-args args)]
                (doseq [k [:scene :recording :out]]
                  (when-not (get opts k) (fail! (str "--" (name k)) "is needed")))

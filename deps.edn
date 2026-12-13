@@ -83,6 +83,10 @@
   ;; clj -M:<platform>:sim:gpu-test
   :gpu-test {:extra-paths ["gpu-test" "test"]
              :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
+             ;; The preview's window on JavaFX's headless platform; the GPU is real
+             :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                        "--enable-native-access=ALL-UNNAMED"
+                        "-Dglass.platform=headless" "-Dprism.order=sw" "-Djava.awt.headless=true"]
              :main-opts ["-m" "cognitect.test-runner" "-d" "gpu-test"]}
 
   ;; The GPU spike (docs/plans/simulator/02-gpu-spike.md): a report and

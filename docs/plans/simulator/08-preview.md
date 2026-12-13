@@ -57,6 +57,22 @@ dragging markers), writing the scene back, is the step after this one.
   the old.
 - The overlay's marker for a projector is where the camera matrix says.
 
+## Status
+
+Done: `idn-mock.sim.live` (each unit's datagrams decoded again by
+`replay/step` on a thread of its own, links timed out by the clock),
+`film/feed`, `film/with-scene`, `film/frame-at`, `idn-mock.sim.preview`
+and `sim preview` (with `--record`, and `--snapshot PNG --after S` for
+pictures), `gpu-test/idn_mock/sim/preview_test.clj`.
+
+Not as planned: the projectors panel lists them and highlights the one
+selected, without their stream state; a scene saved with new or other
+units shows them dark until the preview is started again (units are
+started once); the live track looks ahead only the latency, so a frame
+that comes late starts late rather than in the past.
+
+On the M1: 12 ms a frame at 960x540 with the demo show.
+
 ## Done when
 
 The tests pass, and with laser-show streaming to the units the beams move

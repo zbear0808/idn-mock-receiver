@@ -88,6 +88,13 @@
       (darken ustate events sender (:closed-channels msg) ns)
       [ustate events])))
 
+(defn idle
+  "A unit's replay state when nothing has arrived by now-ns, and the events
+   that brings: links silent for a second time out (Hello §7.2). For live
+   use, where the next datagram may be a long time coming."
+  [ustate now-ns]
+  (expire ustate [] now-ns))
+
 (defn finish
   "The events at the recording's end: every link still open times out a
    second after its last packet."

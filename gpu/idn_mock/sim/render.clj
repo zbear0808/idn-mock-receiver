@@ -53,7 +53,7 @@
                                              {:binding 1 :buffer b}
                                              {:binding 2 :buffer projector-buffer}])}))
 
-(defn- setup [{:keys [width height max-projectors] :as opts}]
+(defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
             (gpu/close ctx)
@@ -64,7 +64,7 @@
                                                 {:binding 1 :visibility #{:vertex} :buffer :read-only-storage}
                                                 {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}])
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
-        ldr (gpu/texture ctx "frame" width height :rgba8unorm #{:render-attachment :copy-src})
+        ldr (gpu/texture ctx "frame" width height format #{:render-attachment :copy-src})
         tone-module (gpu/shader ctx "tonemap.wgsl" (shader-source "tonemap.wgsl"))
         tone-bgl (gpu/bind-group-layout ctx "tonemap" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}
                                                        {:binding 1 :visibility #{:fragment} :buffer :uniform}
@@ -103,7 +103,7 @@
                      :group (gpu/bind-group ctx "bloom v" bloom-bgl [{:binding 0 :view glow-b-view}])}]
             :tone-pipeline (gpu/render-pipeline ctx {:label "tonemap" :module tone-module
                                                      :layout (gpu/pipeline-layout ctx "tonemap" [tone-bgl])
-                                                     :targets [{:format :rgba8unorm}]})
+                                                     :targets [{:format format}]})
             :ldr-row (gpu/padded-row (* (long width) 4))
             :hdr-row (gpu/padded-row (* (long width) 16))}
         st (assoc st
@@ -112,13 +112,15 @@
     (merge st (make-steps-buffer ctx st 65536))))
 
 (defn renderer
-  "A renderer for frames of width x height. opts: :max-projectors (64)."
+  "A renderer for frames of width x height. opts: :max-projectors (64),
+   :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
+   JavaFX's images take)."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
                     (newThread [_ r] (doto (Thread. r "idn-mock-gpu") (.setDaemon true)))))
         r {:executor executor :width width :height height}
-        st (try (on-gpu r #(setup (merge {:max-projectors 64} opts)))
+        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm} opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
     (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
 
@@ -257,7 +259,8 @@
    :time-s :frame-number :projectors [{:origin [x y z] :beam {:diameter-mm
    :divergence-mrad} :wavelength-nm {:r :g :b} :steps float[] :count n}]}
    (beams/steps, with each projector's :beam and :wavelength-nm).
-   Returns the frame as byte[] RGBA, rows top to bottom; with :float? true,
+   Returns the frame as byte[] RGBA (or BGRA, see renderer), rows top to
+   bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []

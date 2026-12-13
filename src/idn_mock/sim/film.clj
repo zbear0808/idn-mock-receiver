@@ -31,18 +31,41 @@
    :blank-ns (long (* 1e3 (double (:blank-move-us scanner))))
    :sample-ns (long (/ 1e6 (double (:kpps scanner))))})
 
+(defn- fixture [p] [(get-in p [:unit :name]) (get-in p [:unit :service])])
+
+(defn- new-track [p events track-opts]
+  (track/track (timeline/feed (timeline/timeline (scanner-opts p)) events)
+               (merge {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))} track-opts)))
+
 (defn film
   "A film of scene from events (replay/events, every fixture's), its time 0
-   at start-ns. Projectors no event feeds stay dark."
-  [scene events start-ns]
+   at start-ns. Projectors no event feeds stay dark. track-opts go to each
+   projector's track (track/track)."
+  ([scene events start-ns] (film scene events start-ns {}))
+  ([scene events start-ns track-opts]
+   (let [by (replay/by-fixture events)]
+     {:scene scene
+      :start-ns (long start-ns)
+      :track-opts track-opts
+      :tracks (mapv (fn [p] (new-track p (get by (fixture p) []) track-opts)) (:projectors scene))})))
+
+(defn feed
+  "film with more events (in time order, after those it has), live."
+  [film events]
   (let [by (replay/by-fixture events)]
-    {:scene scene
-     :start-ns (long start-ns)
-     :tracks (mapv (fn [p]
-                     (let [f [(get-in p [:unit :name]) (get-in p [:unit :service])]]
-                       (track/track (timeline/feed (timeline/timeline (scanner-opts p)) (get by f []))
-                                    {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))})))
-                   (:projectors scene))}))
+    (update film :tracks
+            (fn [trs] (mapv (fn [tr p] (if-let [evs (get by (fixture p))] (track/feed tr evs) tr))
+                            trs (get-in film [:scene :projectors]))))))
+
+(defn with-scene
+  "film showing scene instead: a projector fed by the same unit and service
+   as before keeps its scanner, as if it had been moved; the others start
+   dark."
+  [film scene]
+  (let [old (zipmap (map fixture (get-in film [:scene :projectors])) (:tracks film))]
+    (assoc film :scene scene
+           :tracks (mapv (fn [p] (or (get old (fixture p)) (new-track p [] (:track-opts film))))
+                         (:projectors scene)))))
 
 (defn of-recording
   "The film of the recording at path in scene, its time 0 the recording's
@@ -66,11 +89,20 @@
         t0 (+ (long start-ns) (long (* 1e9 (double from-s))) (long (/ (* 1e9 (double k)) (double (:fps cam)))))]
     [t0 (+ t0 (shutter-ns cam) (rolling-ns cam))]))
 
+(declare frame-at)
+
 (defn frame
   "[film' job]: video frame k (from from-s seconds in), as render/frame!
    takes it."
-  [{:keys [scene tracks] :as film} k from-s]
-  (let [[t0 t1] (frame-window film k from-s)
+  [film k from-s]
+  (let [[t0 t1] (frame-window film k from-s)]
+    (frame-at film t0 t1 k)))
+
+(defn frame-at
+  "[film' job]: the frame whose window is [t0, t1) (ns, on the units'
+   clock), numbered k. Windows go forward."
+  [{:keys [scene tracks] :as film} t0 t1 k]
+  (let [t0 (long t0) t1 (long t1)
         cam (:camera scene)
         opts {:camera cam :box (get-in scene [:haze :box]) :project (optics/projector cam)}
         [tracks projectors] (reduce (fn [[trs ps] [tr p]]

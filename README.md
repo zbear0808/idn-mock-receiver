@@ -147,7 +147,9 @@ git dependency pinned to a commit.
 | `idn-mock.sim.track`, `idn-mock.sim.beams` | Each shutter window's samples, cut into beam steps with their light | new |
 | `idn-mock.sim.film` | A recording and a scene to each video frame's beams | new |
 | `idn-mock.gpu`, `idn-mock.sim.render` (`gpu/`) | WebGPU without a window (jWebGPU), and the beams in haze on it | new |
-| `idn-mock.sim.video`, `idn-mock.sim.main` (`gpu/`) | Frames to ffmpeg or PNGs; `sim render` | new |
+| `idn-mock.sim.light` | Laser colours, the haze's phase function, the galvos' response | new |
+| `idn-mock.sim.live` | What the units receive, as frame events, live | new |
+| `idn-mock.sim.video`, `idn-mock.sim.preview`, `idn-mock.sim.main` (`gpu/`) | Frames to ffmpeg or PNGs; the live preview; `sim render`, `sim preview` | new |
 | `idn-mock.sim.timeline` | A projector's scanner: which point it draws when (Stream §3.3, §6.2) | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
 | `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
@@ -167,14 +169,27 @@ clj -M:<platform>:sim:gpu-test                # the GPU's tests, on this machine
 
 ![Four projectors drawing circles: cones in the haze](docs/images/sim-cones.png)
 
+To place projectors, watch them live while a sender streams:
+
+```bash
+clj -M:<platform>:sim preview --scene docs/scenes/example.edn --host 127.0.0.1
+```
+
+It starts the scene's units, and redraws the scene when its file is saved.
+Drag to orbit, scroll to zoom, shift-drag to pan; C goes back to the
+scene's camera, O hides the overlay, P copies the camera as EDN.
+
+![The live preview: beams, projector markers and their scan edges](docs/images/sim-preview.png)
+
 The scene ([docs/scenes/example.edn](docs/scenes/example.edn)) places each
 projector, says which unit and service feed it, its scan angles, zone,
 power and beam, and the haze and the camera. Each projector's scanner plays
 the frames as Stream §3.3 and §6.2 say (repeat, Once, hidden moves, sample
 timing); each instant of its beam adds the light the haze scatters towards
 the camera. `render` needs ffmpeg for a video, and writes PNGs without it.
-The plans, and what's left (drifting haze, laser colours, bloom, galvo
-response, a live preview), are in
+The haze drifts and scatters forward, the lines are their wavelengths'
+colours, the galvos have a response time, the camera a shutter (rolling,
+if wanted). The plans, and what's left, are in
 [docs/plans/simulator](docs/plans/simulator/00-overview.md).
 
 ## Not yet
