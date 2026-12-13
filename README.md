@@ -106,7 +106,7 @@ clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
 clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
 clj -M:<platform>:test:interop:dev:snapshot out.png   # the viewer, headless, as a PNG
-clj -M:kondo --lint src test interop dev --parallel --fail-level warning
+clj -M:kondo --lint src test gpu gpu-test interop dev --parallel --fail-level warning
 clj -T:build uber :platform :<platform>     # target/idn-mock-receiver-<version>-standalone.jar
 ```
 
