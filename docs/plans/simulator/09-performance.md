@@ -1926,7 +1926,22 @@ nearly all by a step of 8 bits; the few over 16/255 are at two
 projectors' points from the audience. Against the frame's own steps (per
 pixel, full size) the float image moves a little closer.
 
-PERF
+What it costs: `render/frame!`, 1080p, `--frames 6 --warmup 3 --parallel`,
+`e3bc998` and this interleaved, one stress run a lock, best of two, ms
+(before / after):
+
+| N | camera | M1, defaults | M1, strips and 16 pieces | GTX 1060, defaults | GTX 1060, strips and 16 pieces |
+|---|---|---|---|---|---|
+| 64 | audience | 60.5 / 65.1 | 57.4 / 58.1 | 51.5 / 50.8 | 91.8 / 133 |
+| 200 | audience | 167 / 180 | 123 / 122 | 121 / 120 | 110 / 114 |
+| 64 | side | 165 / 169 | 67.7 / 67.9 | 113 / 112 | 83.3 / 77.5 |
+| 200 | side | 453 / 486 | 159 / 156 | 287 / 287 | 157 / 161 |
+
+Per pixel on the M1 (the renderer's defaults, and what `sim preview`'s
+strips leave) 2 to 7.6% slower: fs_main is the M1's bound, and its sweeps
+have a few more instructions. In pieces, and with strips (`sim render`'s),
+and on the GTX 1060, within the runs' own spread (the GTX 1060's N = 64
+with strips is the joins' JIT, 92 to 151 ms from round to round).
 
 ### Risks and what's left
 
