@@ -272,6 +272,37 @@ perf-experiments prototype; "WIP" the main checkout's change in progress.
 | Clipping beams to the frustum | nothing to gain in fragments: the counted fragments match the on-screen estimate within 5%, the rasteriser already clips |
 | BGRA instead of RGBA | the same (the preview path at the same settings matches the video path) |
 
+## Done since (`b3d243a` and after)
+
+- The WIP landed as `b3d243a`.
+- The encoder: `--encoder x264|videotoolbox|hevc-videotoolbox`, x264's
+  `--preset` veryfast by default, `--bitrate` for the hardware ones; the
+  read-back deadline is the renderer's `:timeout-ms`, a minute for `sim
+  render` (items 1, 9).
+- Tighter quads, 2.5 sigmas and half a pixel (item 5), and the step
+  estimate (item 6): it looks where the beam passes closest to the camera
+  too, down to 0.5 m from it, and spaces steps by the beam's own sigma on
+  the image where that's wider than `step-px` (capped at 12 px, the
+  shader's 32 px quad). The second is what pays: beams near the camera are
+  wide, and needed far fewer steps than they had.
+
+Audience camera, `--parallel`, best of 6 after 3, fps (before: `b3d243a`):
+
+| N | 1080p video | 1080p preview | 540p video | 540p preview |
+|---|---|---|---|---|
+| 8 | 57 (44) | 66 (43) | 108 (137) | 124 (110) |
+| 32 | 15 (6.9) | 15 (6.4) | 35 (30) | 31 (25) |
+| 64 | 8.3 (3.9) | 8.0 (3.8) | 18.5 (17) | 17 (13.7) |
+| 128 | 4.2 (1.9) | 4.0 (1.9) | 9.8 (8.1) | 8.7 (6.4) |
+| 256 | 2.0 (0.92) | 1.9 (0.92) | 4.6 (4.0) | 4.2 (3.5) |
+
+Through ffmpeg (x264 veryfast) at 1080p: N = 8 39 fps (13.9), N = 64
+6.4 (2.7). Side camera: N = 8 16 fps at 1080p (6.5), 33 at 540p (24);
+N = 64 3.0 (1.0) and 6.5 (4.2). Steps at N = 64, 1080p: 257k (405k),
+fragments 1.41G (2.45G).
+
+![32 projectors from the audience](../../images/sim-stress-32.png)
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an

@@ -9,8 +9,9 @@
    each step goes through the projector's zone and scan angles
    (optics/projector-fn). A segment is cut into steps small enough that the
    beam moves less than :step-px pixels on the camera's image from one to
-   the next, where it moves most: so a still beam is one step a sample, and
-   a fast sweep many.
+   the next, or less than its own width there where that's wider, wherever
+   it moves most (steps-needed): so a still beam is one step a sample, and a
+   fast sweep many.
 
    A step's light is power x time: the sample's colour (0..1 a channel)
    times the projector's :power-w, times the step's share of the window, in
@@ -61,9 +62,9 @@
   (box-exit* (double-array [ox oy oz]) (double-array [dx dy dz]) (box-array box)))
 
 (def ^:private ^:const near-m
-  ;; Closer than this to the camera a beam is wide on the image and passes
-  ;; quickly: its motion there doesn't set the step size
-  2.0)
+  ;; Closer than this to the camera a point says nothing useful about the
+  ;; beam's motion: the near plane is 0.05 m
+  0.5)
 
 (defn- project!
   "Where the point at, r along d from o, lands on the image: [px py depth]
@@ -85,23 +86,37 @@
       (aset out 2 (- vz))
       true)))
 
-(defn- screen-move
-  "How far, in pixels, the beam moves on the image between directions a and
-   b (a[0..2], b[0..2]), where it moves most of the points looked at along
-   it (a quarter, a half, three quarters and all of the way to where it
-   leaves the haze), leaving out those behind or within near-m of the
-   camera; 0 when none is in front. pa and pb are scratch."
-  [^doubles cam ^doubles o ^doubles a ^doubles b reach ^doubles pa ^doubles pb]
-  (loop [i 1 most -1.0]
-    (if (> i 4)
-      (Math/max most 0.0)
-      (let [f (* 0.25 i)
-            r (* (double reach) f)
-            most (if (and (project! cam o a r pa) (project! cam o b r pb)
-                          (> (aget pa 2) near-m) (> (aget pb 2) near-m))
-                   (Math/max most (Math/hypot (- (aget pa 0) (aget pb 0)) (- (aget pa 1) (aget pb 1))))
-                   most)]
-        (recur (inc i) most)))))
+(defn- steps-needed
+  "How many steps the beam needs between directions a and b (a[0..2],
+   b[0..2]): at each point looked at along it, how far it moves on the
+   image over how far apart steps may be there, step-px or the beam's own
+   sigma on the image where that's wider (steps closer than the beam is
+   wide overlap anyway). The points: a quarter, a half, three quarters and
+   all of the way to where it leaves the haze, and where it passes closest
+   to the camera (r-near), leaving out those behind or within near-m of the
+   camera. beam: [diameter divergence] (m, rad); pa: radians a pixel; pa*
+   and pb* scratch.
+
+   The closest point matters, and so does the width: a beam passing near
+   the camera moves most on the image there, and steps sized by its far
+   end show as separate rays (09-performance.md, item 6)."
+  [^doubles cam ^doubles o ^doubles a ^doubles b reach r-near ^doubles beam ^doubles pa ^doubles pb]
+  (let [step-px (aget beam 2) rad-px (aget beam 3)
+        need (fn [^double r ^double most]
+               (if (and (project! cam o a r pa) (project! cam o b r pb)
+                        (> (aget pa 2) near-m) (> (aget pb 2) near-m))
+                 (let [moved (Math/hypot (- (aget pa 0) (aget pb 0)) (- (aget pa 1) (aget pb 1)))
+                       ;; The shader cuts a quad at 32 px: past 12 px sigmas a
+                       ;; beam is drawn narrower than it is, so space for that
+                       sigma (Math/min 12.0 (/ (* 0.5 (+ (aget beam 0) (* (aget beam 1) r))) (* (aget pa 2) rad-px)))]
+                   (Math/max most (/ moved (Math/max step-px sigma))))
+                 most))
+        r-near (double r-near)
+        most (loop [i 1 most 0.0]
+               (if (> i 4)
+                 most
+                 (recur (inc i) (double (need (* (double reach) 0.25 i) most)))))]
+    (if (< 0.0 r-near (double reach)) (double (need r-near most)) (double most))))
 
 (defn steps
   "The beam steps of projector p in the window [t0, t1) (ns), from samples
@@ -120,6 +135,16 @@
         ^idn_mock.sim.optics.Beam beam (optics/beam-fn p)
         [w h] (:resolution camera)
         cam (double-array (concat (optics/view camera) (optics/projection camera) [w h]))
+        [cx cy cz] (:position camera)
+        ;; The beam's width, the step size and a pixel's angle, for steps-needed
+        beam-w (double-array [(/ (double (get-in p [:beam :diameter-mm] 4)) 1000.0)
+                              (/ (double (get-in p [:beam :divergence-mrad] 1)) 1000.0)
+                              (double step-px)
+                              (/ (* 2.0 (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))) (double h))])
+        ;; From the projector to the camera, for each segment's closest approach
+        to-cam (double-array [(- (double cx) (double (nth position 0)))
+                              (- (double cy) (double (nth position 1)))
+                              (- (double cz) (double (nth position 2)))])
         o (double-array position)
         bx (box-array box)
         pr (double (:r power-w)) pg (double (:g power-w)) pb (double (:b power-w))
@@ -145,8 +170,9 @@
                   um (* 0.5 (+ ua ub))
                   _ (.aim beam (+ xa (* um dx)) (+ ya (* um dy)) dm)
                   reach (box-exit* o dm bx)
-                  moved (if (pos? reach) (double (screen-move cam o da db reach sa sb)) 0.0)
-                  k (long (min max-steps (max 1 (long (Math/ceil (/ moved step-px))))))
+                  r-near (+ (* (aget to-cam 0) (aget dm 0)) (* (aget to-cam 1) (aget dm 1)) (* (aget to-cam 2) (aget dm 2)))
+                  needed (if (pos? reach) (double (steps-needed cam o da db reach r-near beam-w sa sb)) 0.0)
+                  k (long (min max-steps (max 1 (long (Math/ceil needed)))))
                   seg-s (/ (double (- cb ca)) 1e9)
                   dt (/ seg-s (double k))
                   er (* cr pr dt) eg (* cg pg dt) eb (* cb* pb dt)

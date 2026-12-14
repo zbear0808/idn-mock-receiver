@@ -23,14 +23,28 @@
       (zero? (.waitFor p)))
     (catch java.io.IOException _ false)))
 
+(def encoders
+  "ffmpeg's video options for each --encoder. x264 at CRF (--crf) and
+   --preset: veryfast by default, as fast as the renderer on a big rig and,
+   on grainy haze, the same size as slow at the same CRF
+   (09-performance.md: slow encodes 1080p at 13 fps, veryfast at 68).
+   videotoolbox and hevc-videotoolbox: macOS's hardware encoders, about 120
+   fps at 1080p, at a --bitrate rather than a quality."
+  {:x264 (fn [{:keys [crf preset]}] ["-c:v" "libx264" "-preset" (str (or preset "veryfast")) "-crf" (str crf)])
+   :videotoolbox (fn [{:keys [bitrate]}] ["-c:v" "h264_videotoolbox" "-b:v" (str (or bitrate "40M"))])
+   :hevc-videotoolbox (fn [{:keys [bitrate]}] ["-c:v" "hevc_videotoolbox" "-b:v" (str (or bitrate "30M")) "-tag:v" "hvc1"])})
+
 (defn ffmpeg-args
-  [{:keys [ffmpeg width height fps audio audio-offset crf out]}]
+  [{:keys [ffmpeg width height fps audio audio-offset encoder out] :or {encoder :x264} :as opts}]
   (concat [(str ffmpeg) "-y" "-hide_banner" "-loglevel" "error"
            "-f" "rawvideo" "-pix_fmt" "rgba" "-s" (str width "x" height) "-r" (str fps) "-i" "-"]
           (when audio ["-itsoffset" (str (or audio-offset 0)) "-i" (str audio)])
           ["-map" "0:v"]
           (when audio ["-map" "1:a" "-c:a" "aac" "-shortest"])
-          ["-c:v" "libx264" "-preset" "slow" "-crf" (str crf) "-pix_fmt" "yuv420p" (str out)]))
+          ((or (encoders (keyword encoder))
+               (throw (ex-info (str "No encoder " encoder ": " (pr-str (sort (keys encoders)))) {:encoder encoder})))
+           opts)
+          ["-pix_fmt" "yuv420p" (str out)]))
 
 (defn- drain! [in lines]
   (doto (Thread. (fn []

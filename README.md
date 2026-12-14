@@ -188,7 +188,9 @@ projector, says which unit and service feed it, its scan angles, zone,
 power and beam, and the haze and the camera. Each projector's scanner plays
 the frames as Stream §3.3 and §6.2 say (repeat, Once, hidden moves, sample
 timing); each instant of its beam adds the light the haze scatters towards
-the camera. `render` needs ffmpeg for a video, and writes PNGs without it.
+the camera. `render` needs ffmpeg for a video (x264 veryfast by default;
+`--encoder videotoolbox` uses macOS's hardware encoder), and writes PNGs
+without it.
 The haze drifts and scatters forward, the lines are their wavelengths'
 colours, the galvos have a response time, the camera a shutter (rolling,
 if wanted). The plans, and what's left, are in

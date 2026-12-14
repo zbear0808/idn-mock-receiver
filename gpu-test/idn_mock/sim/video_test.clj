@@ -98,3 +98,21 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ffmpeg exited"
                               (sim/render-video! {:scene scene-file :recording @recorded :out (str out) :fps 10
                                                   :resolution [64 36] :to 0.5 :crf "not a number"})))))))
+
+(deftest encoders-test
+  (if-not (video/ffmpeg-available? "ffmpeg")
+    (println "ffmpeg isn't installed: encoders-test skipped")
+    (let [out (io/file (temp-dir) "show.mp4")
+          render! (fn [opts] (sim/render-video! (merge {:scene scene-file :recording @recorded :out (str out) :fps 10
+                                                        :resolution [64 36] :to 0.5}
+                                                       opts)))]
+      (testing "x264 at another preset"
+        (is (= 5 (render! {:preset "medium"})))
+        (is (= 5 (frames out))))
+      (testing "an encoder there isn't is refused, naming the ones there are"
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No encoder :nope" (render! {:encoder :nope}))))
+      (when (str/includes? (str/lower-case (System/getProperty "os.name")) "mac")
+        (testing "macOS's hardware encoder"
+          (is (= 5 (render! {:encoder :videotoolbox :resolution [192 108]})))
+          (is (= 5 (frames out))))))))
+

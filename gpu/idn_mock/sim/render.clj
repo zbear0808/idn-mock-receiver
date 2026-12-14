@@ -153,13 +153,15 @@
 (defn renderer
   "A renderer for frames of width x height. opts: :max-projectors (64),
    :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
-   JavaFX's images take)."
+   JavaFX's images take), :timeout-ms how long a frame may take on the GPU
+   before it's given up (10 s: live, a frame that slow is a hang; offline,
+   a big rig's 1080p frame can take longer)."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
                     (newThread [_ r] (doto (Thread. r "idn-mock-gpu") (.setDaemon true)))))
         r {:executor executor :width width :height height}
-        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm} opts)))
+        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000} opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
     (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
 
@@ -400,7 +402,7 @@
   "The frame render! drew, once the GPU has finished it."
   [{:keys [ctx ldr-readback ^ByteBuffer ldr-out ldr-row opts]}]
   (let [{:keys [width height]} opts]
-    (gpu/unpad (gpu/read-buffer! ctx ldr-readback (* (long ldr-row) (long height)) ldr-out 10000)
+    (gpu/unpad (gpu/read-buffer! ctx ldr-readback (* (long ldr-row) (long height)) ldr-out (:timeout-ms opts))
                ldr-row (* 4 (long width)) height)))
 
 (defn- read-hdr
@@ -411,7 +413,7 @@
         b (gpu/buffer ctx "light read-back" size #{:map-read :copy-dst})]
     (try
       (gpu/submit! ctx #(gpu/copy-texture-to-buffer! % hdr b width height 16))
-      (let [raw (gpu/read-buffer! ctx b size nil 10000)
+      (let [raw (gpu/read-buffer! ctx b size nil (:timeout-ms opts))
             out (float-array (* 4 (long width) (long height)))
             fb (.asFloatBuffer raw)]
         (dotimes [y height]

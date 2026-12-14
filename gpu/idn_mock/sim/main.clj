@@ -30,7 +30,10 @@ clj -M:<platform>:sim render [options]
   --fps N              the scene camera's, overridden
   --resolution WxH     the same
   --audio FILE         muxed in; --audio-offset S shifts it (+ later)
+  --encoder E          x264 (default), videotoolbox, hevc-videotoolbox (macOS)
+  --preset P           x264's preset (default veryfast; slow is smaller, slower)
   --crf N              x264 quality (default 16)
+  --bitrate B          the videotoolbox encoders' (default 40M, 30M for HEVC)
   --ffmpeg PATH        default: ffmpeg on the PATH")
 
 (defn- fail! [& msg]
@@ -54,6 +57,9 @@ clj -M:<platform>:sim render [options]
         "--audio" (recur more (assoc opts :audio b))
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
         "--crf" (recur more (assoc opts :crf (long (num))))
+        "--encoder" (recur more (assoc opts :encoder (keyword b)))
+        "--preset" (recur more (assoc opts :preset b))
+        "--bitrate" (recur more (assoc opts :bitrate b))
         "--ffmpeg" (recur more (assoc opts :ffmpeg b))
         "--record" (recur more (assoc opts :record b))
         "--host" (recur more (assoc opts :host b))
@@ -81,7 +87,8 @@ clj -M:<platform>:sim render [options]
         n (max 0 (long (Math/floor (+ 1e-6 (* (- to from) (double (:fps cam)))))))
         ffmpeg (when (video/ffmpeg-available? ffmpeg) ffmpeg)
         w (video/writer (assoc opts :ffmpeg ffmpeg :width width :height height :fps (:fps cam) :out out))
-        r (render/renderer {:width width :height height})
+        ;; Offline, a frame of a big rig may take seconds: wait a minute
+        r (render/renderer {:width width :height height :timeout-ms 60000})
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future

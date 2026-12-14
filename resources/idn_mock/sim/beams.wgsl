@@ -97,9 +97,11 @@ fn off_screen() -> Varyings {
 }
 
 // A beam's line on the image, where it's in the haze and in front of the
-// camera: its ends' screen points (xy, zw) and half-widths, three sigmas of
-// the beam there, at least a pixel's, at most 32 pixels (a beam wider than
-// that is passing the lens, and faint). ok is false when there's none.
+// camera: its ends' screen points (xy, zw) and half-widths, two and a half
+// sigmas of the beam there and half a pixel, at most 32 pixels (a beam wider
+// than that is passing the lens, and faint). Past 2.5 sigmas is 1.2% of a
+// beam's light; three and a pixel cost 12% more fragments at 1080p
+// (09-performance.md). ok is false when there's none.
 struct Line {
   ends: vec4f,
   half: vec2f,
@@ -123,8 +125,9 @@ fn line_of(o: vec3f, d: vec3f, beam: vec2f) -> Line {
   if (c1.w < near) { let f = (near - c1.w) / (c0.w - c1.w); c1 = mix(c1, c0, f); r1 = mix(r1, r0, f); }
   let pa = frame.viewport.z;
   l.ends = vec4f(to_screen(c0), to_screen(c1));
-  l.half = vec2f(clamp(1.5 * (beam.x + beam.y * r0) / (c0.w * pa), 1.5, 32.0) + 1.0,
-                 clamp(1.5 * (beam.x + beam.y * r1) / (c1.w * pa), 1.5, 32.0) + 1.0);
+  // sigma is half the beam's width, at least 0.6 px (fs_main)
+  l.half = vec2f(clamp(1.25 * (beam.x + beam.y * r0) / (c0.w * pa), 1.5, 32.0) + 0.5,
+                 clamp(1.25 * (beam.x + beam.y * r1) / (c1.w * pa), 1.5, 32.0) + 0.5);
   l.ok = true;
   return l;
 }
