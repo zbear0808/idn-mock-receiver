@@ -338,3 +338,56 @@
                #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
                #'a-sweep-is-its-steps-test]]
       (t))))
+
+;; The angular gather
+
+(deftest gathered-sweeps-are-scattered-ones-test
+  ;; :method :gather draws the wide sweeps from each projector's angular map
+  ;; a pixel at a time (gather.wgsl) instead of shading their outlines: the
+  ;; same light as the per-pixel shader at full size, all of it and along
+  ;; the beam, to a few percent. A sweep edge on past the lens is against its
+  ;; steps: fs_main's sweep puts a spike where the beam starts seen end on
+  ;; (38% more light than its steps), which the gather doesn't
+  (let [gather (render/renderer {:width w :height h :method :gather})
+        full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        past-the-lens (fn [s] (-> s (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0})))
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    (try
+      (doseq [[what s smp against] [["a sweep in even haze" base [sweep]]
+                                    ["a sweep in lumpy haze" lumpy [sweep]]
+                                    ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
+                                    ["a wide sweep, forward scattering" forward [(samples -0.5 0.5 -0.3 9)]]
+                                    ["a sweep edge on" lumpy [(samples -0.2 0.2 0 2)]]
+                                    ["sweeping past the lens" (past-the-lens forward) [(samples -0.02 0.02 0 5)]]
+                                    ["edge on, past the lens" (past-the-lens base) [(samples -0.02 0.02 0 5)] :steps]]]
+        (testing what
+          (let [reference (binding [*r* full] (render s smp {:merge? (not= against :steps)}))
+                t (total reference)
+                gathered (binding [*r* gather] (render s smp))
+                off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile gathered))]
+            (is (pos? t))
+            (is (not (same? gathered (render s smp))) "it was gathered")
+            (is (< (Math/abs (- 1.0 (/ (total gathered) t))) 0.05) (str "all of it: " (total gathered) " against " t))
+            (is (< (reduce + off) (* 0.1 t)) "along it")
+            (is (< (apply max off) (* 0.05 t)) "and no stretch of it much off"))))
+      (testing "a rolling shutter isn't gathered: the frame is scatter's"
+        (let [smp [(samples -0.1 0.1 -0.1 5)] extra {:rolling-s (/ shutter-ns 1e9)}]
+          (is (same? (binding [*r* gather] (render lumpy smp extra)) (render lumpy smp extra)))))
+      (finally (render/close! gather) (render/close! full)))))
+
+(deftest the-physics-holds-gathered-test
+  ;; The physics tests with the wide sweeps gathered (a fan's, a sweep's
+  ;; against its steps, drawn as ever)
+  (let [r (render/renderer {:width w :height h :method :gather})]
+    (try
+      (binding [*r* r]
+        (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+                   #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'forward-scattering-test #'drifting-haze-test
+                   #'laser-colours-test #'bloom-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+                   #'a-sweep-is-its-steps-test]]
+          (t)))
+      (finally (render/close! r)))))

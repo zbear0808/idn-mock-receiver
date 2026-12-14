@@ -8,7 +8,7 @@
                                [--modes phases,video,preview] [--frames 12] [--warmup 4]
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
-                               [--lowres-sweep-px P] [--along-pieces K]
+                               [--lowres-sweep-px P] [--along-pieces K] [--method scatter|gather]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -28,7 +28,9 @@
    nothing (the frame's fixed cost); --no-gpu times the CPU only; --profile
    needs clj-async-profiler on the classpath (and -Djdk.attach.allowAttachSelf).
    --along-pieces K works the haze out per vertex, K pieces a beam
-   (render/renderer's :along-pieces).
+   (render/renderer's :along-pieces). --method gather gathers the wide
+   sweeps a pixel at a time from each projector's angular map instead
+   (render/renderer's :method; 09-performance.md, An angular gather).
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
    --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
@@ -585,6 +587,7 @@
       "--no-timestamps" (do (swap! renderer-opts assoc :timestamps? false) (recur (rest all) o))
       "--merge" (recur (rest all) (assoc o :merge? true))
       "--along-pieces" (do (swap! renderer-opts assoc :along-pieces (parse-long b)) (recur more o))
+      "--method" (do (swap! renderer-opts assoc :method (keyword b)) (recur more o))
       "--count" (do (swap! renderer-opts assoc :count-fragments? true) (recur (rest all) o))
       (throw (ex-info (str "Unknown option " a) {})))))
 
