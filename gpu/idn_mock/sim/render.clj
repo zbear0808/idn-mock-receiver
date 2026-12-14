@@ -709,8 +709,8 @@
                               nil nil nil nil (double-array (max 1 n))])
         ;; Chunks of whole projectors, a few per core: runs never cross
         ;; from one projector to the next. Small frames in one: a few
-        ;; thousand sweeps take a millisecond or two
-        bounds (let [target (if (< n 16384) n (max 4096 (quot n 32)))]
+        ;; thousand sweeps take a millisecond
+        bounds (let [target (if (< n 4096) n (max 1024 (quot n 32)))]
                  (loop [i 1 start 0 acc [0]]
                    (cond (>= i n) (conj acc n)
                          (and (>= (- i start) target) (not= (aget out (+ (* i sw) 7)) (aget out (+ (* (dec i) sw) 7))))
