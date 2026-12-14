@@ -337,6 +337,22 @@ fragments, not maths.
 - Steps merge into about 11 a primitive at N = 64 (16 at most); what ends a
   run is the path's curve (circles, the galvos' bow) against the sweep's
   great circle, not the light.
+- **A tighter outline wouldn't buy much: measured.** With counters in the
+  fragment shader (an experiment, not kept): at N = 64 and 1080p the
+  audience frame shades 213M fragments (103 a pixel), the side 553M (267);
+  98% of them are sweeps'; and 95% of the audience's, 76-89% of the
+  side's, are within about 3.7 sigmas of their beam, where its light is.
+  A perfect outline would save at most 5% from the audience, a fifth from
+  the side. The fragments are real overlap of real light.
+- **Retraced paths: at most 1.4x.** Sweeps of one projector on the same
+  great circle (to 0.6 px) cover their angles 1.42 times over from the
+  audience, 1.40 from the side: passes back and forth. Merging them into
+  one sweep with light varying along it would take at most that off the
+  sweeps' fragments, for a strip primitive with light per piece; whole
+  repeated sweeps (the same ends to 0.3 px) are only 3-4% of them.
+- So this way of drawing is near its floor here: what's left is about
+  1.5x, for real work. The levers past that are pixels (the preview at a
+  lower `--size`) and the GPU itself (the M1's is a small one).
 - **The preview's steps** are 1.5 px apart (item 7): N = 64 at 540p 16.9
   to 19.6 fps, N = 8 117 to 137; 3 px would be 23 and 150, with the steps'
   rays starting to show.
