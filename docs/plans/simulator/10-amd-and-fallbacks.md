@@ -37,6 +37,12 @@ Things that could differ from Metal, to look for in those runs:
   `/` in `--out`): `video_test` writes PNGs to a directory given with a
   trailing `/`.
 
+Not AMD, but Vulkan off Apple: on a Linux laptop (Pop!_OS 24.04) the check
+passes 11/11 on an NVIDIA GTX 1060 (driver 580) and an Intel HD 630 (Mesa
+26.1), both with `float32-blendable`, and `test` and `gpu-test` pass on
+the NVIDIA (09-performance.md, "On Linux"). `-J-Didn-mock.gpu.power=low`
+picks the integrated GPU where there are two.
+
 ## 2. `--backend` for the simulator
 
 `gpu/open` takes `:backend`; nothing above it does. `sim render`,

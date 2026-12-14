@@ -735,6 +735,46 @@ the per-pixel frame near the lens. `sim preview` (half the camera's size,
 Both take `--lowres-sweep-px P` and `--along-pieces K`; 0 turns either
 off.
 
+## On Linux: a laptop's GTX 1060 and HD 630
+
+Pop!_OS 24.04, an i7-7700HQ (4 cores, 8 threads), Vulkan through
+wgpu-native: the NVIDIA GeForce GTX 1060 Mobile (driver 580) and the Intel HD
+Graphics 630 (Mesa 26.1), picked with `-J-Didn-mock.gpu.power=low`. Both
+have `float32-blendable`; `gpu-check` passes 11/11 on both, and `test`
+(107) and `gpu-test` (31) pass on the NVIDIA. At `e7babcf`, best of two
+rounds, load 2-5; fps, off / half size / both (16 pieces):
+
+| GPU | N | camera | 1080p video | 540p video | 1080p preview | 540p preview |
+|---|---|---|---|---|---|---|
+| GTX 1060 | 8 | audience | 52 / 50 / 40 | 86 / 78 / 68 | 31 / 27 / 29 | 60 / 55 / 64 |
+| GTX 1060 | 32 | audience | 24.5 / 26.6 / 29.3 | 35 / 36 / 37 | 12.0 / 15.1 / 15.3 | 25 / 30 / 30 |
+| GTX 1060 | 64 | audience | 14.2 / 20.8 / 20.6 | 26 / 23 / 25 | 8.0 / 12.1 / 12.0 | 13.5 / 12.9 / 16.9 |
+| GTX 1060 | 128 | audience | 7.0 / 10.2 / 11.3 | 12.6 / 13.0 / 13.5 | 3.9 / 5.9 / 5.8 | 7.1 / 8.6 / 8.9 |
+| GTX 1060 | 8 | side | 26 / 37 / 37 | 58 / 48 / 61 | | |
+| GTX 1060 | 64 | side | 5.0 / 8.9 / 10.1 | 11.9 / 14.3 / 14.7 | | |
+| HD 630 | 8 | audience | 17.6 / 29.9 / 38.0 | 50 / 72 / 67 | 13.1 / 18.7 / 22.0 | 31 / 42 / 42 |
+| HD 630 | 32 | audience | 3.2 / 7.0 / 9.8 | 9.1 / 17.6 / 22.2 | 3.1 / 5.7 / 7.0 | 7.7 / 12.1 / 14.2 |
+| HD 630 | 64 | audience | 1.7 / 3.9 / 5.6 | 4.9 / 9.6 / 13.2 | 1.7 / 3.5 / 4.5 | 4.1 / 6.3 / 8.1 |
+| HD 630 | 8 | side | 3.4 / 6.8 / 13.2 | 8.2 / 13.8 / 24.8 | | |
+| HD 630 | 64 | side | 0.6 / 1.2 / 2.5 | 1.5 / 2.5 / 4.7 | | |
+
+Through ffmpeg (x264 veryfast, both on) on the GTX 1060 at 1080p: N = 8
+25 fps, N = 64 14: the laptop's four cores encode and run the scanners.
+
+- **The GTX 1060 is quicker than the M1 with nothing on** (N = 64 at 1080p:
+  14.2 fps against 8.3), and gains less: 1.4-1.6x at 1080p for big rigs,
+  little at 540p, and at N = 8 it loses (52 to 40), because there the
+  frame is the laptop's CPU (scanners, steps, the extra passes' setup),
+  not its GPU.
+- **The HD 630 is where the approximations matter**: 2-4x everywhere, and
+  unlike on the M1 the pieces add a lot on top of half size (N = 64 at
+  540p: 9.6 to 13.2; from the side 2.5 to 4.7). It's shading-bound even at
+  half size, so cheaper fragments pay. Off, its N = 64 side frame at 1080p
+  is 1.6 s.
+- So "both" is the right default for `sim render` here too; for the
+  preview, the GTX 1060 would rather have half size alone at N = 8, the HD
+  630 both.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
