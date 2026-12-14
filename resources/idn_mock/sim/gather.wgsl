@@ -23,15 +23,15 @@
 // clips; rgb the joules of each laser line over sin(theta), alpha those
 // times the row they're at (a centroid: where in its bin the light is);
 // (2) gather_mip.wgsl sums the cells into coarser columns of phi (levels,
-// up to 256 columns a bin) and a 32-bit mask a column of which bins have
-// light; (3) fs_gather, a full-screen pass at the half size, loops over
-// the projectors, picks the level whose columns are 1.67 sigma or wider
-// at its pixel (near the epipole a column of phi spans few pixels), reads
-// four columns' masks, and for each bin with light on the ray's stretch
-// in the haze, weights the four columns by the Gaussian (integrated over
-// each, as the light is spread evenly in it) and evaluates f once, at the
-// bin's centroid. The cost is pixels x projectors reaching them x bins
-// they cross, not the steps' outlines.
+// up to 256 columns a bin) and a mask a column of which bins have light
+// (32 bits: BINS is 32 at most); (3) fs_gather, a full-screen pass at the
+// half size, loops over the projectors, picks the level whose columns are
+// 1.67 sigma or wider at its pixel (near the epipole a column of phi spans
+// few pixels), reads four columns' masks, and for each bin with light on
+// the ray's stretch in the haze, weights the four columns by the Gaussian
+// (integrated over each, as the light is spread evenly in it) and
+// evaluates f once, at the bin's centroid. The cost is pixels x projectors
+// reaching them x bins they cross, not the steps' outlines.
 //
 // What's left to the scatter passes: still beams, steps and narrow sweeps
 // at full size (vs_main, as ever), and in the half-size pass (vs_rest) the
@@ -63,7 +63,8 @@ struct GParams {
 @group(1) @binding(3) var level0: texture_2d<f32>;
 @group(1) @binding(4) var levels: texture_2d<f32>;
 
-const BINS: u32 = 32u;
+// render.clj puts its :gather-bins here
+const BINS: u32 = 8u;
 const TAU: f32 = 6.2831853;
 // A sweep whose beam is wider than this many of the image's pixels where it
 // passes closest to the camera stays with the scatter passes, which have

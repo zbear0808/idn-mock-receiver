@@ -1,6 +1,6 @@
 // The gather's levels (gather.wgsl): each projector's block of the atlas
 // summed into coarser columns of phi, two at a time, up to 256 columns a
-// bin, and a mask a column of which of its 32 bins of theta have light.
+// bin, and a mask a column of which of its bins of theta have light.
 // A workgroup takes 256 columns of one bin of one projector, in workgroup
 // memory; the masks gather the bins' bits from every workgroup with
 // atomicOr, so they're zeroed first (clear).

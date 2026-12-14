@@ -232,7 +232,7 @@
    projector's map of its light by direction (gather.wgsl) instead of
    shading their outlines: twice the frames from the side of a big rig, the
    same from in front (09-performance.md, An angular gather); a rolling
-   shutter is always scattered. :gather-bins (32, at most 32) and
+   shutter is always scattered. :gather-bins (8, at most 32) and
    :gather-column-px (2.0) are its maps' resolution. :scatter, the
    default, is the outlines."
   [{:keys [width height] :as opts}]
@@ -521,8 +521,11 @@
 
 (def ^:dynamic ^:private *gather-bins*
   ;; gather.wgsl's BINS: rows of theta a projector's block, one bit each of
-  ;; a mask (the renderer's :gather-bins, 32 at most)
-  32)
+  ;; a mask (the renderer's :gather-bins, 32 at most). The stress rig's N =
+  ;; 32 frame at 8 is within 4/255 of 32's and the gather pass 22% faster
+  ;; (09-performance.md): the centroid puts a bin's light where it is, and
+  ;; the haze along a ray changes slowly enough
+  8)
 
 (def ^:private gather-max-columns 2048)
 
@@ -746,7 +749,7 @@
    scatter passes keep beams.wgsl's own, so they're as they were."
   [{:keys [ctx bgl opts] :as st}]
   (let [module (gpu/shader ctx "gather.wgsl" (str (shader-source "beams.wgsl") "\n"
-                                                    (.replace ^String (shader-source "gather.wgsl") "const BINS: u32 = 32u;"
+                                                    (.replace ^String (shader-source "gather.wgsl") "const BINS: u32 = 8u;"
                                                               (str "const BINS: u32 = " *gather-bins* "u;"))))
         mip-module (gpu/shader ctx "gather_mip.wgsl" (shader-source "gather_mip.wgsl"))
         splat-bgl (gpu/bind-group-layout ctx "gather splat" [{:binding 0 :visibility #{:vertex :fragment} :buffer :read-only-storage}
@@ -882,7 +885,7 @@
   [st job]
   (if (and (= :gather (if (contains? job :method) (:method job) (:method (:opts st))))
            (not (pos? (double (or (:rolling-s job) 0.0)))))
-    (binding [*gather-bins* (:gather-bins (:opts st) 32)] (gather! st job))
+    (binding [*gather-bins* (:gather-bins (:opts st) 8)] (gather! st job))
     (scatter! st job)))
 
 (defn- read-ldr
