@@ -31,8 +31,10 @@ preview and to ffmpeg for the video.
 | 12 | [Long recordings](12-long-recordings.md) | A cursor over the recording, the film fed as it goes, `--from` without keeping the past |
 | 13 | [Preview units](13-preview-units.md) | The preview starts, stops and changes units as the scene file does |
 | 14 | [Placing projectors](14-placing-projectors.md) | Select, drag and aim projectors in the preview; the file written back with its comments |
+| 15 | [Transparency](15-transparency.md) | `--alpha`: the frame's alpha channel, ProRes 4444, VP9 alpha and transparent PNGs |
+| 16 | [Frames in parallel](16-parallel-frames.md) | A writer thread, and splitting a show by time across processes; why one GPU can't draw two frames at once |
 
-Steps 1-8 are done (each plan ends with its status); 9-14 are what's
+Steps 1-8 are done (each plan ends with its status); 9-16 are what's
 left.
 
 Each plan says what's done when, and how it's tested.
