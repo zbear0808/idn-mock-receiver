@@ -775,6 +775,202 @@ Through ffmpeg (x264 veryfast, both on) on the GTX 1060 at 1080p: N = 8
   preview, the GTX 1060 would rather have half size alone at N = 8, the HD
   630 both.
 
+## Strips
+
+The branch `exp/sheets`: `render/renderer`'s `:strips?` (a job's own
+`:strips?` overrides it; stress `--strips`; `sim render` and `sim preview`
+`--strips on|off`, on by default there, off in the renderer, whose frames
+with it off are `main`'s byte for byte). Items 2 and 4 above, built on
+today's sweeps instead of the prototype's sheets.
+
+Each projector's own instances stacked 9.4 deep on the half-size pixels
+they touched from the audience at N = 200, 56 from the side: every sweep
+(at most 16 steps, a dozen pixels across at its far end, nothing near the
+projector) drew 2.5 sigmas and half a pixel of margin each side over its
+neighbours, so near the projector's point every sweep of the frame covered
+the same few pixels, and a sheet seen nearly edge on was all margins.
+
+- **A strip is a run of sweeps that go on into each other**, found on the
+  CPU (`render/strip-runs`, after `steps-data` has made the sweeps): one
+  projector's, one after the other in time and direction, moving the same
+  way, inside the shutter, and, seen from the camera, turning their planes
+  (through the camera and the beam) the same way, neither fanning out
+  (`FAN`), at about the same light per radian of that turn (each pair
+  within 35%, the run within 1.5x), the same colour, the line's distance
+  from the camera within 5% a pair and 1.3x a run, not within a metre of
+  the lens, not all but edge on (the planes turning a twentieth of the
+  beam's turn or more), and with lines on the image where they meet. At
+  most 256 sweeps and a radian of the planes' turn. Where two meet both
+  take the direction halfway between their ends, the same floats. From the
+  audience at N = 200, 74k of 82k sweeps are in 4,440 strips (17 a strip);
+  from the side 191k of 213k in 4,674 (41).
+- **Outline**: each sweep keeps its own instance (`vs_strips`, 9 vertices
+  fanned into 8 triangles), its two lines from start to end, the middle
+  line's end for a corner of the box, but a side where the strip goes on
+  has no margin, and its vertices come from that line alone, so the two
+  sweeps meeting there share the edge exactly and the raster covers each
+  pixel once. Where the lines start at the projector's point (in the haze,
+  in front of the camera) they all cross there: each sweep is the wedge
+  ahead of it, and only the strip's first sweep draws what's behind the
+  point, out to its last line. Without that, every sweep's mirror image
+  behind the point drew its light once more (a graphic's projector 14% too
+  bright).
+- **Shading** (`fs_strips`): a pixel's signed distance e from a plane
+  through the camera and a beam is a sine of where the plane is as it
+  turns about the camera's line to the projector, so from the sweep's own
+  e0 and e1 the strip's ends' e are sums of the two with coefficients the
+  CPU works out; the pixel gets its sweep's light as `fs_main` gives it,
+  plus the strip's light before it spread from e0 to the start and after
+  it from e1 to the end, each a parabola in e through the next sweep's
+  density, the end sweep's, and holding that part's light (in closed form:
+  the Gaussian's mass and first two moments over the range). The rest of
+  the strip is taken to be as bright along as the sweep (its haze, phase
+  function, transmittance), weighed by the lines' distance from the camera.
+  - The sweep's own density for the whole strip put the light of a cone's
+    slow sweeps near its limbs all along the tails of the fast ones: cones
+    up to 18% too bright. One density each side: cones 4 to 14% too dark,
+    near the projector, where a strip is a pixel or two across and most of
+    a pixel's light is the tails' (70% in a slice of one cone). A line
+    from the next sweep's density: up to 4.6% over, where a cone's sweeps
+    are fastest. The parabola, with the run's densities within 1.5x: all
+    the rig's projectors within 1% of their sweeps but one cone (2.2%).
+  - Near the projector's point a sweep is a hundredth of a pixel across
+    and e1 - e0 of two rays is f32's rounding (fs_main doesn't mind, its
+    range across is de's own): e0 and de come from the ray's offset from
+    the projector's direction and the planes' difference. Before, a cone
+    came out 1.9 times as bright, nearly all of it within 4 px of its
+    point.
+- **What stays as it was**: no strips with a rolling shutter (a row's
+  window would cut a strip short where its sweeps don't know it; the
+  renderer draws the sweeps, `strips-and-the-rolling-shutter-test`), nor
+  with `:merge? false`; sweeps fanning out past the lens, sweeps whose
+  lines leave the image, clipped or blanked ones (their joins fail the
+  tests). The half size sorts a strip as a whole by its first and last
+  lines, as `in_pass` sorts a sweep by its own. With `:along-pieces`,
+  strips are shaded per pixel and the rest in pieces.
+- **The CPU**: the join tests and the strips' data are 0.3 µs a sweep
+  serial on the M1 (25 ms at N = 200 from the audience), across the cores
+  in chunks of whole projectors (its own pool: in `sim render` the next
+  frame's `frame-at` keeps the common one busy): `steps-data` from 41 to
+  about 50 ms at N = 200 on the M1, 89 to 108 on the i7-7700HQ. It warms up
+  slowly: `join-turn` is big, and on a busy machine it ran 3 to 9 ms a
+  frame at N = 8 for its first 25 frames, 1.8 after.
+
+### Fragments
+
+Counted (fs_main and fs_strips returning 1), N = 200, 1920x1080; each
+projector alone, how deep its own instances stack on the pixels they touch:
+
+| | audience | side |
+|---|---|---|
+| fragments, full / half pass, `main` | 46M / 219M | 124M / 559M |
+| with strips | 14M / 89M (64M of them strips') | 30M / 91M (48M) |
+| each projector's own depth, full / half, `main` | 3.6 / 9.4 | 7.8 / 56.3 |
+| with strips | 1.4 / 3.8 | 2.5 / 9.1 |
+
+2.6 times fewer from the audience, 5.6 from the side. At N = 64, 1080p:
+77M to 33M, and 261M to 28M.
+
+`render/frame!`, N = 200, 1080p (7 runs, median): from the audience 193 to
+142 ms, with fragment shaders that return at once 88 and 80; from the side
+502 to 223, and 178 and 141. So a strip's fragment costs more than a
+sweep's (1.3x from the audience): the parts' Gaussian on either side, and
+10 more flat components. Sharing the tails' exps between the sweep's band
+and the parts took the side at N = 64 from 85 to 75 ms; packing the
+varyings four to a location changed nothing. With `--along-pieces 16`
+(`sim render`): 197 to 151 ms, 444 to 224.
+
+### Frames a second and `render/frame!`
+
+`--parallel`, `--frames 6 --warmup 20` (phases; `--frames 10 --warmup 20`
+for the fps, video `--pipelined`), `main` and strips in turn, best of two,
+the M1 at `c75845c`, the GTX 1060 at `c75845c` (fps one run), the HD 630
+at `3a418d0` (phases) and `596d45f` (fps, one run). `main` / strips:
+
+| GPU | N | camera | 1080p `frame!` ms | 540p `frame!` ms | 1080p video | 540p video | 1080p preview | 540p preview |
+|---|---|---|---|---|---|---|---|---|
+| M1 | 8 | audience | 12.4 / 13.3 | 9.4 / 9.9 | 127 / 95 | 173 / 136 | 54 / 55 | 69 / 66 |
+| M1 | 64 | audience | 80 / 51 | 42 / 30 | 13.7 / 27.0 | 30 / 47 | 11.9 / 17.4 | 20.9 / 27.0 |
+| M1 | 200 | audience | 260 / 156 | 141 / 94 | 4.3 / 9.3 | 9.3 / 16.3 | 3.8 / 5.8 | 6.6 / 8.7 |
+| M1 | 8 | side | 40 / 21 | 25 / 16 | 28 / 80 | 46 / 96 | 22 / 41 | 32 / 46 |
+| M1 | 64 | side | 204 / 91 | 122 / 68 | 5.3 / 16.8 | 9.3 / 23.9 | 4.7 / 10.4 | 7.4 / 15.0 |
+| M1 | 200 | side | 540 / 231 | 327 / 169 | 1.9 / 6.6 | 3.5 / 8.6 | 1.8 / 4.0 | 2.7 / 5.3 |
+| GTX 1060 | 8 | audience | 13.1 / 19.4 | 6.9 / 13.2 | 71 / 34 | 57 / 46 | 42 / 31 | 58 / 39 |
+| GTX 1060 | 64 | audience | 71 / 59 | 42 / 43 | 20.5 / 18.2 | 25.4 / 22.4 | 11.0 / 12.0 | 15.5 / 15.5 |
+| GTX 1060 | 200 | audience | 227 / 180 | 138 / 133 | 6.6 / 6.1 | 6.7 / 6.5 | 3.4 / 3.9 | 4.5 / 4.8 |
+| GTX 1060 | 8 | side | 32 / 27 | 18 / 20 | 46 / 18 | 69 / 24 | 21.8 / 22.6 | 29 / 28 |
+| GTX 1060 | 64 | side | 154 / 105 | 102 / 86 | 9.3 / 9.4 | 13.7 / 11.2 | 4.4 / 6.9 | 7.3 / 8.4 |
+| GTX 1060 | 200 | side | 449 / 304 | 279 / 263 | 3.2 / 3.4 | 4.9 / 4.0 | 1.9 / 2.4 | 2.7 / 3.1 |
+| HD 630 | 8 | audience | 40 / 41 | 18 / 22 | 31 / 32 | 69 / 40 | 19.3 / 19.1 | 38 / 30 |
+| HD 630 | 64 | audience | 334 / 197 | 147 / 100 | 3.0 / 5.7 | 7.5 / 15.0 | 2.9 / 4.2 | 5.7 / 8.5 |
+| HD 630 | 200 | audience | 1062 / 582 | 464 / 266 | 0.92 / 1.87 | 2.2 / 5.2 | 0.97 / 1.51 | 1.9 / 2.9 |
+| HD 630 | 8 | side | 146 / 63 | 85 / 33 | 6.6 / 26.0 | 12.9 / 20.1 | 5.1 / 10.9 | 8.0 / 20.2 |
+| HD 630 | 64 | side | 808 / 265 | 429 / 148 | 1.2 / 4.5 | 2.2 / 9.2 | 1.1 / 3.0 | 2.0 / 4.2 |
+| HD 630 | 200 | side | 2258 / 755 | 1199 / 433 | - / - | 0.83 / 3.31 | 0.39 / 1.13 | 0.76 / 1.83 |
+
+(The two `main` rounds here came out 20 to 30% slower than the same runs an
+hour before, `main`'s N = 200 1080p 200 ms then; the strips' did too, and
+the ratios held.)
+
+- **The M1 and the HD 630**: 1.3 to 2.3 times the frames for big rigs (N =
+  64, 200) from the audience, 1.8 to 4 from the side, and from the side
+  even at N = 8 (1.4 to 4). The small rig from the audience costs a
+  millisecond in `frame!` and a quarter of the pipelined video's 127 fps
+  on the M1 (the CPU's share).
+- **The GTX 1060** has a fast GPU behind a slow CPU: `frame!` 1.2 to 1.5
+  times quicker for big rigs at 1080p, but `sim render`'s pipeline, where
+  the CPU is already the limit (`steps-data` 89 ms at N = 200), goes 0.8
+  to 1.06 times as fast for big rigs and half as fast at N = 8 (13k sweeps
+  from the side; 0.73x after 150 frames, the JIT warm). The preview is 1.0
+  to 1.6 times as fast from N = 64, 0.66 to 0.95 at N = 8.
+
+### Quality and light
+
+N = 32, 1920x1080 against `main`'s PNGs: from the audience mean
+0.04 0.06 0.05 /255, 0.05% of pixels over 4/255, 0.002% over 16, the most
+53; from the side 0.01 0.02 0.02, 0.08%, 0.005%, 42 (the half size's own
+were 7.4% and 1.6% over 4/255). Off, both are `main`'s byte for byte.
+
+Each projector's light alone, N = 32, 1080p, strips over `main`'s sweeps:
+from the side all within 1.3%, from the audience 31 of 32 within 1.0% and
+one cone 2.2% over. Against a reference with quads twice as wide (its
+steps), `main`'s projectors come out 0.86 to 1.12 of it (the fans' still
+beams lose most), the strips within a percent of `main`'s, and closer for
+that cone (0.986 against 0.965). The strips keep the
+tails between their sweeps that the sweeps' 2.5-sigma quads cut off: with
+quads twice as wide, strips, sweeps and steps agree to 0.01% on the beam
+crossing half a metre before the lens that is 2.2% brighter than its steps
+with today's quads. `render-test`: `a-strip-is-its-sweeps-test` (a sweep in
+even and lumpy haze, a sheet to and fro, a cone, both from in the haze
+where the strips meet at the projector's point, nearly edge on, edge on,
+half a metre before the lens, sweeping past the lens; at full size and
+with the half size: within 2% of the sweeps, 2.5% of the steps, column by
+column within 2%), `strips-and-the-rolling-shutter-test`,
+`strips-with-the-haze-in-pieces-test` (within 2.5% of pieces alone), and
+`the-physics-holds-in-strips-test` (the physics tests with strips on).
+
+### Tried with it
+
+- **Joining sheets seen edge on** (the planes turning less than a quarter
+  of the beam's turn): a quarter left 64k sweeps unjoined from the side and
+  twice the fragments (150M against 77M with none); with no limit a sheet
+  coming at the camera was 61% too bright until the lines' distance was
+  weighed in, and one sheet from the side 2.2% over even then. A twentieth.
+- **Shorter strips** (half or a quarter of a radian of turn): no change in
+  the light; what decides it is the density.
+- **Packing the varyings**, a branch-free `part`: as above.
+
+So the defaults: off in the renderer (frames as `main`'s), on in `sim
+render` and `sim preview`, `--strips off` to go without: 1.3 to 4 times
+the frames for big rigs on the M1 and the HD 630, the preview quicker on
+the GTX 1060 from N = 64. Risks: the rolling shutter gets nothing yet (a
+strip would need its rows' windows as the sweeps have them); the CPU's
+share, which on a 4-core laptop with a fast GPU makes `sim render` slower
+for small rigs; a strip takes its sweeps' light to be as bright along as
+the one a pixel is in (haze, phase function), so a sheet nearly edge on
+can be a percent or two off; a strip's sweeps are all at one size, so one
+that's narrow at both ends goes to half size with the rest.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
@@ -817,6 +1013,7 @@ clj -M:mac-arm:sim:stress --n 8,64 --camera side --png target/stress
 ```
 
 `--along-pieces K` works the haze out per vertex (Haze shading per vertex),
+`--strips` draws runs of sweeps as strips (Strips),
 `--sheets` adds the fragment estimate for one primitive a segment,
 `--empty` the fixed cost, `--no-gpu` the CPU alone; `--parallel` expands the
 projectors across cores (the WIP does it in `film/frame-at`).
