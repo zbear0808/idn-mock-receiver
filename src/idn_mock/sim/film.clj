@@ -9,6 +9,7 @@
   (:require [idn-mock.record :as record]
             [idn-mock.sim.beams :as beams]
             [idn-mock.sim.replay :as replay]
+            [idn-mock.sim.runs :as runs]
             [idn-mock.sim.scene :as scene]
             [idn-mock.sim.timeline :as timeline]
             [idn-mock.sim.track :as track])
@@ -104,16 +105,23 @@
    one, is beams/steps's (the preview's is coarser than a video's).
 
    Each projector's scanner and steps on a core of its own: they share
-   nothing, and a frame waits for the slowest rather than for all of them."
+   nothing, and a frame waits for the slowest rather than for all of them.
+   Its steps' runs too (idn-mock.sim.runs), which the renderer would
+   otherwise make on its own thread, unless the film's :runs? is false."
   [{:keys [scene tracks] :as film} t0 t1 k]
   (let [t0 (long t0) t1 (long t1)
         cam (:camera scene)
         opts (cond-> {:camera cam :box (get-in scene [:haze :box])}
                (:step-px film) (assoc :step-px (:step-px film)))
+        shutter-s (/ (shutter-ns cam) 1e9)
+        rolling-s (/ (rolling-ns cam) 1e9)
+        height (second (:resolution cam))
+        runs? (not (false? (:runs? film)))
         one (fn [tr p]
-              (let [[tr samples] (track/window tr t0 t1)]
-                [tr (assoc (beams/steps p samples t0 t1 opts)
-                           :beam (:beam p) :wavelength-nm (:wavelength-nm p))]))
+              (let [[tr samples] (track/window tr t0 t1)
+                    s (beams/steps p samples t0 t1 opts)]
+                [tr (cond-> (assoc s :beam (:beam p) :wavelength-nm (:wavelength-nm p))
+                      runs? (merge (runs/runs s rolling-s shutter-s height)))]))
         done (if (next tracks)
                ;; The common pool's threads are daemons: nothing to shut down
                (let [pool (ForkJoinPool/commonPool)
@@ -124,7 +132,7 @@
                (mapv one tracks (:projectors scene)))]
     [(assoc film :tracks (mapv first done))
      {:camera cam :haze (:haze scene) :projectors (mapv second done)
-      :shutter-s (/ (shutter-ns cam) 1e9) :rolling-s (/ (rolling-ns cam) 1e9)
+      :shutter-s shutter-s :rolling-s rolling-s
       :time-s (/ (- t0 (long (:start-ns film))) 1e9) :frame-number k}]))
 
 (defn with-camera

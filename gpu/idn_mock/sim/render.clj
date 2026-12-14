@@ -24,12 +24,12 @@
    default haze, whatever the shutter."
   (:require [clojure.java.io :as io]
             [idn-mock.gpu :as gpu]
-            [idn-mock.sim.beams :as beams]
             [idn-mock.sim.light :as light]
-            [idn-mock.sim.optics :as optics])
+            [idn-mock.sim.optics :as optics]
+            [idn-mock.sim.runs :as runs])
   (:import [com.github.xpenatan.webgpu WGPUBuffer WGPUComputePassEncoder WGPUIndexFormat WGPURenderPassEncoder]
            [java.nio ByteBuffer]
-           [java.util.concurrent Callable ExecutorService Executors ExecutionException ThreadFactory]))
+           [java.util.concurrent Callable ExecutorService Executors ExecutionException ForkJoinPool Future ThreadFactory]))
 
 (set! *warn-on-reflection* true)
 
@@ -310,144 +310,55 @@
     (when (empty? projectors) (put-floats! b (repeat 20 0)))
     (.flip b)))
 
-(defn- row-cell
-  "Which rows' shutter windows a step at t (s from the window's start) falls
-   in, as a number: steps with the same one are drawn in the same rows
-   (beams.wgsl: row y is open over [(y + 0.5) / height * rolling, that +
-   shutter)). With no rolling shutter every row is open over the whole
-   window."
-  ^long [^double t ^double rolling ^double shutter ^long height]
-  (if (<= rolling 0.0)
-    0
-    (let [opened (fn ^long [^double t] (Math/max 0 (Math/min height (inc (long (Math/floor (- (/ (* t height) rolling) 0.5)))))))]
-      ;; Rows opened by t, less those closed by then
-      (+ (* (opened t) (inc height)) (opened (- t shutter))))))
+(def ^:private sweep-floats runs/floats-per-run)
 
-(def ^:private sweep-floats
-  ;; beams.wgsl's Step: dir t, light projector, dir1 duration
-  12)
-
-(def ^:private max-sweep
-  ;; Steps in one sweep at most: beams/steps cuts them 0.75 px apart, so a
-  ;; sweep turns through a dozen pixels, and the linear sweep the shader
-  ;; integrates stays within a fraction of a pixel of the beam's path
-  16)
-
-(defn- sweepable?
-  "Can step k (of the 8-float steps in a) extend the sweep of n steps from
-   step i? The same light each, evenly spaced in time, and every direction
-   within a fifth of a step's turn of the line from step i's to step k's,
-   so that the beam turned steadily."
-  [^floats a ^long i ^long n ^long k]
-  (let [per 8
-        si (* i per) sk (* k per) sl (* (+ i (dec n)) per)
-        same (fn [^long o] (let [x (aget a (+ si o)) y (aget a (+ sk o))]
-                             (<= (Math/abs (- x y)) (* 1e-5 (Math/max (Math/abs x) (Math/abs y))))))
-        dt (if (> n 1) (- (aget a (+ si per 3)) (aget a (+ si 3))) (- (aget a (+ sk 3)) (aget a (+ si 3))))
-        gap (- (aget a (+ sk 3)) (aget a (+ sl 3)))
-        m (double (- k i))
-        vx (/ (- (aget a sk) (aget a si)) m)
-        vy (/ (- (aget a (+ sk 1)) (aget a (+ si 1))) m)
-        vz (/ (- (aget a (+ sk 2)) (aget a (+ si 2))) m)
-        turn (Math/sqrt (+ (* vx vx) (* vy vy) (* vz vz)))
-        tol (* 0.2 turn)]
-    (and (< n (long max-sweep))
-         (same 4) (same 5) (same 6)
-         (pos? dt) (<= (Math/abs (- gap dt)) (* 1e-3 dt))
-         (pos? turn)
-         (loop [j 1]
-           (or (> j n)
-               (let [sj (* (+ i j) per)
-                     ex (- (aget a sj) (+ (aget a si) (* j vx)))
-                     ey (- (aget a (+ sj 1)) (+ (aget a (+ si 1)) (* j vy)))
-                     ez (- (aget a (+ sj 2)) (+ (aget a (+ si 2)) (* j vz)))]
-                 (and (<= (Math/sqrt (+ (* ex ex) (* ey ey) (* ez ez))) tol)
-                      (recur (inc j)))))))))
+(defn- projector-runs
+  "The projectors' runs (runs/runs), in order: those that came with them
+   for this frame's key (film/frame-at makes them), the rest made across
+   the cores, as frame-at makes the steps."
+  [projectors rolling-s shutter-s height merge?]
+  (let [k (conj (runs/key-of rolling-s shutter-s height) (boolean merge?))
+        make (fn [p] (if (= k (:runs-key p)) p (runs/runs p rolling-s shutter-s height merge?)))
+        todo (count (remove #(= k (:runs-key %)) projectors))]
+    (if (> todo 1)
+      (let [pool (ForkJoinPool/commonPool)
+            tasks (mapv (fn [p] (if (= k (:runs-key p)) p (.submit pool ^Callable (fn [] (make p))))) projectors)]
+        (mapv (fn [t] (if (instance? Future t)
+                        (try (.get ^Future t) (catch ExecutionException e (throw (or (.getCause e) e))))
+                        t))
+              tasks))
+      (mapv make projectors))))
 
 (defn- steps-data
   "All the projectors' steps in one buffer, as beams.wgsl's Steps, and how
-   many there are: [buffer n]. Runs of steps become one each, so the GPU
-   shades each pixel once rather than once for every quad over it:
-   - a beam that holds still: the steps after the first that go the same
-     way, in the same rows' shutter windows, add their light to it (a
-     still beam is a step a sample, a hundred quads on one line);
-   - a beam that turns steadily: steps of the same light, evenly spaced,
-     along a line, become a sweep from half a step before the first to
-     half a step after the last.
+   many there are: [buffer n]. Each projector's runs (idn-mock.sim.runs),
+   one after another, its number in each. :into, a direct buffer to reuse
+   when it's big enough (the frame before's: the queue has copied it).
    :merge? false draws every step as it is (for comparing)."
-  [projectors {:keys [rolling-s shutter-s height merge?] :or {merge? true}}]
-  (let [total (long (reduce + (map :count projectors)))
-        per (long beams/floats-per-step)
+  [projectors {:keys [rolling-s shutter-s height merge? ^ByteBuffer into] :or {merge? true}}]
+  (let [rs (projector-runs projectors rolling-s shutter-s height merge?)
         sw (long sweep-floats)
-        out (float-array (* (max 1 total) sw))
-        rolling (double (or rolling-s 0.0)) shutter (double shutter-s) height (long height)
-        ;; The run of n steps from step i of a, as sweep number at in out;
-        ;; still? when it's one step or a still beam's merged ones
-        emit! (fn [^floats a i n still? ^doubles light at projector]
-                (let [i (long i) n (long n)
-                      si (* i per) sl (* (+ i (dec n)) per) o (* (long at) sw)]
-                  (if still?
-                    (do (dotimes [c 3]
-                          (aset out (+ o c) (aget a (+ si c)))
-                          (aset out (+ o 8 c) (aget a (+ si c))))
-                        (aset out (+ o 3) (aget a (+ si 3)))
-                        (aset out (+ o 11) (float 0.0)))
-                    (let [half (/ 0.5 (double (dec n)))
-                          dt (- (aget a (+ si per 3)) (aget a (+ si 3)))]
-                      (dotimes [c 3]
-                        (let [v (- (aget a (+ sl c)) (aget a (+ si c)))]
-                          (aset out (+ o c) (float (- (aget a (+ si c)) (* half v))))
-                          (aset out (+ o 8 c) (float (+ (aget a (+ sl c)) (* half v))))))
-                      (aset out (+ o 3) (float (- (aget a (+ si 3)) (* 0.5 dt))))
-                      (aset out (+ o 11) (float (* n dt)))))
-                  (dotimes [c 3] (aset out (+ o 4 c) (float (aget light c))))
-                  (aset out (+ o 7) (float projector))))
-        n (loop [[p & more] projectors pi 0 at 0]
-            (if-not p
-              at
-              (let [^floats a (:steps p)
-                    c (long (:count p))
-                    light (double-array 3)
-                    take! (fn [^long k] (dotimes [ch 3] (aset light ch (double (aget a (+ (* k per) 4 ch))))))
-                    add! (fn [^long k] (dotimes [ch 3] (aset light ch (+ (aget light ch) (aget a (+ (* k per) 4 ch))))))
-                    cell (fn ^long [^long k] (row-cell (aget a (+ (* k per) 3)) rolling shutter height))
-                    at (if (zero? c)
-                         at
-                         (do (take! 0)
-                             (loop [k 1 i 0 n 1 still? true at at]
-                               (if (>= k c)
-                                 (do (emit! a i n still? light at pi) (inc at))
-                                 (let [sk (* k per) si (* i per)
-                                       same-way? (and (== (aget a sk) (aget a si))
-                                                      (== (aget a (+ sk 1)) (aget a (+ si 1)))
-                                                      (== (aget a (+ sk 2)) (aget a (+ si 2))))]
-                                   (cond
-                                     (not merge?)
-                                     (do (emit! a i n still? light at pi)
-                                         (take! k)
-                                         (recur (inc k) k 1 true (inc at)))
-
-                                     (and still? same-way? (== (cell k) (cell i)))
-                                     (do (add! k) (recur (inc k) i (inc n) true at))
-
-                                     (and (or (== n 1) (not still?)) (not same-way?) (sweepable? a i n k))
-                                     (do (add! k) (recur (inc k) i (inc n) false at))
-
-                                     :else
-                                     (do (emit! a i n still? light at pi)
-                                         (take! k)
-                                         (recur (inc k) k 1 true (inc at)))))))))]
-                (recur more (inc pi) (long at)))))
-        b (gpu/direct-buffer (* (max 1 (long n)) sw 4))]
-    (.put (.asFloatBuffer b) out 0 (int (* (long n) sw)))
-    (.limit b (int (* (max 1 (long n)) sw 4)))
+        n (long (reduce + (map #(long (:run-count %)) rs)))
+        octets (* (max 1 n) sw 4)
+        ^ByteBuffer b (if (and into (>= (.capacity into) octets))
+                        (.clear into)
+                        (gpu/direct-buffer (+ octets (quot octets 4))))
+        fb (.asFloatBuffer b)]
+    (loop [[r & more] rs pi 0 at 0]
+      (when r
+        (let [m (long (:run-count r))]
+          (.put fb (int (* at sw)) ^floats (:runs r) 0 (int (* m sw)))
+          (dotimes [j m] (.put fb (int (+ (* (+ at j) sw) 7)) (float pi)))
+          (recur more (inc pi) (+ at m)))))
+    (.limit b (int octets))
     [b n]))
 
 (defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback
                         tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
                 {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
   (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
-                                          :height (second (:resolution camera))})
+                                          :height (second (:resolution camera)) :into (:pack-buffer st)})
+        st (assoc st :pack-buffer data)
         n (long n)
         low (low-size opts)
         wide-px (:lowres-sweep-px opts)
