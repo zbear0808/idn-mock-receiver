@@ -468,16 +468,18 @@
   "Does the beam along d (3 floats of a from offset k) have a line on the
    image as beams.wgsl's line_of finds one, with room to spare: through the
    haze box and not all behind the camera. sc: the projector's origin, the
-   box's corners and the camera's view-projection, 25 doubles."
+   box's corners, whether every beam has one (sc[9] 1) and the camera's
+   view-projection, 25 doubles."
   [^doubles sc ^floats a ^long k]
-  (let [near (Math/max (Math/max (slab-lo (aget sc 0) (aget a k) (aget sc 3) (aget sc 6))
+  (or (== 1.0 (aget sc 9))
+      (let [near (Math/max (Math/max (slab-lo (aget sc 0) (aget a k) (aget sc 3) (aget sc 6))
                                  (slab-lo (aget sc 1) (aget a (+ k 1)) (aget sc 4) (aget sc 7)))
                        (Math/max (slab-lo (aget sc 2) (aget a (+ k 2)) (aget sc 5) (aget sc 8)) 0.0))
         far (Math/min (Math/min (slab-hi (aget sc 0) (aget a k) (aget sc 3) (aget sc 6))
                                 (slab-hi (aget sc 1) (aget a (+ k 1)) (aget sc 4) (aget sc 7)))
                       (slab-hi (aget sc 2) (aget a (+ k 2)) (aget sc 5) (aget sc 8)))]
-    (and (> far (+ near 1e-3))
-         (> (Math/max (clip-w sc a k near) (clip-w sc a k far)) 0.1))))
+        (and (> far (+ near 1e-3))
+             (> (Math/max (clip-w sc a k near) (clip-w sc a k far)) 0.1)))))
 
 (defn- turn-of
   "The length of sweep o's turn (out from offset o: dir, then dir1 8 on)."
@@ -609,10 +611,11 @@
   (/ (/ (sweep-light out k) (aget lens k)) (Math/max (aget turns k) 1e-12)))
 
 (defn- density-ratio
-  "Sweep i's density over sweep j's, within 10x."
+  "Sweep i's density over sweep j's, within 10x: from cx's densities, the
+   run's, found as it starts (strip-runs)."
   ^double [^objects cx ^long i ^long j]
-  (let [^floats out (aget cx 0) ^doubles lens (aget cx 9) ^doubles turns (aget cx 10)]
-    (Math/max 0.1 (Math/min 10.0 (/ (density out lens turns i) (density out lens turns j))))))
+  (let [^doubles d (aget cx 16)]
+    (Math/max 0.1 (Math/min 10.0 (/ (aget d i) (aget d j))))))
 
 (defn- emit-strip!
   "Sweep i of a run as strip s, beams.wgsl's StripStep. st[7..10]: the
@@ -693,15 +696,21 @@
                 (aset sc (+ 6 c) (double (nth (:max box) c))))
               ;; The clip w row of the view-projection
               (dotimes [c 4] (aset sc (+ 12 (* 4 c)) (aget vp (+ 3 (* 4 c)))))
+              ;; In the haze and in front of the camera, every beam starts
+              ;; on the image: no need to look
+              (when (and (every? (fn [c] (< (+ (aget sc (+ 3 c)) 1e-3) (aget sc c) (- (aget sc (+ 6 c)) 1e-3))) [0 1 2])
+                         (> (+ (* (aget sc 12) ox) (* (aget sc 16) oy) (* (aget sc 20) oz) (aget sc 24)) 0.1))
+                (aset sc 9 1.0))
               (aset scs k sc)))
         ^booleans joined (boolean-array (max 1 n))
         ;; Each joined sweep's planes' turn (sine), for its light's density,
         ;; and its line's distance from the camera, over the projector's
         shared (object-array [out counts ws scs nil nil nil nil nil (double-array (max 1 n)) (double-array (max 1 n)) joined
-                              nil nil nil nil])
+                              nil nil nil nil (double-array (max 1 n))])
         ;; Chunks of whole projectors, a few per core: runs never cross
-        ;; from one projector to the next
-        bounds (let [target (max 2048 (quot n 32))]
+        ;; from one projector to the next. Small frames in one: a few
+        ;; thousand sweeps take a millisecond or two
+        bounds (let [target (if (< n 16384) n (max 4096 (quot n 32)))]
                  (loop [i 1 start 0 acc [0]]
                    (cond (>= i n) (conj acc n)
                          (and (>= (- i start) target) (not= (aget out (+ (* i sw) 7)) (aget out (+ (* (dec i) sw) 7))))
@@ -741,7 +750,7 @@
         m (long (reduce + ms))
         steps (float-array (* (max 1 (- n m)) sw))
         strips (float-array (* (max 1 m) stf))
-        ^doubles lens (aget shared 9)]
+        ^doubles lens (aget shared 9) ^doubles turns (aget shared 10) ^doubles dens (aget shared 16)]
     (aset shared 12 strips)
     (aset shared 15 steps)
     ;; Then each chunk's strips and the rest, at their places
@@ -762,6 +771,7 @@
                          (aset st 7 (double i))
                          (aset st 8 (double b))
                          (aset st 9 (double (loop [j i t 0.0] (if (<= j b) (recur (inc j) (+ t (/ (sweep-light out j) (aget lens j)))) t))))
+                         (loop [j i] (when (<= j b) (aset dens j (density out lens turns j)) (recur (inc j))))
                          (aset st 10 0.0)))
                      (emit-strip! ctx i s)
                      (recur (inc i) k (inc s)))))))))
