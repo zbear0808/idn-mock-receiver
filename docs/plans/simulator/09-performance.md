@@ -1256,7 +1256,8 @@ The last is a scatter bug found on the way: a sweep edge on (all its
 beams in one plane through the camera) has the same e at every pixel of
 its line, and `fs_main` puts a spike where its beams start, seen end on:
 at full size 38% more light than its own steps (`:merge? false`), at half
-size 4x. The gather has no such case: its light is the steps'.
+size 4x. The gather has no such case: its light is the steps'. (Fixed
+since, in every scatter path: All together, An edge-on sweep.)
 
 Each projector of the N = 32 rig alone (frame 2), total light: against
 `main`'s frame, -1.2 to +3.3% from the audience, -1.2 to +0.1% from the
@@ -1843,14 +1844,117 @@ N = 8 most.)
 - **The renderer's own defaults** stay off for strips, the compact kernel
   and the gather (`main`'s frames), the lists on.
 
+### An edge-on sweep
+
+A sweep whose beams all lie in one plane through the camera (a sheet seen
+from within it) has the same e at every pixel of its line, and every
+beam of it reaches each of them. `fs_main` took the light along from one
+of its beams (where e crosses zero, or the middle when it doesn't move)
+at that beam's nearest point to the ray, and the cap past its ends from
+how far along it the nearest point was. For a ray all but along a beam
+coming at the camera that point is just before the lens, or behind it
+(where `s` is held at 1 cm): with e and past both near zero, the sweep
+took the pixel to be on the beam there, a spike where the beams start,
+38% more light than its steps at full size, 4x at half. The steps (each
+drawn as a still beam) are the reference, and a still beam measures its
+own distance from the ray at that point, which is metres off. So
+(`beams.wgsl`):
+
+- **`edge_past`**: where the still beam's own distance there is three
+  sigmas or more beyond what the sweep's e and past make of it, that beam
+  leaves the pixel as dark as its steps would (past is the rest of that
+  distance). Closer than that it's `fs_main`'s own past: a sweep fanning
+  out is a pixel or so off its linear e, and its steps agree with the
+  linear e (a margin of one pixel lost 10% of a sweep across the lens).
+- **`sweep_u`**: where the whole of the sweep (its shutter's part) is
+  within a sigma or two of the pixel, every beam of it reaches it about
+  as much, and the crossing means little: the light along is taken at
+  the Gaussian's centroid over the sweep, the mean of the truncated
+  normal (to second order in its width), which for light along changing
+  linearly across the sweep is the integral itself. From 2 sigmas to 1
+  the crossing goes over into the centroid; past 2 it's the crossing, as
+  it was, and so it is for a sweep whose ends' lines are within 5% of the
+  same distance from the camera (the light along goes as its inverse),
+  nearly every sweep. A sweep coming at the camera past the lens at 0.25
+  to 1 m, a degree off edge on (its beams' distances from the camera going
+  4x across it), was 2% over its steps with the crossing, 0.9% with the
+  centroid. The exact mean for every sweep within two sigmas cost the M1
+  20% of a big rig's frame from the side.
+- Only where the ray is within 0.1 of along the beam (sin alpha) or `s`
+  is held is the still beam's distance looked at; elsewhere `edge_past`
+  is two comparisons.
+
+Both are in `fs_main` (full and half size, `vs_fans`, the listed draws,
+the gather's `vs_rest`, both kernels, the compact one with its own sigma
+floor and end cap) and `fs_pieces` (`sweep_u`; the pieces' along comes
+from the lines' visible parts, so there's no spike to cap). Strips don't
+join such sweeps (`strip-join`'s twentieth of a turn), so they're drawn
+as sweeps, now right too.
+
+`render-test/an-edge-on-sweep-is-its-steps-test`: sweeps edge on and 1
+and 3 degrees off, crossing the view from 30 m and 7 m and coming at the
+camera from 35 m (past the lens at 0.25 to 1 m) and 8 m, in even and lumpy
+haze; at full size and half, per pixel and in 16 pieces, with the
+Gaussian and the compact kernel (K = 2), and in strips with and without
+pieces: all within 2% of their steps, all the light and in every 8-column
+bin. Before, 60 of its 528 checks failed (+38% and +4x edge on, +9 to
++15% a degree or three off at full size). The worst left: +1.1% of the
+light (half size, per pixel, coming at the camera from 35 m, 3 degrees
+off), 1.1% of it in one bin (a degree off). The
+per-pixel shader in `the-haze-in-pieces-is-the-haze-per-pixel-test` is
+now within 0.1% of the steps for its sweep past the lens (it was 1.7% over
+them), which leaves 8 pieces at half size 6% over it, as they always were
+over the steps: that row takes 7%.
+
+Frames (N = 32, 1080p, against `e3bc998`): mean absolute difference
+/255, pixels changed at all, over 4/255 and over 16/255, the most:
+
+| | audience | side |
+|---|---|---|
+| defaults | 0.01; 46.4k; 141; 25; 85 | 0.00; 1.7k; 0; 0; 1 |
+| 16 pieces | 0.01; 46.7k; 87; 5; 33 | 0.00; 1.6k; 0; 0; 1 |
+| strips | 0.01; 46.3k; 140; 25; 85 | 0.00; 1.7k; 0; 0; 2 |
+| strips, 16 pieces | 0.01; 46.6k; 91; 5; 33 | 0.00; 1.6k; 0; 0; 2 |
+| K = 2, 16 pieces | 0.01; 46.3k; 93; 6; 40 | 0.00; 1.6k; 0; 0; 1 |
+| gather | 0.01; 33.4k; 142; 25; 84 | 0.00; 1.3k; 0; 0; 2 |
+| per pixel at full size | 0.00; 17.2k; 43; 1; 27 | 0.00; 0.6k; 0; 0; 1 |
+
+(Of 2.07M pixels.) The light is the same to 1e-4 in every one. Ordinary
+sweeps aren't byte for byte: the pixels that change are near a
+projector's point, where a sweep's whole width is under two sigmas, and
+nearly all by a step of 8 bits; the few over 16/255 are at two
+projectors' points from the audience. Against the frame's own steps (per
+pixel, full size) the float image moves a little closer.
+
+What it costs: `render/frame!`, 1080p, `--frames 6 --warmup 3 --parallel`,
+`e3bc998` and this interleaved, one stress run a lock, best of two, ms
+(before / after):
+
+| N | camera | M1, defaults | M1, strips and 16 pieces | GTX 1060, defaults | GTX 1060, strips and 16 pieces |
+|---|---|---|---|---|---|
+| 64 | audience | 60.5 / 65.1 | 57.4 / 58.1 | 51.5 / 50.8 | 91.8 / 133 |
+| 200 | audience | 167 / 180 | 123 / 122 | 121 / 120 | 110 / 114 |
+| 64 | side | 165 / 169 | 67.7 / 67.9 | 113 / 112 | 83.3 / 77.5 |
+| 200 | side | 453 / 486 | 159 / 156 | 287 / 287 | 157 / 161 |
+
+Per pixel on the M1 (the renderer's defaults, and what `sim preview`'s
+strips leave) 2 to 7.6% slower: fs_main is the M1's bound, and its sweeps
+have a few more instructions. In pieces, and with strips (`sim render`'s),
+and on the GTX 1060, within the runs' own spread (the GTX 1060's N = 64
+with strips is the joins' JIT, 92 to 151 ms from round to round).
+
 ### Risks and what's left
 
-- **An edge-on sweep's spike** (found by `exp/gather`, not fixed here): a
-  sweep whose beams all lie in one plane through the camera has the same
-  e at every pixel of its line, and `fs_main` puts a spike where its beams
-  start, seen end on: 38% more light than its steps at full size, about
-  4x at half size. Strips don't join such sweeps and the gather has its
-  steps' light; scattered, it's still there.
+- **An edge-on sweep's spike**: fixed (An edge-on sweep, above). What's
+  left of a sweep against its steps is the half size's own error past the
+  lens (+3.8% for the lumpy, forward-scattering sweep edge on past it at
+  0.25 to 1 m, where `main` had +26%) and 8 pieces' (+6% for that sweep,
+  as before: the noise and the forward lobe finer than a piece).
+- **A rolling shutter** isn't drawn as strips or gathered: with one the
+  renderer draws the sweeps as they are (scattered, at the sizes and in
+  the pieces asked), whatever `:strips?` and `:method` say. Strips would
+  need their rows' windows as the sweeps have them, the gather maps sliced
+  by them.
 - **Modules compiled apart**: gathered, the full size's sort (`vs_main`,
   or `cs_classify` with pieces) is the beams module's and `vs_rest` /
   `vs_splat`'s the gather's, so a sweep within an ulp of `:lowres-sweep-px`
@@ -1860,9 +1964,8 @@ N = 8 most.)
   across a strip, with the parabola's moments, is what it would take).
 - **The joins' JIT warm-up**: a few hundred ms over the first 30 frames of
   a small rig on a 4-core laptop.
-- What each branch left stays left: the gather's rolling shutter and
-  per-tile projector lists, strips with a rolling shutter, the pieces'
-  outline worked out at every vertex.
+- What each branch left stays left: the gather's per-tile projector
+  lists, the pieces' outline worked out at every vertex.
 
 ## Recommended order
 

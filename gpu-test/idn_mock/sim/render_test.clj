@@ -333,12 +333,17 @@
           (let [per-pixel (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
                 t (total per-pixel)]
             (is (pos? t))
-            (doseq [[size r k] [["at full size" full {}] ["wide sweeps at half size" *r* {}]
-                                ["at half size, 8 pieces there" *r* {:along-pieces-half 8 :pass-lists? true}]]]
+            (doseq [[size r k most] [["at full size" full {} 0.05] ["wide sweeps at half size" *r* {} 0.05]
+                                     ;; 8 pieces leave the lumpy, forward-scattering sweep
+                                     ;; edge on past the lens 6% over its steps; this was within
+                                     ;; 5% only while the per-pixel shader was itself 1.7% over
+                                     ;; them (its spike where the beams start, fixed since:
+                                     ;; an-edge-on-sweep-is-its-steps-test)
+                                     ["at half size, 8 pieces there" *r* {:along-pieces-half 8 :pass-lists? true} 0.07]]]
               (testing size
                 (let [pieces (binding [*r* r] (render s smp (merge (assoc extra :along-pieces 16) k)))
                       off (map #(Math/abs (- (double %1) (double %2))) (profile per-pixel) (profile pieces))]
-                  (is (< (Math/abs (- 1.0 (/ (total pieces) t))) 0.05) (str "all of it: " (total pieces) " against " t))
+                  (is (< (Math/abs (- 1.0 (/ (total pieces) t))) most) (str "all of it: " (total pieces) " against " t))
                   (is (< (reduce + off) (* 0.1 t)) "along it")
                   (is (< (apply max off) (* 0.03 t)) "and no stretch of it much off")))))))
       (finally (render/close! full)))))
@@ -709,3 +714,56 @@
     (testing (str what ", " pieces " pieces")
       (let [job {:support-sigmas support :along-pieces pieces}]
         (is (same? (render s smp job) (render s smp (assoc job :strips? true))))))))
+
+;; A sweep seen edge on
+
+(defn- tilted
+  "A sweep of n samples over the shutter from (x0, y0) to (x1, y1), white."
+  [x0 y0 x1 y1 n]
+  {:n n
+   :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
+   :x (double-array (for [i (range n)] (+ x0 (* (- x1 x0) (/ i (double (dec n)))))))
+   :y (double-array (for [i (range n)] (+ y0 (* (- y1 y0) (/ i (double (dec n)))))))
+   :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))})
+
+(deftest an-edge-on-sweep-is-its-steps-test
+  ;; A sweep whose beams all lie in one plane through the camera has the same
+  ;; e at every pixel of its line, and every beam of it reaches each of them.
+  ;; fs_main took the light along from one of its beams at its nearest point
+  ;; to the ray, which for a ray all but along a beam coming at the camera is
+  ;; just before the lens or behind it: a spike where the beams start, 38%
+  ;; more light than its steps at full size, four times at half (beams.wgsl,
+  ;; edge_past, sweep_u). Sweeps in the camera's plane and tilted 1 and 3
+  ;; degrees off it, crossing the view or coming at the camera, from near and
+  ;; far, in even and lumpy haze: their light, all of it and along the image
+  ;; in 8-column bins, is their steps' (each step drawn as a still beam at
+  ;; full size, per pixel, with the same kernel) within 2%, at full size and
+  ;; half, per pixel and in 16 pieces, with the Gaussian and the compact
+  ;; kernel, and in strips, which leave such sweeps as they are
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        at (fn [s position pan] (-> s (assoc-in [:projectors 0 :position] position) (assoc-in [:projectors 0 :rotation] {:pan pan})))]
+    (try
+      (doseq [[where position pan] [["across the view, from 30 m" [-30 3 0] 90] ["across the view, from 7 m" [-6 3 4] 90]
+                                    ;; Coming at the camera, past it at 0.25 to 1 m: the spike's
+                                    ["coming at the camera, from 35 m" [0.6 3 -25] 0]
+                                    ["coming at the camera, from 8 m" [1.5 3 2] 0]]
+              [haze hs] [["even haze" base] ["lumpy haze" lumpy]]
+              [tilt dy] [["edge on" 0.0] ["1 degree off" 0.00035] ["3 degrees off" 0.001]]
+              :let [s (at hs position pan)
+                    smp [(tilted -0.02 (- dy) 0.02 dy 5)]]]
+        (testing (str where ", " haze ", " tilt)
+          (doseq [[kernel support] [["Gaussian" nil] ["compact" support]]
+                  :let [steps (binding [*r* full] (render s smp {:merge? false :support-sigmas support}))
+                        t (total steps)]]
+            (is (pos? t))
+            (doseq [[how r extra] (concat [["full size, per pixel" full {}] ["half size, per pixel" *r* {}]
+                                           ["full size, 16 pieces" full {:along-pieces 16}] ["half size, 16 pieces" *r* {:along-pieces 16}]]
+                                          (when-not support
+                                            [["strips" *r* {:strips? true}] ["strips, 16 pieces" *r* {:strips? true :along-pieces 16}]]))]
+              (testing (str kernel ", " how)
+                (let [swept (binding [*r* r] (render s smp (assoc extra :support-sigmas support)))
+                      off (map #(Math/abs (- (double %1) (double %2))) (profile steps) (profile swept))]
+                  (is (< (Math/abs (- 1.0 (/ (total swept) t))) 0.02) (str "all of it: " (total swept) " against " t))
+                  (is (< (apply max off) (* 0.02 t)) "and along it, bin by bin")))))))
+      (finally (render/close! full)))))
