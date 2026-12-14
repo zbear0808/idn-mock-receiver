@@ -980,9 +980,10 @@ there is 0.8 s.)
   pass and the CPU are more of it); video 1.25-1.5x from the audience,
   1.8-3.6x from the side. The side camera is now within 1.6x of the
   audience (it was 2.8x).
-- **The GTX 1060**: from the audience nothing either way (the laptop's
-  CPU, packing 91 ms at N = 200, is as much of the frame as its GPU, whose
-  half pass was 76 ms); from the side 1.1-1.7x `frame!`, less in fps.
+- **The GTX 1060**: from the audience nothing either way, though its GPU
+  gains: `prof200` at N = 200 has the half pass's 70 ms become the
+  gather's 43 (the map wait 92 to 65 ms), but packing is 89 ms before the
+  GPU starts either way; from the side 1.1-1.7x `frame!`, less in fps.
 - **The HD 630**, shading-bound: 1.3-1.4x from the audience for N = 64 and
   200, 2.6-3x from the side at 1080p and 1.7-1.8x at 540p, and a frame
   Mesa doesn't kill.
