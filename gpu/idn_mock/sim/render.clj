@@ -253,13 +253,13 @@
 
 (defn- kernel-params*
   "beams.wgsl's Frame.kernel for the compact kernel of support k sigmas, or
-   zeros (the Gaussian) for nil: [k, sigma's floor (px), 1 / the bump's
+   zeros (the Gaussian) for nil or 0: [k, sigma's floor (px), 1 / the bump's
    integral, the endcap's beta]. The floor keeps the support to at least
    the narrowest width (px, in 0.05s) past which the ripple stays under
    ripple-bound for 2 px more (it falls with the width, unevenly), and
    sigma to fs_main's 0.6 px."
   [k]
-  (if-not k
+  (if (or (nil? k) (zero? (double k)))
     [0.0 0.0 0.0 0.0]
     (let [k (double k)
           _ (when-not (<= 1.9 k 2.7)
@@ -302,8 +302,9 @@
    lens (09-performance.md, Both approximations). :support-sigmas K
    (1.9 to 2.7) draws each beam with a compact kernel, a Gaussian tapered
    to nothing at K sigmas, its outline no wider: fewer fragments, the same
-   light (beams.wgsl, bump); nil (the default) is the Gaussian, its outline
-   at 2.5 sigmas and half a pixel. A job's own :support-sigmas overrides it."
+   light (beams.wgsl, bump); nil or 0 (the default) is the Gaussian, its
+   outline at 2.5 sigmas and half a pixel. A job's own :support-sigmas
+   overrides it."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
