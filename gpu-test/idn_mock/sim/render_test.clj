@@ -16,6 +16,14 @@
   ;; The renderer's :along-pieces for render-job: nil, the haze per pixel
   nil)
 
+(def ^:dynamic *support*
+  ;; The renderer's :support-sigmas for render-job: nil, the Gaussian
+  nil)
+
+(def ^:private support
+  ;; The compact kernel the tests below try
+  2.0)
+
 (use-fixtures :once (fn [f]
                       (let [r (render/renderer {:width w :height h})]
                         (try (binding [*r* r] (f))
@@ -51,7 +59,8 @@
                                   :beam (:beam p) :wavelength-nm (:wavelength-nm p)))
                          (:projectors s) per-projector)]
     (render/frame! *r* (merge {:camera cam :haze (:haze s) :projectors projectors
-                               :shutter-s (/ shutter-ns 1e9) :float? true :along-pieces *pieces*}
+                               :shutter-s (/ shutter-ns 1e9) :float? true :along-pieces *pieces*
+                               :support-sigmas *support*}
                               (dissoc extra :window-ns)))))
 
 (defn- render
@@ -277,18 +286,12 @@
   [img]
   (mapv #(reduce + %) (partition 8 (map #(column img %) (range w)))))
 
-(deftest the-haze-in-pieces-is-the-haze-per-pixel-test
-  ;; :along-pieces 16 works out what changes along a beam at the ends of
-  ;; pieces of it, not at every pixel: its light, all of it and along it, is
-  ;; the per-pixel shader's to a few percent. Lumpy haze is the worst for it
-  ;; (the noise finer than a piece is lost) and a beam coming at the camera
-  ;; (the forward lobe is a few pixels where it's seen end on). The same
-  ;; with the wide sweeps at half size (the fixture's renderer), each pass
-  ;; drawing its own in pieces: against the per-pixel shader at full size,
-  ;; as the half size's own error near the lens (a sweep past it at 0.6 m
-  ;; is 24% too bright per pixel at half size) would hide the pieces'
-  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
-        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+(defn- haze-cases
+  "[what scene samples extra]: beams and sweeps in lumpy haze, forward
+   scattering, and past, before, behind and across the lens, where an
+   approximation of the per-pixel shader is likeliest to be off."
+  []
+  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
         forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
         ;; From the box's far end, past the lens 0.6 m to its side
         past-the-lens (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
@@ -299,20 +302,33 @@
         sweep {:n 2 :t (long-array [0 shutter-ns])
                :x (double-array [0 0]) :y (double-array [-0.125 0.125])
                :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    [["even haze" base [(samples 0 0 0 2)]]
+     ["lumpy haze" lumpy [(samples 0 0 0 2)]]
+     ["forward scattering" forward [(samples 0 0 0 2)]]
+     ["a sweep in even haze" base [sweep]]
+     ["a sweep in lumpy haze" lumpy [sweep]]
+     ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
+     ["a sweep, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
+     ["past the lens" past-the-lens [(samples 0 0 0 2)]]
+     ["sweeping past the lens" past-the-lens [(samples -0.02 0.02 0 5)]]
+     ["before the lens" before-the-lens [(samples 0 0 0 2)]]
+     ["from behind the camera" from-behind [(samples 0 0 0 2)]]
+     ;; The camera inside the sweep: fs_main draws it
+     ["sweeping across the lens" from-behind [(samples -0.02 0.02 0.01 5)]]]))
+
+(deftest the-haze-in-pieces-is-the-haze-per-pixel-test
+  ;; :along-pieces 16 works out what changes along a beam at the ends of
+  ;; pieces of it, not at every pixel: its light, all of it and along it, is
+  ;; the per-pixel shader's to a few percent. Lumpy haze is the worst for it
+  ;; (the noise finer than a piece is lost) and a beam coming at the camera
+  ;; (the forward lobe is a few pixels where it's seen end on). The same
+  ;; with the wide sweeps at half size (the fixture's renderer), each pass
+  ;; drawing its own in pieces: against the per-pixel shader at full size,
+  ;; as the half size's own error near the lens (a sweep past it at 0.6 m
+  ;; is 24% too bright per pixel at half size) would hide the pieces'
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
     (try
-      (doseq [[what s smp extra] [["even haze" base [(samples 0 0 0 2)]]
-                                  ["lumpy haze" lumpy [(samples 0 0 0 2)]]
-                                  ["forward scattering" forward [(samples 0 0 0 2)]]
-                                  ["a sweep in even haze" base [sweep]]
-                                  ["a sweep in lumpy haze" lumpy [sweep]]
-                                  ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
-                                  ["a sweep, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
-                                  ["past the lens" past-the-lens [(samples 0 0 0 2)]]
-                                  ["sweeping past the lens" past-the-lens [(samples -0.02 0.02 0 5)]]
-                                  ["before the lens" before-the-lens [(samples 0 0 0 2)]]
-                                  ["from behind the camera" from-behind [(samples 0 0 0 2)]]
-                                  ;; The camera inside the sweep: fs_main draws it
-                                  ["sweeping across the lens" from-behind [(samples -0.02 0.02 0.01 5)]]]]
+      (doseq [[what s smp extra] (haze-cases)]
         (testing what
           (let [per-pixel (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
                 t (total per-pixel)]
@@ -338,3 +354,82 @@
                #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
                #'a-sweep-is-its-steps-test]]
       (t))))
+
+;; The compact kernel
+
+(defn- ripple
+  "How much a beam's column sums in img wobble with where it passes between
+   pixel centres, over their mean: against those of ref, the same beam
+   drawn wide enough not to (the trend along the beam divided away), the
+   most they vary over any period columns from x0 to x1."
+  [img ref period x0 x1]
+  (let [ratio (mapv #(/ (column img %) (column ref %)) (range w))]
+    (apply max (for [x (range x0 (- (long x1) (long period)))]
+                 (let [win (subvec ratio x (+ x (long period)))]
+                   (/ (- (apply max win) (apply min win)) (/ (reduce + win) (double period))))))))
+
+(deftest a-thin-beam-has-no-moire-test
+  ;; A still beam rising a row every 32 columns across the middle of the
+  ;; image, so it passes every offset between pixel centres: drawn with
+  ;; too narrow or too sharply cut a kernel, its column sums wobble with
+  ;; that period, a moire along slowly slanted lines. The Gaussian's
+  ;; wobble is its cut at the outline's edge, a third of a percent at
+  ;; sigma's floor (0.6 px) and up to three quarters at a sigma of 1 to 1.2
+  ;; px; the compact kernel's stays under the same bound (render.clj,
+  ;; ripple-bound), sigma's floor in pixels being set for that. The total
+  ;; light is the Gaussian's, to a percent
+  (let [bound @#'render/ripple-bound
+        rise (/ (Math/toDegrees (Math/atan (/ 1.0 32))) 30.0)
+        beam [(samples 0 0 rise 2)]
+        ;; At 10 m a pixel is 6.4 cm: sigma = half the diameter over that
+        mm (fn [sigma-px] (* sigma-px 2.0 64.15))
+        wide (render (assoc-in base [:projectors 0 :beam :diameter-mm] (mm 4.0)) beam {:support-sigmas support})]
+    (doseq [[what diameter] [["at sigma's floor" 1] ["a sigma of 0.9 px" (mm 0.9)] ["of 1.2 px" (mm 1.2)] ["of 2 px" (mm 2.0)]]]
+      (testing what
+        (let [s (assoc-in base [:projectors 0 :beam :diameter-mm] diameter)
+              gauss (render s beam {:support-sigmas nil})
+              compact (render s beam {:support-sigmas support})]
+          (println "ripple" what ": Gaussian" (format "%.3f%%" (* 100 (ripple gauss wide 32 48 272)))
+                   "compact" (format "%.3f%%" (* 100 (ripple compact wide 32 48 272)))
+                   "light" (format "%.4f" (/ (total compact) (total gauss))))
+          (is (< (ripple compact wide 32 48 272) bound))
+          (is (< (Math/abs (- 1.0 (/ (total compact) (total gauss)))) 0.01)))))))
+
+(deftest the-compact-kernel-keeps-the-light-test
+  ;; The compact kernel against the Gaussian in the cases the pieces are
+  ;; tested in, per pixel and in 16 pieces, at full size and with the wide
+  ;; sweeps at half size: the same light, all of it and along the beam, its
+  ;; integral kept across and its end caps as long as the Gaussian's. But
+  ;; not the sweeps passing the lens per pixel at half size, the half
+  ;; size's worst case (24% and 76 times the full size's light, the-haze-
+  ;; in-pieces-is-the-haze-per-pixel-test), where neither kernel is right
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
+    (try
+      (doseq [[what s smp extra] (haze-cases)
+              [size r] [["at full size" full] ["at half size" *r*]]
+              pieces [0 16]
+              :when (not (and (= r *r*) (zero? pieces) (#{"sweeping past the lens" "sweeping across the lens"} what)))]
+        (testing (str what ", " size (when (pos? pieces) ", in pieces"))
+          (let [job (assoc extra :along-pieces pieces)
+                [gauss compact] (binding [*r* r]
+                                  [(render s smp (assoc job :support-sigmas nil)) (render s smp (assoc job :support-sigmas support))])
+                t (total gauss)
+                off (map #(Math/abs (- (double %1) (double %2))) (profile gauss) (profile compact))]
+            (println "compact" what size pieces (format "all %.2f%%, along %.2f%%, worst bin %.2f%%"
+                                                        (* 100 (- (/ (total compact) t) 1.0)) (* 100 (/ (reduce + off) t)) (* 100 (/ (apply max off) t))))
+            (is (pos? t))
+            (is (< (Math/abs (- 1.0 (/ (total compact) t))) 0.02) (str "all of it: " (total compact) " against " t))
+            (is (< (reduce + off) (* 0.05 t)) "along it")
+            (is (< (apply max off) (* 0.02 t)) "and no stretch of it much off"))))
+      (finally (render/close! full)))))
+
+(deftest the-physics-holds-with-the-compact-kernel-test
+  ;; The physics tests again with the compact kernel, per pixel and in
+  ;; pieces, and the half size's
+  (binding [*support* support]
+    (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+               #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'drifting-haze-test #'forward-scattering-test
+               #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+               #'a-sweep-is-its-steps-test #'wide-sweeps-at-half-size-test]]
+      (t))
+    (#'the-physics-holds-in-pieces-test)))
