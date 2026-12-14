@@ -215,3 +215,19 @@
               apart (render s [smp] {:merge? false})]
           (is (pos? (total apart)))
           (is (close-images? merged apart 0.01)))))))
+
+(deftest a-frame-behind-test
+  ;; frame-pipelined! returns frame k - 1 as it draws frame k: the same
+  ;; frames as frame!, in order, the last on the flush
+  (let [cam (:camera base)
+        job (fn [y k] {:camera cam :haze (:haze base) :shutter-s (/ shutter-ns 1e9) :frame-number k
+                       :projectors [(assoc (beams/steps (first (:projectors base)) (samples 0 0 y 2) 0 shutter-ns
+                                                        {:camera cam :box (get-in base [:haze :box])})
+                                           :beam (:beam (first (:projectors base))))]})
+        jobs (map-indexed (fn [k y] (job y k)) [-0.1 0.0 0.1])
+        plain (mapv #(vec (render/frame! *r* (dissoc % :float?))) jobs)
+        drawn (mapv #(some-> (render/frame-pipelined! *r* %) vec) jobs)
+        behind (conj drawn (some-> (render/frame-pipelined! *r* nil) vec))]
+    (is (nil? (first behind)) "nothing the first time")
+    (is (= plain (subvec behind 1)) "then each frame, one behind")
+    (is (nil? (render/frame-pipelined! *r* nil)) "and nothing left after the flush")))

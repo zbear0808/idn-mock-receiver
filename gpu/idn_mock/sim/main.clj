@@ -103,7 +103,8 @@ clj -M:<platform>:sim render [options]
         (let [job (loop []
                     (or (.poll jobs 100 TimeUnit/MILLISECONDS)
                         (if (realized? producer) (do @producer (throw (ex-info "the frames stopped coming" {}))) (recur))))]
-          ((:write! w) (render/frame! r job))
+          ;; A frame behind: the GPU draws this one while the last maps
+          (when-let [frame (render/frame-pipelined! r job)] ((:write! w) frame))
           (when (and progress? (or (= k (dec n)) (zero? (mod k (max 1 (long (:fps cam)))))))
             (let [secs (/ (- (System/nanoTime) started) 1e9)
                   rate (/ (inc k) secs)]
@@ -111,6 +112,7 @@ clj -M:<platform>:sim render [options]
                 (print (format "\rframe %d/%d  %.2f s into the show  %.1f frames/s  %.0f s left   "
                                (inc k) n (+ from (/ k (double (:fps cam)))) rate (/ (- n k 1) rate)))
                 (flush))))))
+      (when-let [frame (render/frame-pipelined! r nil)] ((:write! w) frame))
       ((:close! w))
       (when progress? (binding [*out* *err*] (println)))
       n

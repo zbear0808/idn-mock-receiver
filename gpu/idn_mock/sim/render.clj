@@ -147,6 +147,8 @@
             :hdr-row (gpu/padded-row (* (long width) 16))}
         st (assoc st
                   :ldr-readback (gpu/buffer ctx "frame read-back" (* (long (:ldr-row st)) (long height)) #{:map-read :copy-dst})
+                  ;; frame-pipelined!'s second, for the frame in flight
+                  :ldr-readback-b (gpu/buffer ctx "frame read-back b" (* (long (:ldr-row st)) (long height)) #{:map-read :copy-dst})
                   :ldr-out (gpu/direct-buffer (* (long (:ldr-row st)) (long height))))]
     (merge st (make-steps-buffer ctx st 65536))))
 
@@ -438,6 +440,34 @@
                 (if float?
                   {:rgba (read-ldr st) :light (read-hdr st)}
                   (read-ldr st))))))
+
+(defn frame-pipelined!
+  "frame!, a frame behind, for a stream of frames (sim render): draws job
+   and starts its read-back, then finishes the previous frame's and returns
+   it (nil the first time). So the GPU draws frame k while frame k - 1 is
+   mapped and copied out; 09-performance.md measured +5 to 30%. (nil job)
+   flushes: the last frame, or nil when none is in flight. The frames are
+   frame!'s, without :float?; don't mix the two while a frame is in flight."
+  [{:keys [state] :as r} job]
+  (on-gpu r (fn []
+              (let [{:keys [ctx ldr-row opts ldr-readback] :as st} @state
+                    {:keys [width height timeout-ms]} opts
+                    size (* (long ldr-row) (long height))
+                    pending (:pipe-pending st)
+                    ;; Two read-back buffers in turn: one may be mapping while
+                    ;; the GPU copies the next frame into the other
+                    target (if (:pipe-flip? st) (:ldr-readback-b st) ldr-readback)
+                    st (if job
+                         (-> (render! (assoc st :ldr-readback target) job)
+                             (assoc :ldr-readback ldr-readback
+                                    :pipe-pending (gpu/map-start! ctx target size)
+                                    :pipe-flip? (not (:pipe-flip? st))))
+                         (dissoc st :pipe-pending :pipe-flip?))
+                    out (when pending
+                          (gpu/unpad (gpu/map-finish! ctx pending (:ldr-out st) timeout-ms)
+                                     ldr-row (* 4 (long width)) height))]
+                (reset! state st)
+                out))))
 
 (defn submit-frame!
   "frame! without waiting: renders job on the renderer's thread, then calls

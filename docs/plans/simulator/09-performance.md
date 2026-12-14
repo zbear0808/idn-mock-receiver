@@ -301,6 +301,11 @@ Through ffmpeg (x264 veryfast) at 1080p: N = 8 39 fps (13.9), N = 64
 N = 64 3.0 (1.0) and 6.5 (4.2). Steps at N = 64, 1080p: 257k (405k),
 fragments 1.41G (2.45G).
 
+Then the read-back a frame behind (item 3): `render/frame-pipelined!`, used
+by `sim render`. Video path, fps: N = 8 75 at 1080p (57), 141 at 540p
+(108); N = 32 15.7 (15.3) and 42 (35); N = 64 8.4 (8.3) and 22.7 (18.5).
+Through ffmpeg at 1080p: N = 8 55 (39), N = 64 7.4 (6.4).
+
 ![32 projectors from the audience](../../images/sim-stress-32.png)
 
 ## Recommended order

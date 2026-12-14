@@ -675,6 +675,38 @@
      (check! ctx "read-back")
      (.limit out (int size)))))
 
+(defn map-start!
+  "read-buffer!'s first half: asks for `size` octets of `b` (usage
+  :map-read) to be mapped once the GPU is done with them, and returns at
+  once, with what map-finish! waits on. Between the two the GPU can get on
+  with the next frame."
+  [ctx ^WGPUBuffer b size]
+  (let [status (promise)
+        callback (proxy [WGPUBufferMapCallback] []
+                   (onCallback [s message] (deliver status [s message])))]
+    (.mapAsync b WGPUMapMode/Read 0 (int size) WGPUCallbackMode/AllowProcessEvents callback)
+    (check! ctx "mapAsync")
+    {:buffer b :size size :status status :callback callback}))
+
+(defn map-finish!
+  "read-buffer!'s second half: waits at most `timeout-ms` for a
+  map-start!, copies the octets into `out` (a direct buffer) and unmaps."
+  ^ByteBuffer [ctx {:keys [^WGPUBuffer buffer size status callback]} ^ByteBuffer out timeout-ms]
+  (try
+    (pump! ctx #(realized? status) timeout-ms "mapAsync")
+    (catch Exception e
+      ;; As read-buffer!: a map left pending would abort the next submit
+      (.unmap buffer)
+      (throw e)))
+  (let [[s message] @status]
+    (when-not (= WGPUMapAsyncStatus/Success s)
+      (throw (ex-info (str "mapAsync: " s " " message) {:gpu/status (str s)}))))
+  (.getConstMappedRange buffer 0 (int size) (.clear out))
+  (.unmap buffer)
+  (dispose! callback)
+  (check! ctx "read-back")
+  (.limit out (int size)))
+
 (defn unpad
   "The rows of a padded read-back, packed: `height` rows of `octets`."
   ^bytes [^ByteBuffer padded ^long row ^long octets ^long height]
