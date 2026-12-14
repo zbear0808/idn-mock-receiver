@@ -228,7 +228,7 @@
   ;; The most a thin beam's column sums may vary with where between pixel
   ;; centres it passes, over their mean: the Gaussian's own, cut by its
   ;; outline at 2.5 sigmas and half a pixel, at a sigma of 1 to 1.2 px
-  ;; (09-performance.md, Tighter outlines). Under an 8-bit step at half
+  ;; (09-performance.md, A compact kernel). Under an 8-bit step at half
   ;; brightness
   0.0075)
 
@@ -257,7 +257,7 @@
    integral, the endcap's beta]. The floor keeps the support to at least
    the narrowest width (px, in 0.05s) past which the ripple stays under
    ripple-bound for 2 px more (it falls with the width, unevenly), and
-   sigma to fs_main's 0.6 px."
+   sigma to at least fs_main's 0.6 px."
   [k]
   (if (or (nil? k) (zero? (double k)))
     [0.0 0.0 0.0 0.0]

@@ -414,8 +414,6 @@
                                   [(render s smp (assoc job :support-sigmas nil)) (render s smp (assoc job :support-sigmas support))])
                 t (total gauss)
                 off (map #(Math/abs (- (double %1) (double %2))) (profile gauss) (profile compact))]
-            (println "compact" what size pieces (format "all %.2f%%, along %.2f%%, worst bin %.2f%%"
-                                                        (* 100 (- (/ (total compact) t) 1.0)) (* 100 (/ (reduce + off) t)) (* 100 (/ (apply max off) t))))
             (is (pos? t))
             (is (< (Math/abs (- 1.0 (/ (total compact) t))) 0.02) (str "all of it: " (total compact) " against " t))
             (is (< (reduce + off) (* 0.05 t)) "along it")

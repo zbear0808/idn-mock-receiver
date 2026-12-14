@@ -37,8 +37,8 @@ struct Frame {
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
   shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: a wide sweep's width
                       // (this pass's pixels); w: 0 draws all, 1 only wide sweeps, -1 all but them
-  kernel: vec4f,      // the compact kernel (bump): x: its support K, sigmas (0: the Gaussian);
-                      // y: sigma's floor (this pass's pixels); z: 1 / its integral; w: endcap's beta
+  kernel: vec4f,      // the compact kernel (COMPACT, bump): x: its support K, sigmas; y: sigma's
+                      // floor (this pass's pixels); z: 1 / its integral; w: endcap's beta
 }
 
 struct Step {
@@ -78,9 +78,9 @@ const PI: f32 = 3.14159265;
 
 // The compact kernel (bump) instead of the Gaussian: render.clj compiles a
 // second module with this true for :support-sigmas. A constant, not a
-// uniform: a shader holding both kernels' code shaded the Gaussian's
-// fragments as slowly as both (registers), and kept the Gaussian's frame
-// from being main's byte for byte
+// uniform: holding both kernels' code, the shader drew the compact
+// kernel's frames 10% slower (its full-size pass 48 ms against 42 at N =
+// 200), and each module's code is only its own kernel's
 const COMPACT: bool = false;
 
 // Where the ray enters and leaves the haze box, (0, 0) when it misses it.
@@ -267,8 +267,8 @@ struct Ends {
 }
 
 // e grown over line l with the compact kernel's widths t (tightened): line
-// by line, not looping over an array, which the GPU kept in memory (4 ms
-// of vs_main's at N = 200)
+// by line, not looping over an array of them, which cost the full-size
+// pass 3 ms of its 33 at N = 200
 fn widened(e: Ends, l: Line, t: vec4f, u: vec2f, n: vec2f) -> Ends {
   if (!l.ok) { return e; }
   let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
