@@ -775,6 +775,214 @@ Through ffmpeg (x264 veryfast, both on) on the GTX 1060 at 1080p: N = 8
   preview, the GTX 1060 would rather have half size alone at N = 8, the HD
   630 both.
 
+## A compact kernel
+
+On the branch `exp/tight-outlines`, off by default: `render/renderer`'s
+`:support-sigmas K` (a job's own overrides it; `stress`, `sim render` and
+`sim preview` take `--support-sigmas K`, 0 the Gaussian). At N = 200 the
+fragments farther than 2 sigmas from their beam (or a sweep's band) were
+19-42% of them and carried 1-3% of the light: the Gaussian has no edge, so
+the outline (2.5 sigmas and half a pixel) shades its tails, and cuts them
+where it ends.
+
+- **The kernel** (`beams.wgsl`, `bump`): across the beam, at x sigmas,
+  exp(-x^2 / 2) (1 - x^2 / K^2)^2, nothing past K, over its integral (on
+  the CPU, `render/kernel-params`), so the light across a beam is the
+  Gaussian's. A sweep's band is its integral in closed form, (1 - 2 / K^2 +
+  3 / K^4) of the Gaussian's normal CDFs and an exp times a polynomial,
+  the two sharing the exp: as many exps as `normal_between`. Past a beam's
+  ends (a sweep's cap, a step's end) it falls as (1 - t^2)^2 (1 + beta
+  t^2), t = x / K, beta such that each end adds the Gaussian's sqrt(pi / 2)
+  sigmas of beam, so a beam seen end on keeps its light; a step's distance
+  is split into across and past its end (d^2 = across^2 + past^2 exactly),
+  as a sweep's is. It's narrower than the Gaussian: its sd is 0.63 sigma
+  at K = 2, 0.73 at 2.5, its peak 1.49x and 1.33x.
+- **Not a cut Gaussian.** Drawn at pixel centres, a thin beam's column
+  sums wobble with where it passes between them, a moire along slowly
+  slanted lines. Peak to peak over the mean, for a line at every offset
+  (a 1D model; R the support in pixels):
+
+  | kernel | sigma 0.6 px | 0.8 | 1.0 | 2.0 |
+  |---|---|---|---|---|
+  | the Gaussian, cut by its outline (today) | 0.34% | 0.68% | 0.74% | 0.61% |
+  | a Gaussian cut at 2 sigmas, renormalised | 9.9% | 7.1% | 8.4% | |
+  | the same at 2.5 sigmas | 5.8% | 3.8% | 2.8% | |
+
+  The bump at K = 2 is 8% at R = 1.2 px, 0.56% at 1.4, 0.92% at 1.5 and
+  0.67% or less from 1.6 px on; polynomials ((1 - t^2)^n, n = 2 to 6,
+  and the end cap's own) 1 to 10% at most supports under 2.2 px. So
+  **sigma's floor** is set in pixels for the kernel: the narrowest
+  support from which the wobble
+  stays under 0.75% (`render/ripple-bound`, the Gaussian's own worst in
+  the model, under an 8-bit step at half brightness) for 2 px more. At
+  K = 2 that's 1.55 px, a sigma of 0.775 px and an sd of 0.49 (the
+  Gaussian's floor is 0.6, cut at 2.0 px).
+- **The outline is the support** (`tightened`), no pad: K sigmas across,
+  on the image. fs_main measures sigma and the distance off a beam as
+  angles over the radians a pixel at the image's centre, so off the centre
+  they're wider on the image: across a line by 1 / (cos theta |m_xy|), m
+  the normal of the plane through the camera and the beam; along it, past
+  an end, by 1 / (cos theta sqrt(1 - (u.q)^2 / (q.q + F^2))). With those,
+  95% of the half-size pass's fragments add light (85% at full size). The
+  floor is in pixels (fs_main's, times the ray's cos theta): the first
+  try kept it in fs_main's units, as the Gaussian's is, and made the
+  outline cover it exactly: no fewer fragments (45M + 226M against 46M +
+  219M), the Gaussian's outline having cut off-centre beams all along
+  (radially, in the image's corners, at about 1.4 sigmas).
+- **What it cost to get there**: both kernels in one shader, switched by
+  a uniform, drew the compact frames slower than the Gaussian's (the
+  full-size pass 48 ms against 33); a second module with a constant
+  (`COMPACT`, compiled the first time a frame asks for it) 42. The floor
+  worked out per fragment from the plane's normal, and the end cap at
+  every fragment: 15 ms of the half-size pass. vs_main looping over an
+  array of the lines' reaches past their ends: 3 ms of the full-size
+  pass's 33. Off, the frames are `main`'s byte for byte (N = 32, 1080p,
+  both cameras, with and without 16 pieces).
+
+Fragments at N = 200, counted (full size + half size), the Gaussian / K =
+2: audience 1080p 46M + 219M / 38M + 192M (-13%), side 124M + 559M / 97M
++ 447M (-20%), audience 540p 27M + 73M / 22M + 63M (-15%). K = 2.25: 229M,
+2.5: 248M from the audience; K = 2 with its floor at the Gaussian's sd
+(0.6 px): 257M.
+
+GPU time per pass at N = 200, 1080p (timestamps, best of two, interleaved
+with the Gaussian; ms, full size / half size):
+
+| | Gaussian | K = 2 |
+|---|---|---|
+| M1, audience | 28.9 / 162 | 29.7 / 145 |
+| M1, audience, 16 pieces | 77.6 / 136 | 67.6 / 120 |
+| M1, side | 82.7 / 392 | 82.7 / 333 |
+| GTX 1060, audience | 13.1 / 65.3 | 11.5 / 58.7 |
+| GTX 1060, side (one run) | 36.2 / 187 | 31.8 / 158 |
+
+The half-size pass gains 10-16%, as its fragments do. The M1's full-size
+pass, its quads still beams 3 to 4 px wide, doesn't: 17% fewer fragments
+and no faster, and with a fragment shader that returns at once 3 ms
+slower (8.3 against 11.4); not the outline's maths (leaving it out
+changed nothing).
+
+`render/frame!` ms from `--modes phases --parallel`, video fps from
+`--modes video --parallel --pipelined`, preview fps from `--modes preview
+--parallel`; `--frames 6 --warmup 3`, best of two, the Gaussian (`main`) /
+K = 2, interleaved, each run under the GPU lock:
+
+| GPU | N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|---|
+| M1 | 8 | audience | 1080p | 15.6 / 13.2 | 155 / 167 | 95 / 100 |
+| M1 | 8 | audience | 540p | 8.0 / 7.3 | 307 / 328 | 141 / 144 |
+| M1 | 64 | audience | 1080p | 65.6 / 60.5 | 18.1 / 19.6 | 14.4 / 15.3 |
+| M1 | 64 | audience | 540p | 36.2 / 34.5 | 39.4 / 43.4 | 23.8 / 22.7 |
+| M1 | 200 | audience | 1080p | 206 / 191 | 5.9 / 6.4 | 4.4 / 4.8 |
+| M1 | 200 | audience | 540p | 119 / 116 | 12.0 / 12.8 | 7.2 / 7.5 |
+| M1 | 8 | side | 1080p | 35.6 / 33.0 | 29.9 / 34.5 | 25.6 / 30.4 |
+| M1 | 8 | side | 540p | 22.9 / 24.9 | 45.2 / 51.9 | 35.7 / 36.3 |
+| M1 | 64 | side | 1080p | 178 / 170 | 5.8 / 6.6 | 5.2 / 6.0 |
+| M1 | 64 | side | 540p | 113 / 105 | 10.1 / 11.2 | 8.1 / 8.8 |
+| M1 | 200 | side | 1080p | 542 / 443 | 2.1 / 2.4 | 1.9 / 2.1 |
+| M1 | 200 | side | 540p | 327 / 292 | 3.8 / 4.2 | 3.0 / 3.3 |
+| GTX 1060 | 8 | audience | 1080p | 21.8 / 19.2 | 105 / 107 | 64 / 67 |
+| GTX 1060 | 8 | audience | 540p | 7.1 / 7.1 | 150 / 156 | 108 / 104 |
+| GTX 1060 | 64 | audience | 1080p | 72.0 / 67.7 | 20.8 / 21.4 | 12.5 / 12.7 |
+| GTX 1060 | 64 | audience | 540p | 41.7 / 42.4 | 25.4 / 25.8 | 17.2 / 17.3 |
+| GTX 1060 | 200 | audience | 1080p | 197 / 185 | 7.2 / 7.0 | 3.5 / 3.9 |
+| GTX 1060 | 200 | audience | 540p | 126 / 122 | 8.6 / 8.6 | 5.4 / 5.7 |
+| GTX 1060 | 8 | side | 1080p | 32.1 / 35.0 | 49 / 58 | 28.5 / 29.8 |
+| GTX 1060 | 8 | side | 540p | 18.2 / 17.2 | 80 / 73 | 41 / 44 |
+| GTX 1060 | 64 | side | 1080p | 155 / 142 | 10.1 / 11.2 | 4.5 / 5.6 |
+| GTX 1060 | 64 | side | 540p | 96.8 / 94.3 | 14.2 / 15.2 | 8.1 / 8.6 |
+| GTX 1060 | 200 | side | 1080p | 415 / 381 | 3.5 / 3.8 | 2.0 / 2.1 |
+| GTX 1060 | 200 | side | 540p | 273 / 253 | 5.0 / 5.1 | 2.7 / 2.8 |
+| HD 630 | 8 | audience | 1080p | 42.5 / 37.7 | 34.9 / 36.1 | 25.4 / 24.4 |
+| HD 630 | 8 | audience | 540p | 16.7 / 14.8 | 94 / 98 | 55.6 / 55.4 |
+| HD 630 | 64 | audience | 1080p | 264 / 252 | 3.9 / 4.1 | 3.5 / 3.6 |
+| HD 630 | 64 | audience | 540p | 127 / 132 | 9.7 / 10.3 | 7.0 / 5.6 |
+| HD 630 | 200 | audience | 1080p | 831 / 777 | 1.2 / 1.3 | 1.1 / 1.2 |
+| HD 630 | 200 | audience | 540p | 396 / 378 | 3.0 / 3.1 | 2.2 / 2.3 |
+| HD 630 | 8 | side | 1080p | 150 / 138 | 6.8 / 7.5 | 6.4 / 6.4 |
+| HD 630 | 8 | side | 540p | 83.5 / 72.7 | 13.7 / 15.1 | 10.6 / 11.7 |
+| HD 630 | 64 | side | 1080p | 760 / 693 | 1.2 / 1.4 | 1.2 / 1.4 |
+| HD 630 | 64 | side | 540p | 404 / 371 | 2.5 / 2.8 | 2.2 / 2.4 |
+| HD 630 | 200 | side | 1080p | 2054 / 1877 | fails / 0.51 | fails / 0.48 |
+| HD 630 | 200 | side | 540p | 1097 / 979 | fails / 1.04 | fails / 0.88 |
+
+(On the HD 630, `main`'s video at N = 200 from the side stops in both
+runs with "Error in wgpuQueueSubmit: Validation Error" and a Rust panic,
+after its phases; the compact kernel's ran. Not looked into.) N = 8 runs
+are 6 frames of a few ms each, and swing by 10-20%.
+
+With 16 pieces, as `sim render` draws (`--along-pieces 16`), 1080p,
+`frame!` ms / video fps, the Gaussian / K = 2:
+
+| GPU | N | camera | `frame!` ms | video fps |
+|---|---|---|---|---|
+| M1 | 64 | audience | 68.3 / 61.5 | 17.5 / 19.6 |
+| M1 | 200 | audience | 201 / 186 | 5.8 / 6.6 |
+| M1 | 64 | side | 168 / 145 | 6.5 / 7.6 |
+| M1 | 200 | side | 443 / 393 | 2.4 / 2.8 |
+| GTX 1060 | 64 | audience | 67.9 / 67.2 | 21.1 / 19.9 |
+| GTX 1060 | 200 | audience | 189 / 179 | 7.2 / 8.0 |
+| GTX 1060 | 64 | side | 144 / 136 | 10.9 / 12.3 |
+| GTX 1060 | 200 | side | 374 / 344 | 4.0 / 4.5 |
+| HD 630 | 64 | audience | 199 / 196 | 5.6 / 5.7 |
+| HD 630 | 200 | audience | 565 / 571 | 1.9 / 1.8 |
+| HD 630 | 64 | side | 403 / 402 | 2.6 / 2.7 |
+| HD 630 | 200 | side | 1068 / 1027 | 0.9 / 1.0 |
+
+So at N = 64 and 200, 4-18% off `frame!` on the M1 (most from the side,
+where the sweeps' half-size pass is most of the frame), 3-8% on the GTX
+1060 (one 540p row 2% slower), whose frame is as much the CPU's (packing,
+`frame-at`), 4-11% on the HD 630 (one 540p row 4% slower); video 7-14% more frames on the M1
+(12-17% with 16 pieces), -3 to +11% on the GTX 1060, 2-17% on the HD
+630. The preview at 540p, its usual size, gains 0-10% or loses (the HD
+630 at N = 64, 7.0 to 5.6); at N = 8 the frame is the CPU's.
+
+### Quality
+
+N = 32, 1920x1080, `--modes phases --frames 1 --warmup 2 --parallel`,
+against `main`'s PNGs: mean absolute difference per channel (R G B, /255),
+pixels differing by more than 4/255 and 16/255 in any channel, the most:
+
+| | audience | side |
+|---|---|---|
+| K = 2 | 1.65 1.25 1.88; 15.1%; 3.69%; 205 | 0.38 0.15 0.41; 3.36%; 0.53%; 200 |
+| K = 2.25 | 1.66 1.24 1.86; 15.1%; 3.45%; 215 | 0.42 0.18 0.46; 3.68%; 0.62%; 201 |
+| K = 2.5 | 1.32 0.99 1.47; 12.7%; 2.19%; 200 | 0.33 0.14 0.36; 2.81%; 0.39%; 195 |
+| K = 2, its floor's sd 0.6 px | 1.21 0.93 1.41; 11.4%; 2.32%; 161 | 0.22 0.06 0.22; 1.75%; 0.25%; 156 |
+| K = 2, 16 pieces, against `main`'s 16 | 1.70 1.28 1.93; 15.4%; 3.83%; 219 | 0.39 0.15 0.41; 3.37%; 0.53%; 187 |
+| the Gaussian uncut (4 sigmas, outline to match) | 0.49 0.42 0.59; 3.25%; 1.12%; 194 | 0.05 0.01 0.04; 0.44%; 0.04%; 155 |
+
+The last row is what `main` loses: its outline cuts 1.4% of the 8-bit
+light from the audience. The rest is the kernel's shape, every beam a
+little crisper (its edges, and brighter in its middle: 1.16x at sigma's
+floor, up to 1.5x for wide beams), by eye the same picture: no seams, no
+beading along the lines, sheets the same.
+It's the largest difference of the approximations here by that count
+(the half size: 7.4% and 1.45%), most of it under 16/255.
+
+Light, in the float image (`render-test`): `the-compact-kernel-keeps-the-
+light-test` puts it against the Gaussian in the twelve cases of the
+pieces' test, at full size and with the half size, per pixel and in 16
+pieces: totals within -1.25 to +0.91% (a still beam +0.70%, the
+Gaussian's tails past its outline), the light along it in 8-column bins
+1.25% at most summed, 0.45% in the worst bin (but the two sweeps passing
+the lens per pixel at half size, the half size's own worst case, 24% and
+76 times the light, where neither is right). `a-thin-beam-has-no-moire-
+test` draws a still beam rising a row every 32 columns, at sigma's floor
+and at 0.9, 1.2 and 2 px: its column sums wobble by 0.62, 0.64, 0.30 and
+0.02% (the Gaussian's, measured the same way, 0.95, 0.45, 0.26 and 0.15%),
+the same on all three GPUs, the totals 0.2-0.6% over the Gaussian's.
+`the-physics-holds-with-the-compact-kernel-test` reruns the physics tests,
+the half size's and the pieces' with it.
+
+So the default stays the Gaussian: K = 2 is 5-18% faster where frames are
+slowest (big rigs at 1080p, the side camera), nothing at the preview's
+size, for a look that's a little crisper everywhere and the most pixels
+changed of any of these. `--support-sigmas 2` for a big rig's `sim
+render` where frames matter more than matching `main`; 2.25 shades as
+many fragments with a kernel a little closer to the Gaussian (sd 0.68
+sigma), and isn't better by the PNGs.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
