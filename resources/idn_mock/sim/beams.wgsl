@@ -35,7 +35,7 @@ struct Frame {
   haze: vec4f,        // density (scattering per metre), extinction per metre, g, back-scatter
   noise: vec4f,       // amount, 1 / scale (per metre), seed offset, time (s)
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
-  shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s)
+  shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: vs_pieces' pieces
 }
 
 struct Step {
@@ -101,10 +101,13 @@ fn off_screen() -> Varyings {
 // sigmas of the beam there and half a pixel, at most 32 pixels (a beam wider
 // than that is passing the lens, and faint). Past 2.5 sigmas is 1.2% of a
 // beam's light; three and a pixel cost 12% more fragments at 1080p
-// (09-performance.md). ok is false when there's none.
+// (09-performance.md). ok is false when there's none. r and w are where its
+// ends are along the beam (m) and their clip w, for vs_pieces.
 struct Line {
   ends: vec4f,
   half: vec2f,
+  r: vec2f,
+  w: vec2f,
   ok: bool,
 }
 
@@ -128,54 +131,84 @@ fn line_of(o: vec3f, d: vec3f, beam: vec2f) -> Line {
   // sigma is half the beam's width, at least 0.6 px (fs_main)
   l.half = vec2f(clamp(1.25 * (beam.x + beam.y * r0) / (c0.w * pa), 1.5, 32.0) + 0.5,
                  clamp(1.25 * (beam.x + beam.y * r1) / (c1.w * pa), 1.5, 32.0) + 0.5);
+  l.r = vec2f(r0, r1);
+  l.w = vec2f(c0.w, c1.w);
   l.ok = true;
   return l;
 }
 
+// What an instance covers on the image: the lines at the sweep's ends and
+// halfway (the haze box's corners can bend the far edge; a step's three are
+// the same), and a trapezoid in (along u, across n) over every line's near
+// and far ends, each widened by its half-width, so a beam coming at the
+// camera doesn't widen all of its length. near and far: along, across min,
+// across max.
+struct Outline {
+  lines: array<Line, 3>,
+  u: vec2f,
+  n: vec2f,
+  near: vec3f,
+  far: vec3f,
+  ok: bool,
+}
+
+fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
+  var ol: Outline;
+  ol.lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+  var axis = vec2f(0.0);
+  ol.ok = false;
+  for (var i = 0; i < 3; i++) {
+    if (ol.lines[i].ok) { axis += ol.lines[i].ends.zw - ol.lines[i].ends.xy; ol.ok = true; }
+  }
+  if (!ol.ok) { return ol; }
+  let len = length(axis);
+  ol.u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
+  ol.n = vec2f(-ol.u.y, ol.u.x);
+  ol.near = vec3f(1e9, 1e9, -1e9);
+  ol.far = vec3f(-1e9, 1e9, -1e9);
+  for (var i = 0; i < 3; i++) {
+    let l = ol.lines[i];
+    if (!l.ok) { continue; }
+    let a0 = dot(l.ends.xy, ol.u); let n0 = dot(l.ends.xy, ol.n);
+    let a1 = dot(l.ends.zw, ol.u); let n1 = dot(l.ends.zw, ol.n);
+    ol.near = vec3f(min(ol.near.x, a0 - l.half.x), min(ol.near.y, n0 - l.half.x), max(ol.near.z, n0 + l.half.x));
+    ol.far = vec3f(max(ol.far.x, a1 + l.half.y), min(ol.far.y, n1 - l.half.y), max(ol.far.z, n1 + l.half.y));
+  }
+  return ol;
+}
+
+fn clip_of(q: vec2f) -> vec4f {
+  return vec4f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0, 0.5, 1.0);
+}
+
+fn light_of(p: Projector, s: Step) -> vec3f {
+  return p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  return main_vertex(vi, ii);
+}
+
+fn main_vertex(vi: u32, ii: u32) -> Varyings {
   let s = steps[ii];
   let p = projectors[u32(s.projector)];
   let o = p.origin.xyz;
   let beam = vec2f(p.origin.w, p.beam.x);
-  // The lines at the sweep's ends and halfway (the haze box's corners can
-  // bend the far edge); a step's three are the same
-  var lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
-  var axis = vec2f(0.0);
-  var any = false;
-  for (var i = 0; i < 3; i++) {
-    if (lines[i].ok) { axis += lines[i].ends.zw - lines[i].ends.xy; any = true; }
-  }
-  if (!any) { return off_screen(); }
-  let len = length(axis);
-  let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
-  let n = vec2f(-u.y, u.x);
-
-  // A trapezoid in (along u, across n) over every line's near and far ends,
-  // each widened by its half-width: so a beam coming at the camera doesn't
-  // widen all of its length
-  var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
-  var far = vec3f(-1e9, 1e9, -1e9);
-  for (var i = 0; i < 3; i++) {
-    let l = lines[i];
-    if (!l.ok) { continue; }
-    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
-    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
-    near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
-    far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
-  }
+  let ol = outline_of(o, s, beam);
+  if (!ol.ok) { return off_screen(); }
 
   // Two triangles over it, from bit masks: no vertex buffer
   let corner = vec2f(f32((0x32u >> vi) & 1u), f32((0x2cu >> vi) & 1u));
-  let end = mix(near, far, corner.x);
-  let q = u * end.x + n * mix(end.y, end.z, corner.y);
+  let end = mix(ol.near, ol.far, corner.x);
+  let q = ol.u * end.x + ol.n * mix(end.y, end.z, corner.y);
 
   var v: Varyings;
-  v.position = vec4f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0, 0.5, 1.0);
+  v.position = clip_of(q);
   v.origin = o;
   v.dir0 = s.dir;
   v.dir1 = s.dir1;
-  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+  v.light = light_of(p, s);
   v.beam = beam;
   v.time = vec2f(s.t, s.duration);
   return v;
@@ -310,4 +343,341 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
   let along = scattering * transmittance / (s * sin_alpha);
 
   return vec4f(in.light * (along * across * frame.viewport.w), 1.0);
+}
+
+// The haze per vertex (the renderer's :along-pieces). Everything that
+// changes along a beam (the lumpy density, the phase function, the
+// transmittance, the box's falloff, sigma) is worked out at the ends of K
+// pieces the outline is cut into along its length, and interpolated over
+// each; a fragment keeps what changes across the beam: its ray, how far
+// off the beam (or the sweep's planes) it is and the normal CDFs of that,
+// the rolling shutter, and 1 / (s sin alpha). A sweep's are worked out at
+// both its ends' lines and mixed by where in the sweep the pixel is.
+// fs_main's maths found the point of the beam nearest each pixel's ray;
+// this takes the point on the line where the pixel is along the outline,
+// which a pixel within a beam's width of it can't tell apart.
+//
+// s sin alpha is the distance from the camera to the beam's line: the same
+// all along it but for fs_main's clamps. Where the beam starts on the
+// image, the piece over the outline's margin before it ramps from nothing
+// to the start: as much light as fs_main's Gaussian cap, to a few percent
+// of a sigma. Where it starts or ends at the box's faces, a knot at the
+// falloff's inner edge keeps the fade as short as fs_main's. What's lost is
+// the noise's detail finer than a piece: its cells are 2 m and 0.74 m by
+// default, and 16 pieces over a 30 m beam are 2 m or less.
+
+struct PieceVaryings {
+  @builtin(position) position: vec4f,
+  // The planes through the camera and dir0, dir1, their normals over the
+  // radians a pixel: a ray's dot with one is how many pixels off it it is
+  @location(0) @interpolate(flat) plane0: vec3f,
+  @location(1) @interpolate(flat) plane1: vec3f,
+  @location(2) @interpolate(flat) light: vec3f,
+  @location(3) @interpolate(flat) time: vec2f,
+  // The light along but for 1 / (s sin alpha): scattering x density x
+  // phase x transmittance, at dir0's line (x) and dir1's (y) where they are
+  // at this point along the outline
+  @location(4) @interpolate(linear) along: vec2f,
+  // And sigma (px) there
+  @location(5) @interpolate(linear) sigma: vec2f,
+  // How far the camera is from dir0's line and dir1's (m): s sin alpha.
+  // Between a sweep's ends it's linear in u, and its inverse isn't: a
+  // sweep towards the lens brightens faster than its ends' mix
+  @location(6) @interpolate(flat) lens: vec2f,
+}
+
+// A sweep whose image fans out: the planes through the camera and its ends
+// more than FAN apart, as when it sweeps across the lens and its lines go
+// off every which way from where it starts. Its knots would have to be at
+// one along-coordinate on lines that aren't along it; fs_main shades it
+// (vs_fans), the rest are pieces. Up to FAN, using the knots of a line at
+// FAN to the outline's axis is 1 - cos(FAN) out along it: 0.4%
+const FAN: f32 = 0.99619;  // cos 5 degrees
+
+fn fans(s: Step, o: vec3f) -> bool {
+  if (s.duration <= 0.0) { return false; }
+  let w = frame.camera.xyz - o;
+  let m0 = cross(w, s.dir);
+  let m1 = cross(w, s.dir1);
+  return dot(m0, m1) < FAN * length(m0) * length(m1);
+}
+
+@vertex
+fn vs_fans(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  let s = steps[ii];
+  if (!fans(s, projectors[u32(s.projector)].origin.xyz)) { return off_screen(); }
+  return main_vertex(vi, ii);
+}
+
+// How far past the image (px) a beam's line still counts as on it: its
+// half-width is at most 32.5, and a sweep's lines are a dozen pixels apart
+const MARGIN: f32 = 64.0;
+
+fn off_pieces() -> PieceVaryings {
+  var v: PieceVaryings;
+  v.position = vec4f(2.0, 2.0, 2.0, 1.0);
+  return v;
+}
+
+// Where along line l (m) its point on the image at along-coordinate a is:
+// the screen's straight line back to the beam, perspective-correct. A line
+// seen end on, under a pixel long, is taken at its middle
+fn t_at(l: Line, u: vec2f, a: f32) -> f32 {
+  let a0 = dot(l.ends.xy, u);
+  let a1 = dot(l.ends.zw, u);
+  let sigma = select(0.5, clamp((a - a0) / (a1 - a0), 0.0, 1.0), abs(a1 - a0) > 1.0);
+  let lambda = sigma * l.w.x / ((1.0 - sigma) * l.w.y + sigma * l.w.x);
+  return mix(l.r.x, l.r.y, lambda);
+}
+
+// The along-coordinate of the point t (m) along line l
+fn along_at(l: Line, u: vec2f, t: f32) -> f32 {
+  let lambda = clamp((t - l.r.x) / max(l.r.y - l.r.x, 1e-6), 0.0, 1.0);
+  let sigma = lambda * l.w.y / ((1.0 - lambda) * l.w.x + lambda * l.w.y);
+  return mix(dot(l.ends.xy, u), dot(l.ends.zw, u), sigma);
+}
+
+// The part (0..1 along it) of the line from ends.xy to ends.zw on the image
+// grown by MARGIN, lo > hi when none
+fn on_image(ends: vec4f) -> vec2f {
+  let d = ends.zw - ends.xy;
+  var lo = 0.0;
+  var hi = 1.0;
+  var p = vec4f(-d.x, d.x, -d.y, d.y);
+  var q = vec4f(ends.x + MARGIN, frame.viewport.x + MARGIN - ends.x, ends.y + MARGIN, frame.viewport.y + MARGIN - ends.y);
+  for (var i = 0; i < 4; i++) {
+    if (abs(p[i]) < 1e-9) {
+      if (q[i] < 0.0) { return vec2f(1.0, 0.0); }
+    } else if (p[i] < 0.0) {
+      lo = max(lo, q[i] / p[i]);
+    } else {
+      hi = min(hi, q[i] / p[i]);
+    }
+  }
+  return vec2f(lo, hi);
+}
+
+// A knot of the outline's pieces: its along-coordinate, and whether it's
+// the outline's end past a beam's start or end on the image, where the
+// light along is nothing
+struct Knot {
+  a: f32,
+  past: bool,
+}
+
+// Knot j of the outline's pieces. They cover only what's on the image of
+// the lines (the rest is clipped anyway, and a beam passing the camera
+// reaches many images past its edge): from the outline's near end when a
+// line starts on it, to its far end when one ends on it. Then, along the
+// middle line: its start, and the falloff's edge if that's at a face of
+// the box; the falloff's edge before its end, if that's at a face; and
+// between, knots even in m: the share of that stretch's length on the
+// image, plus the share of its length in metres, plus (when the phase
+// function's forward lobe changes over it by more than 4x) the share of
+// that change. So a piece is at most three times as long as even ones in
+// any: on the image for the angles (near the camera, the angle to the beam
+// turns fast), in metres for the noise (whose far end is squeezed into a
+// few pixels), in the lobe for a beam coming at the camera.
+fn knot_of(o: vec3f, s: Step, ol: Outline, j: u32, pieces: u32) -> Knot {
+  var lo = 1e9;
+  var hi = -1e9;
+  for (var i = 0; i < 3; i++) {
+    let l = ol.lines[i];
+    if (!l.ok) { continue; }
+    let part = on_image(l.ends);
+    if (part.x > part.y) { continue; }
+    let a0 = dot(l.ends.xy, ol.u);
+    let a1 = dot(l.ends.zw, ol.u);
+    lo = min(lo, select(mix(a0, a1, part.x), -1e9, part.x <= 0.0));
+    hi = max(hi, select(mix(a0, a1, part.y), 1e9, part.y >= 1.0));
+  }
+  let starts = lo < -1e8;
+  let ends = hi > 1e8;
+  lo = max(lo, ol.near.x);
+  hi = min(hi, ol.far.x);
+  // Off the image: the rasteriser drops it
+  if (lo >= hi) { lo = ol.near.x; hi = ol.far.x; }
+  if (j == 0u) { return Knot(lo, starts); }
+  if (j >= pieces) { return Knot(hi, ends); }
+
+  var k = 1;
+  if (!ol.lines[1].ok) { k = select(2, 0, ol.lines[0].ok); }
+  let l = ol.lines[k];
+  let a0 = dot(l.ends.xy, ol.u);
+  let a1 = dot(l.ends.zw, ol.u);
+  // Seen end on, or against the outline's way: evenly on the image
+  if (a1 - a0 < 1.0) { return Knot(mix(lo, hi, f32(j) / f32(pieces)), false); }
+
+  // The special knots before and after the even ones, and where those
+  // start (ta, knot p) and end (tb, knot q). A start or end at the near
+  // plane is behind the image, not at a face
+  let fall = max(frame.drift.w, 1e-3);
+  let near = 0.0501;
+  let part = on_image(l.ends);
+  let start_on = part.x <= 0.0;
+  let end_on = part.y >= 1.0;
+  let fall_in = start_on && l.r.x > 1e-4 && l.w.x > near;
+  let fall_out = end_on && l.w.y > near;
+  let mid = 0.5 * (l.r.x + l.r.y);
+  let t_in = min(l.r.x + fall, mid);
+  let t_out = max(l.r.y - fall, mid);
+  var p = 0u;
+  var ta = t_at(l, ol.u, lo);
+  if (start_on) {
+    p = 1u;
+    ta = l.r.x;
+    if (j == 1u) { return Knot(clamp(a0, lo, hi), false); }
+    if (fall_in) {
+      p = 2u;
+      ta = t_in;
+      if (j == 2u) { return Knot(clamp(along_at(l, ol.u, t_in), lo, hi), false); }
+    }
+  }
+  var q = pieces;
+  var tb = t_at(l, ol.u, hi);
+  if (fall_out && pieces > p + 1u) {
+    q = pieces - 1u;
+    tb = t_out;
+    if (j == q) { return Knot(clamp(along_at(l, ol.u, t_out), lo, hi), false); }
+  }
+  tb = max(tb, ta);
+
+  // Even in m between, found by bisection: lambda in metres, sigma =
+  // lambda w1 / ((1 - lambda) w0 + lambda w1) on the image, and the phase
+  // function's forward lobe's halvings as a share of theirs over the
+  // stretch, or of 2 when it changes less: a beam coming at the camera is
+  // brightest in the few pixels where it's seen end on
+  var d = normalize(s.dir + s.dir1);
+  if (k == 0) { d = s.dir; } else if (k == 2) { d = s.dir1; }
+  let w = frame.camera.xyz - o;
+  let tc = dot(w, d);
+  let dp2 = max(dot(w, w) - tc * tc, 1e-8);
+  let g = frame.haze.z;
+  let span = max(l.r.y - l.r.x, 1e-6);
+  let w0 = mix(l.w.x, l.w.y, (ta - l.r.x) / span);
+  let w1 = mix(l.w.x, l.w.y, (tb - l.r.x) / span);
+  let lobe0 = lobe_at(ta, tc, dp2, g);
+  let lobes = max(abs(lobe_at(tb, tc, dp2, g) - lobe0), 2.0);
+  let total = 2.0 + abs(lobe_at(tb, tc, dp2, g) - lobe0) / lobes;
+  let goal = total * f32(j - p) / f32(max(q - p, 1u));
+  var lo_l = 0.0;
+  var hi_l = 1.0;
+  for (var i = 0; i < 16; i++) {
+    let lambda = 0.5 * (lo_l + hi_l);
+    let m = lambda + lambda * w1 / ((1.0 - lambda) * w0 + lambda * w1)
+          + abs(lobe_at(mix(ta, tb, lambda), tc, dp2, g) - lobe0) / lobes;
+    if (m < goal) { lo_l = lambda; } else { hi_l = lambda; }
+  }
+  return Knot(clamp(along_at(l, ol.u, mix(ta, tb, 0.5 * (lo_l + hi_l))), lo, hi), false);
+}
+
+// The phase function's forward lobe at t along a beam whose nearest point
+// to the camera is at tc, dp2 the square of how near, in halvings: it goes
+// as (1 + g^2 - 2 g cos theta)^-1.5
+fn lobe_at(t: f32, tc: f32, dp2: f32, g: f32) -> f32 {
+  let cos_theta = (tc - t) * inverseSqrt((t - tc) * (t - tc) + dp2);
+  return 1.5 * log2(max(1.0 + g * g - 2.0 * g * cos_theta, 1e-6));
+}
+
+// The light along line l (direction d) at along-coordinate a, and sigma
+// (px) there: fs_main's along and sigma, at the point of the line there
+// rather than the one nearest a pixel's ray. The along is times s sin
+// alpha, the line's distance from the camera, fs_pieces dividing by it
+// again: but for fs_main's clamps, as a share
+fn along_of(o: vec3f, d: vec3f, l: Line, u: vec2f, a: f32, beam: vec2f) -> vec2f {
+  let t = t_at(l, u, a);
+  let point = o + d * t;
+  let cam = frame.camera.xyz;
+  let to_cam = cam - point;
+  let s = max(length(to_cam), 0.01);
+  // s sin alpha, and as fs_main clamps them
+  let lens = length(cross(to_cam, d));
+  let clamped = max(lens, 0.01 * s);
+  let scattering = frame.haze.x * density_at(point) * phase(dot(d, to_cam / s));
+  let transmittance = exp(-frame.haze.y * (t + s));
+  let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), 0.6);
+  return vec2f(scattering * transmittance * lens / clamped, sigma);
+}
+
+@vertex
+fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+  let s = steps[ii];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  let beam = vec2f(p.origin.w, p.beam.x);
+  if (fans(s, o)) { return off_pieces(); }
+  let ol = outline_of(o, s, beam);
+  if (!ol.ok) { return off_pieces(); }
+
+  // Corner vi % 2 (across) of knot vi / 2 of the trapezoid's pieces: the
+  // renderer's index buffer makes each piece two triangles of its knots'
+  // corners, so the GPU can shade a corner once for both pieces
+  let pieces = clamp(u32(frame.shutter.z), 1u, 64u);
+  let knot = knot_of(o, s, ol, vi / 2u, pieces);
+  let a = knot.a;
+  let end = mix(ol.near, ol.far, clamp((a - ol.near.x) / max(ol.far.x - ol.near.x, 1e-6), 0.0, 1.0));
+  let q = ol.u * a + ol.n * mix(end.y, end.z, f32(vi % 2u));
+
+  var h0 = vec2f(0.0);
+  var h1 = vec2f(0.0);
+  if (ol.lines[0].ok) { h0 = along_of(o, s.dir, ol.lines[0], ol.u, a, beam); }
+  if (s.duration > 0.0 && ol.lines[2].ok) { h1 = along_of(o, s.dir1, ol.lines[2], ol.u, a, beam); } else { h1 = h0; }
+  // A sweep's end behind the camera can't be seen: its other end's will do
+  if (!ol.lines[0].ok) { h0 = h1; }
+
+  let w = frame.camera.xyz - o;
+  let m0 = cross(w, s.dir);
+  let m1 = cross(w, s.dir1);
+  var v: PieceVaryings;
+  v.position = clip_of(q);
+  v.plane0 = m0 / (max(length(m0), 1e-9) * frame.viewport.z);
+  v.plane1 = m1 / (max(length(m1), 1e-9) * frame.viewport.z);
+  v.lens = vec2f(length(m0), length(m1));
+  v.light = light_of(p, s);
+  v.time = vec2f(s.t, s.duration);
+  v.along = select(vec2f(h0.x, h1.x), vec2f(0.0), knot.past);
+  v.sigma = vec2f(h0.y, h1.y);
+  return v;
+}
+
+@fragment
+fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
+  // fs_main's shutter
+  let row_open = in.position.y / frame.viewport.y * frame.shutter.y;
+  let t0 = in.time.x;
+  let duration = in.time.y;
+  var u_lo = 0.0;
+  var u_hi = 1.0;
+  if (duration > 0.0) {
+    u_lo = clamp((row_open - t0) / duration, 0.0, 1.0);
+    u_hi = clamp((row_open + frame.shutter.x - t0) / duration, 0.0, 1.0);
+    if (u_hi <= u_lo) { discard; }
+  } else if (t0 < row_open || t0 >= row_open + frame.shutter.x) { discard; }
+
+  let ndc = vec2f(in.position.x / frame.viewport.x * 2.0 - 1.0, 1.0 - in.position.y / frame.viewport.y * 2.0);
+  let ray = normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
+  let e0 = dot(ray, in.plane0);
+  var light: f32;
+  if (duration > 0.0) {
+    // fs_main's sweep: where in it the pixel is, and the Gaussian swept from
+    // e(u_lo) to e(u_hi)
+    let e1 = dot(ray, in.plane1);
+    let de = e1 - e0;
+    let u = select(0.5, clamp(-e0 / de, u_lo, u_hi), abs(de) > 1e-6);
+    let sigma = mix(in.sigma.x, in.sigma.y, u);
+    let ea = e0 + u_lo * de;
+    let eb = e0 + u_hi * de;
+    var across: f32;
+    if (abs(eb - ea) > 0.02 * sigma) {
+      across = normal_between(min(ea, eb) / sigma, max(ea, eb) / sigma) / abs(de);
+    } else {
+      let e = 0.5 * (ea + eb);
+      across = (u_hi - u_lo) * exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
+    }
+    light = mix(in.along.x, in.along.y, u) / max(mix(in.lens.x, in.lens.y, u), 1e-4) * across;
+  } else {
+    let sigma = in.sigma.x;
+    light = in.along.x / max(in.lens.x, 1e-4) * exp(-0.5 * e0 * e0 / (sigma * sigma)) / (2.5066283 * sigma);
+  }
+  return vec4f(in.light * (light * frame.viewport.w), 1.0);
 }

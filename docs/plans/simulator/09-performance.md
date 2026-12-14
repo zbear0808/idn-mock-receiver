@@ -358,6 +358,125 @@ fragments, not maths.
   rays starting to show.
 
 
+## Haze shading per vertex
+
+On the branch `exp/vertex-shading`, off by default: `render/renderer`'s
+`:along-pieces K` (and `stress --along-pieces K`). What changes along a
+beam (the noise's density, the phase function, transmittance, the box's
+falloff, sigma) is worked out at the ends of K pieces each instance's
+outline is cut into along its length, in the vertex shader, and
+interpolated; the fragment shader keeps what changes across the beam: its
+ray, the signed distance to the beam's plane (a dot with a normal the
+vertex shader made), the sweep's CDF difference, the rolling shutter, and
+1 / (s sin alpha), which is the camera's distance from the beam's line, the
+same all along it (a sweep's ends' two, mixed by where in the sweep the
+pixel is). `beams.wgsl`, `vs_pieces` and `fs_pieces`.
+
+- **The knots.** Only over what's on the image (+64 px) of the outline's
+  three lines: a beam passing the lens reaches many images past the edge.
+  Between, along the middle line, even in the sum of three shares: of the
+  stretch's length on the image (for the angles: near the camera the angle
+  to the beam turns fast), of its length in metres (for the noise, whose
+  far end is squeezed into a few pixels), and of the change in the phase
+  function's forward lobe when that's more than 4x (a beam coming at the
+  camera is bright in the few pixels where it's seen end on). Bisection, 16
+  steps. Extra knots: at the beam's start on the image (the piece over the
+  outline's margin before it ramps up from nothing, as much light as
+  `fs_main`'s Gaussian cap), and at the falloff's inner edge where it starts
+  or ends at a face of the box, so the fade there is as short as
+  `fs_main`'s. A sweep's ends' lines are evaluated at the same
+  along-coordinate as the knot, and mixed per pixel.
+- **Sweeps that fan out** (the planes through the camera and the sweep's
+  ends more than 5° apart: it sweeps across the lens, its lines going off
+  every which way from its start) are left to `fs_main`, in a second draw
+  (`vs_fans`): evaluating them at one along-coordinate put a fifth to a half
+  of the light of P22's in the wrong sweep. 1.2% of instances from the audience (271 of 23k at N = 64),
+  0.02% from the side. 10° was no faster, 2.5° 6% slower.
+- **Indexed**: a 16-bit index buffer makes each piece two triangles of its
+  knots' corners, so the vertex shader runs 2 (K + 1) times an instance,
+  not 6 K. Vertices are cheap: in the first version 1 to 16 pieces cost 4
+  ms at N = 64 1080p, and the lobe's bisection costs 2.5 ms at 16.
+- **What costs on the M1 is varyings.** The first version kept the
+  fragment's geometry (closest points, the box's slab test, sigma) and only
+  moved the haze: 125 to 110 ms, 12%. Two more flat vec3s (the plane
+  normals) made it 20 ms slower; a flat vec4 for the box's faces (two
+  divisions instead of the slab test) was slower than the slab test (99
+  against 92 ms); packing into fewer vec4s changed nothing; reading the step
+  and projector from storage in the fragment instead of 16 flat floats was
+  slower (96 against 92). The lean fragment has 17 components to
+  `fs_main`'s 16, and none of its closest points, slab test, noise or
+  phase function.
+- **Noise detail** finer than a piece is lost: the default noise has 2 m
+  cells and a second layer of 0.74 m (their octaves smaller still), and 16
+  pieces over a 30 m beam are 2 m or less. With 1 m noise
+  (`drifting-haze-test`) the brightest column over the dimmest goes from
+  1.77 to about 1.5. The per-pixel shader aliases the far end's noise
+  anyway, a pixel there covering metres of beam.
+- **`fs_main` sees behind the lens**: a ray close to parallel with a beam
+  passing the camera can be nearest it behind the camera, where `s` is
+  clamped to 0.01 m; a backward phase there hides it. Found here, left as
+  it is (off is today's shader, bit for bit).
+
+N = 64, 1080p, `render/frame!` ms, best of 4 to 12 on the same jobs, the
+other agent's work going on (`frame!` includes the CPU's packing and
+upload):
+
+| | audience | side |
+|---|---|---|
+| per pixel (off) | 112-115 | 310 |
+| 8 pieces | 77 | 195 |
+| 16 pieces | 81 | 207 |
+| 16, without the lobe's knots | 79 | - |
+
+fps, `--parallel`, best of two runs, load average 2 to 4 (another agent's
+JVM at 460% CPU throughout: the preview's N = 8 is CPU-bound and lower than
+the table above):
+
+| N | size | video off | video 16 | video 8 | preview off | preview 16 |
+|---|---|---|---|---|---|---|
+| 8 | 1920x1080 | 78 | 92 | 99 | 46 | 48 |
+| 8 | 960x540 | 110 | 103 | 108 | 72 | 74 |
+| 32 | 1920x1080 | 15.5 | 23.3 | 23.9 | 13.5 | 17.1 |
+| 32 | 960x540 | 42 | 52 | 58 | 30.6 | 34.8 |
+| 64 | 1920x1080 | 8.3 | 12.4 | 13.2 | 8.0 | 10.9 |
+| 64 | 960x540 | 22.8 | 27.8 | 31.7 | 17.1 | 19.3 |
+| 128 | 1920x1080 | 4.2 | 6.3 | 6.7 | 3.9 | 5.4 |
+| 128 | 960x540 | 11.4 | 14.4 | 16.1 | 8.7 | 10.0 |
+| 8, side | 1920x1080 | 16.1 | 24.3 | | 15.3 | 20.9 |
+| 8, side | 960x540 | 35 | 46 | | 27.9 | 32.6 |
+| 64, side | 1920x1080 | 2.86 | 4.52 | | 2.88 | 4.26 |
+| 64, side | 960x540 | 6.7 | 8.8 | | 6.0 | 7.5 |
+
+(video: `--pipelined`; preview without.) 1.4 to 1.6x where the GPU is the
+limit, nothing where the CPU is (N = 8 at 960x540).
+
+Quality: N = 32, 1920x1080, `--modes phases --frames 1 --warmup 2`, against
+`main`'s PNGs; mean absolute difference per channel (R G B, /255), pixels
+differing by more than 4/255 and 16/255 in any channel:
+
+| | audience | side |
+|---|---|---|
+| off | 0 (identical) | 0 (identical) |
+| 8 pieces | 0.55 0.55 0.73; 4.4%; 0.064% | 0.13 0.10 0.13; 0.49%; 0.005% |
+| 16 pieces | 0.24 0.26 0.31; 0.93%; 0.010% | 0.07 0.05 0.07; 0.15%; 0.003% |
+| 32 pieces (without the lobe knots) | 0.12 0.13 0.15; 0.11%; 0.007% | 0.03 0.03 0.04; 0.02%; 0.003% |
+
+At 16 the frames can't be told apart by eye; the worst 128 px square
+(audience) is faint rings in the noise around a cone seen end on. Each
+of the 32 projectors alone: total light within 1.8% (28 within 1%), the
+summed absolute difference of the float images 0.7 to 6.5% of it. `render-test`'s
+`the-haze-in-pieces-is-the-haze-per-pixel-test`: 16 pieces against per
+pixel, total within 5% (worst 3.3%, a beam coming at the camera past it at
+0.6 m), light along the beam in 8-column bins within 10% summed and 3% in
+any bin; and the physics tests hold with 16 pieces (but the 1 m noise's
+contrast, above).
+
+Risks: a sweep that crosses a corner of the box from the line between its
+ends' exits to its middle's gets that piece's fade from the knots, not the
+falloff; a beam seen end on (under a pixel long on the image) gets one
+value; K under 4 leaves the start and falloff knots no room. 16 is the
+setting to use; 8 for a preview that wants the last 5%.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
@@ -399,6 +518,7 @@ clj -M:mac-arm:sim:stress --n 8 --size 1920x1080 --modes video --ffmpeg
 clj -M:mac-arm:sim:stress --n 8,64 --camera side --png target/stress
 ```
 
+`--along-pieces K` works the haze out per vertex (Haze shading per vertex),
 `--sheets` adds the fragment estimate for one primitive a segment,
 `--empty` the fixed cost, `--no-gpu` the CPU alone; `--parallel` expands the
 projectors across cores (the WIP does it in `film/frame-at`).

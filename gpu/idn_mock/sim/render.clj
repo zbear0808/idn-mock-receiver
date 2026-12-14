@@ -19,7 +19,7 @@
             [idn-mock.sim.beams :as beams]
             [idn-mock.sim.light :as light]
             [idn-mock.sim.optics :as optics])
-  (:import [com.github.xpenatan.webgpu WGPUBuffer WGPUComputePassEncoder WGPURenderPassEncoder]
+  (:import [com.github.xpenatan.webgpu WGPUBuffer WGPUComputePassEncoder WGPUIndexFormat WGPURenderPassEncoder]
            [java.nio ByteBuffer]
            [java.util.concurrent Callable ExecutorService Executors ExecutionException ThreadFactory]))
 
@@ -86,6 +86,22 @@
     (gpu/release! group pipeline bgl module)
     t))
 
+(def ^:private max-pieces
+  ;; beams.wgsl's vs_pieces takes at most this many
+  64)
+
+(defn- piece-indices
+  "vs_pieces' index buffer: piece p is two triangles over the corners of
+   knots p and p + 1 (vertex 2 j + side), so a knot's corners are shaded
+   once for the two pieces they join. The corners are in vs_main's order
+   (beams.wgsl's bit masks)."
+  ^ByteBuffer []
+  (let [b (gpu/direct-buffer (* 6 2 (long max-pieces)))]
+    (dotimes [p max-pieces]
+      (doseq [[cx cy] [[0 0] [1 0] [0 1] [0 1] [1 0] [1 1]]]
+        (.putShort b (short (+ (* 2 (+ p cx)) cy)))))
+    (.flip b)))
+
 (defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
@@ -96,8 +112,8 @@
         bgl (gpu/bind-group-layout ctx "beams" [{:binding 0 :visibility #{:vertex :fragment} :buffer :uniform}
                                                 {:binding 1 :visibility #{:vertex} :buffer :read-only-storage}
                                                 {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}
-                                                {:binding 3 :visibility #{:fragment} :texture :float :dimension :3d}
-                                                {:binding 4 :visibility #{:fragment} :sampler :filtering}])
+                                                {:binding 3 :visibility #{:vertex :fragment} :texture :float :dimension :3d}
+                                                {:binding 4 :visibility #{:vertex :fragment} :sampler :filtering}])
         noise (noise-texture ctx)
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
         ldr (gpu/texture ctx "frame" width height format #{:render-attachment :copy-src})
@@ -129,6 +145,18 @@
             :pipeline (gpu/render-pipeline ctx {:label "beams" :module module
                                                 :layout (gpu/pipeline-layout ctx "beams" [bgl])
                                                 :targets [{:format :rgba32float :blend :additive}]})
+            :pipeline-pieces (gpu/render-pipeline ctx {:label "beams in pieces" :module module
+                                                       :layout (gpu/pipeline-layout ctx "beams in pieces" [bgl])
+                                                       :vertex "vs_pieces" :fragment "fs_pieces"
+                                                       :targets [{:format :rgba32float :blend :additive}]})
+            ;; The sweeps vs_pieces leaves out, shaded as without pieces
+            :pipeline-fans (gpu/render-pipeline ctx {:label "beams fanning out" :module module
+                                                     :layout (gpu/pipeline-layout ctx "beams fanning out" [bgl])
+                                                     :vertex "vs_fans"
+                                                     :targets [{:format :rgba32float :blend :additive}]})
+            :piece-indices (let [b (gpu/buffer ctx "piece indices" (* 12 (long max-pieces)) #{:index :copy-dst})]
+                             (gpu/write-buffer! ctx b 0 (piece-indices))
+                             b)
             :hdr hdr :hdr-view hdr-view
             :ldr ldr :ldr-view (gpu/view ctx ldr)
             :tone-params tone-params
@@ -157,7 +185,12 @@
    :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
    JavaFX's images take), :timeout-ms how long a frame may take on the GPU
    before it's given up (10 s: live, a frame that slow is a hang; offline,
-   a big rig's 1080p frame can take longer)."
+   a big rig's 1080p frame can take longer), :along-pieces K: what changes
+   along each beam (the haze's density, the phase function, transmittance,
+   sigma) worked out at the ends of K pieces of it and interpolated, not at
+   every pixel (beams.wgsl, vs_pieces): 1.4 to 1.6x faster at 16, within a
+   few percent of the light (09-performance.md). nil or 0 works it out at
+   every pixel. A job's own :along-pieces overrides it."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
@@ -179,8 +212,9 @@
 
 (defn- frame-uniform
   "The Frame struct of beams.wgsl for camera, haze, a shutter of shutter-s
-   seconds (its rolling sweep rolling-s), time-s into the film."
-  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s]
+   seconds (its rolling sweep rolling-s), time-s into the film, the
+   outline cut into pieces along the beam (0: not)."
+  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s pieces]
   (let [[w h] resolution
         b (gpu/direct-buffer frame-octets)
         vp (let [v (optics/view camera) p (optics/projection camera)
@@ -214,7 +248,7 @@
       ;; the shader's coordinates stay small
       (put-floats! b [amount (/ 1.0 (double scale-m)) (mod (* 101.37 (double (mod (long seed) 1000))) 16.0) time-s])
       (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
-    (put-floats! b [shutter-s rolling-s 0 0])
+    (put-floats! b [shutter-s rolling-s pieces 0])
     (.flip b)))
 
 (defn- projectors-uniform ^ByteBuffer [projectors]
@@ -361,17 +395,18 @@
     (.limit b (int (* (max 1 (long n)) sw 4)))
     [b n]))
 
-(defn- render! [{:keys [ctx pipeline hdr-view ldr ldr-view ldr-readback tone-pipeline tone-group tone-params
+(defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback tone-pipeline tone-group tone-params
                         frame-buffer projector-buffer bloom opts] :as st}
-                {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?]}]
+                {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
   (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
                                           :height (second (:resolution camera))})
         n (long n)
+        pieces (long (min (long max-pieces) (long (or (if (contains? job :along-pieces) (:along-pieces job) (:along-pieces opts)) 0))))
         st (if (> n (long (:capacity st)))
              (do (gpu/release! (:steps-buffer st) (:group st))
                  (merge st (make-steps-buffer ctx st (* 2 n))))
              st)]
-    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)))
+    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0) pieces))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
     (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) 0]) (.flip)))
@@ -380,9 +415,17 @@
                    (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
                                      (fn [^WGPURenderPassEncoder pass]
                                        (when (pos? n)
-                                         (.setPipeline pass pipeline)
                                          (.setBindGroup pass 0 (:group st))
-                                         (.draw pass 6 (int n) 0 0))))
+                                         (if (pos? pieces)
+                                           ;; Sweeps whose image fans out are left
+                                           ;; to the per-pixel shader (beams.wgsl, FAN)
+                                           (do (.setPipeline pass pipeline-pieces)
+                                               (.setIndexBuffer pass piece-indices WGPUIndexFormat/Uint16 0 (int (* 12 (long max-pieces))))
+                                               (.drawIndexed pass (int (* 6 pieces)) (int n) 0 0 0)
+                                               (.setPipeline pass pipeline-fans)
+                                               (.draw pass 6 (int n) 0 0))
+                                           (do (.setPipeline pass pipeline)
+                                               (.draw pass 6 (int n) 0 0))))))
                    ;; No bloom, no glow to make: the tone map adds none of it
                    (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
                      (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}
@@ -432,7 +475,8 @@
    Returns the frame as byte[] RGBA (or BGRA, see renderer), rows top to
    bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well. :merge?
-   false draws each step on its own, not runs of them as one (steps-data)."
+   false draws each step on its own, not runs of them as one (steps-data);
+   :along-pieces, the renderer's option for this frame."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []
               (let [st (render! @state job)]
