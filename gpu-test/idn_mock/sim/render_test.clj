@@ -372,12 +372,11 @@
   ;; A still beam rising a row every 32 columns across the middle of the
   ;; image, so it passes every offset between pixel centres: drawn with
   ;; too narrow or too sharply cut a kernel, its column sums wobble with
-  ;; that period, a moire along slowly slanted lines. The Gaussian's
-  ;; wobble is its cut at the outline's edge, a third of a percent at
-  ;; sigma's floor (0.6 px) and up to three quarters at a sigma of 1 to 1.2
-  ;; px; the compact kernel's stays under the same bound (render.clj,
-  ;; ripple-bound), sigma's floor in pixels being set for that. The total
-  ;; light is the Gaussian's, to a percent
+  ;; that period, a moire along slowly slanted lines. The compact kernel's
+  ;; stays under render.clj's ripple-bound, which its floor in pixels is
+  ;; set for (on the M1: 0.62, 0.64, 0.30 and 0.02% for the four, the
+  ;; Gaussian's, cut at its outline's edge, 0.95, 0.45, 0.26 and 0.15%).
+  ;; The total light is the Gaussian's, to a percent
   (let [bound @#'render/ripple-bound
         rise (/ (Math/toDegrees (Math/atan (/ 1.0 32))) 30.0)
         beam [(samples 0 0 rise 2)]
