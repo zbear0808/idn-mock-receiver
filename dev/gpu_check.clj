@@ -176,10 +176,15 @@
       ;; alone isn't meaningful.
       [(ms (- (t 1) (t 0))) (ms (- (t 3) (t 0)))])))
 
-(defn- resolve-times! [encoder {:keys [queries query-resolve query-readback]}]
-  (when queries
-    (gpu/resolve-queries! encoder queries 4 query-resolve)
-    (gpu/copy-buffer! encoder query-resolve query-readback 32)))
+(defn- resolve-times!
+  "Resolves the first `n` timestamps (default 4). Only ones written in this
+  submit: on Vulkan the copy waits for an unwritten query (over 30 s on
+  NVIDIA's driver, 20 s on Mesa's Intel one); Metal doesn't."
+  ([encoder state] (resolve-times! encoder state 4))
+  ([encoder {:keys [queries query-resolve query-readback]} n]
+   (when queries
+     (gpu/resolve-queries! encoder queries n query-resolve)
+     (gpu/copy-buffer! encoder query-resolve query-readback (* 8 n)))))
 
 (defn- read-hdr! [ctx {:keys [targets hdr-readback hdr-out]} fmt]
   (let [{:keys [texture]} (targets fmt)
@@ -306,7 +311,7 @@
                                                        (.setBindGroup pass 0 group)
                                                        (.setDispatchWorkgroups pass (int (min n-quads 65535))
                                                                                (int (Math/ceil (/ n-quads 65535.0))) 1)))
-                                  (resolve-times! e state)
+                                  (resolve-times! e state 2)
                                   (gpu/copy-buffer! e accum readback size))))
         _ (fill-check-quads! (:staging state) n)
         _ (gpu/write-buffer! ctx (:quads state) 0 (:staging state))
