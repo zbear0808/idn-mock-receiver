@@ -338,3 +338,108 @@
                #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
                #'a-sweep-is-its-steps-test]]
       (t))))
+
+;; Strips
+
+(defn- circle
+  "A circle of n samples over the shutter, radius r about [0 cy], white: a
+   cone."
+  [r cy n]
+  (let [a (fn [i] (* 2 Math/PI (/ i (double (dec n)))))]
+    {:n n
+     :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
+     :x (double-array (for [i (range n)] (* r (Math/cos (a i)))))
+     :y (double-array (for [i (range n)] (+ cy (* r (Math/sin (a i))))))
+     :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))}))
+
+(defn- to-and-fro
+  "A line swept from x0 to x1 and back over the shutter at y: a sheet."
+  [x0 x1 y n]
+  (assoc (samples x0 x1 y n)
+         :x (double-array (for [i (range n)] (let [u (/ i (double (dec n)))] (+ x0 (* (- x1 x0) (- 1.0 (Math/abs (- (* 2 u) 1.0))))))))))
+
+(def ^:private strip-cases
+  ;; [what scene samples strips?]: strips? whether any sweeps join
+  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        ;; In the haze and on the image: its sweeps meet at its point
+        in-the-box (assoc-in forward [:projectors 0 :position] [-8 2 -2])
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    [["a sweep, even haze" base [sweep] true]
+     ["a sweep, lumpy haze" lumpy [sweep] true]
+     ["a sheet, to and fro" lumpy [(to-and-fro -0.1 0.1 -0.1 41)] true]
+     ["a cone" forward [(circle 0.1 0 126)] true]
+     ["a cone from in the haze" in-the-box [(circle 0.1 0 126)] true]
+     ["a sheet from in the haze" in-the-box [(to-and-fro -0.1 0.1 -0.1 41)] true]
+     ;; Its plane all but through the camera; in it, nothing joins
+     ["nearly edge on" lumpy [(samples -0.2 0.2 0.02 2)] true]
+     ["edge on" lumpy [(samples -0.2 0.2 0 2)] false]
+     ["half a metre before the lens" (assoc-in forward [:projectors 0 :position] [-30 3 9.5]) [(samples -0.1 0.1 -0.05 5)] true]
+     ;; Its sweeps fan out across the image: drawn as they are
+     ["sweeping past the lens" (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
+      [(samples -0.02 0.02 0 5)] false]]))
+
+(deftest a-strip-is-its-sweeps-test
+  ;; :strips? true draws runs of sweeps that go on into each other without
+  ;; margins between them, a pixel shaded by one of them for the light of
+  ;; the whole run: the sweeps' light and the steps', at full size and with
+  ;; the half size. A little more than either, as their quads cut off the
+  ;; Gaussian's tails past 2.5 sigmas (1.2% of a beam's light) and a strip
+  ;; keeps them between its sweeps: with quads twice as wide the three
+  ;; agree to 0.01% (09-performance.md, Strips)
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
+    (try
+      (doseq [[what s smp joins?] strip-cases
+              [size r] [["with the half size" *r*] ["at full size" full]]]
+        (testing (str what ", " size)
+          (binding [*r* r]
+            (let [sweeps (render s smp)
+                  strips (render s smp {:strips? true})
+                  steps (render s smp {:merge? false})]
+              (is (pos? (total sweeps)))
+              ;; Past the lens the half size itself is a quarter too bright
+              ;; (the-haze-in-pieces-is-the-haze-per-pixel-test): unjoined,
+              ;; it's the sweeps' frame
+              (if-not joins?
+                (is (same? sweeps strips) "drawn as sweeps")
+                (do (is (not (same? sweeps strips)) "drawn as strips")
+                    (is (< (Math/abs (- 1.0 (/ (total strips) (total sweeps)))) 0.02)
+                        (str "strips " (total strips) ", sweeps " (total sweeps)))
+                    (is (< (Math/abs (- 1.0 (/ (total strips) (total steps)))) 0.025)
+                        (str "strips " (total strips) ", steps " (total steps)))
+                    (is (close-images? strips sweeps 0.02))))))))
+      (finally (render/close! full)))))
+
+(deftest strips-and-the-rolling-shutter-test
+  ;; A row's window would cut a strip short where its sweeps don't know
+  ;; it: with a rolling shutter the sweeps are drawn as they are
+  (let [s (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        smp [(samples -0.1 0.1 -0.1 5)]
+        rolling {:rolling-s (/ shutter-ns 1e9)}]
+    (is (not (same? (render s smp) (render s smp {:strips? true}))) "without it, strips")
+    (is (same? (render s smp rolling) (render s smp (assoc rolling :strips? true))))))
+
+(deftest strips-with-the-haze-in-pieces-test
+  ;; With :along-pieces the strips are still shaded per pixel, the rest in
+  ;; pieces: the light of the pieces alone
+  (doseq [[what s smp joins?] strip-cases :when joins?]
+    (testing what
+      (let [pieces (render s smp {:along-pieces 16})
+            both (render s smp {:along-pieces 16 :strips? true})]
+        (is (< (Math/abs (- 1.0 (/ (total both) (total pieces)))) 0.025)
+            (str "strips and pieces " (total both) ", pieces " (total pieces)))))))
+
+(deftest the-physics-holds-in-strips-test
+  ;; The physics tests with every run of sweeps a strip, the half size on
+  ;; (the fixture's renderer, strips on)
+  (let [r (render/renderer {:width w :height h :strips? true})]
+    (try
+      (binding [*r* r]
+        (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+                   #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'drifting-haze-test #'forward-scattering-test
+                   #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+                   #'a-sweep-is-its-steps-test]]
+          (t)))
+      (finally (render/close! r)))))

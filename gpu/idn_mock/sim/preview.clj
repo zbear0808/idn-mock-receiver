@@ -278,7 +278,8 @@
    :max-fps (60; 0 renders as fast as it can, for a measure of the headroom),
    :snapshot a PNG to save the window to after :after-s seconds (then it
    closes, for the README's picture and for checking by eye),
-   :lowres-sweep-px and :along-pieces for the renderer (its defaults).
+   :lowres-sweep-px, :along-pieces and :strips? for the renderer (its
+   defaults).
    on-close is called when the window is closed. Returns a function that
    closes everything it started."
   [scene-file units feed on-close & [{:keys [size latency-ms max-fps snapshot after-s] :or {latency-ms 50 max-fps 60 after-s 5} :as opts}]]
@@ -287,7 +288,7 @@
         [width height] (or size [(quot (long cw) 2) (quot (long ch) 2)])
         *ui (atom {:problems [] :selected nil})
         r (render/renderer (merge {:width width :height height :format :bgra8unorm}
-                                  (select-keys opts [:lowres-sweep-px :along-pieces])))
+                                  (select-keys opts [:lowres-sweep-px :along-pieces :strips?])))
         ctx {:r r :feed feed :units (:units units) :width width :height height
              :latency-ns (* 1000000 (long latency-ms))
              :max-fps max-fps

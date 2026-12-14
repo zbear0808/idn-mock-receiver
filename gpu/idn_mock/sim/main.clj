@@ -13,16 +13,16 @@
 (def ^:private usage
   "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
                                 [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
-                                [--lowres-sweep-px P] [--along-pieces K]
+                                [--lowres-sweep-px P] [--along-pieces K] [--strips on|off]
 
   Starts the units the scene names (on --host, default 0.0.0.0), and shows
   what they're sent, live, in the scene. Saving the scene file updates it.
   Drag to orbit, scroll to zoom, shift-drag to pan; C: the scene's camera,
   O: the overlay, P: copy the camera. --max-fps (default 60) caps the
   render; 0 renders as fast as it can, and the status line shows the
-  headroom. --lowres-sweep-px and --along-pieces as for render, but no
-  pieces by default: at the preview's size (half the camera's) they cost
-  more than the half size leaves them to save.
+  headroom. --lowres-sweep-px, --along-pieces and --strips as for render,
+  but no pieces by default: at the preview's size (half the camera's) they
+  cost more than the half size leaves them to save.
 
 clj -M:<platform>:sim render [options]
 
@@ -41,7 +41,9 @@ clj -M:<platform>:sim render [options]
   --lowres-sweep-px P  sweeps wider than P px drawn at half size (default 6;
                        0 draws all at full size, sharper and slower)
   --along-pieces K     the haze along each beam worked out at K pieces of it,
-                       not every pixel (default 16; 0 every pixel)")
+                       not every pixel (default 16; 0 every pixel)
+  --strips on|off      runs of a projector's sweeps drawn as strips, without
+                       the margins between them (default off)")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))
@@ -65,6 +67,7 @@ clj -M:<platform>:sim render [options]
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
         "--lowres-sweep-px" (recur more (assoc opts :lowres-sweep-px (num)))
         "--along-pieces" (recur more (assoc opts :along-pieces (long (num))))
+        "--strips" (recur more (assoc opts :strips? (case b "on" true "off" false (fail! "--strips is on or off, not" b))))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
@@ -101,7 +104,7 @@ clj -M:<platform>:sim render [options]
         ;; size alone, and closer to the per-pixel frame where beams pass
         ;; the lens (09-performance.md, "Both approximations")
         r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16}
-                                  (select-keys opts [:lowres-sweep-px :along-pieces])))
+                                  (select-keys opts [:lowres-sweep-px :along-pieces :strips?])))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -171,7 +174,7 @@ clj -M:<platform>:sim render [options]
                   (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
                       close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
-                                                                                                   :lowres-sweep-px :along-pieces]))]
+                                                                                                   :lowres-sweep-px :along-pieces :strips?]))]
                   @done
                   (close)
                   (stop-live! l)))

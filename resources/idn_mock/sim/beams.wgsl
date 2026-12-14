@@ -974,6 +974,9 @@ fn band(a: f32, b: f32, sigma: f32) -> f32 {
 // too much of their light where they're fastest; near the projector, where
 // a strip is a few pixels across, that's all of it
 fn part(a: f32, b: f32, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
+  // Most of a strip's pixels are well inside a sweep, past the Gaussian's
+  // reach of the rest: as fs_main, as cheap
+  if (min(abs(a), abs(b)) > 4.0 * sigma && a * b > 0.0) { return 0.0; }
   let w = b - a;
   if (abs(w) <= 0.02 * sigma) { return l * band(a, b, sigma); }
   let lo = min(a, b);
