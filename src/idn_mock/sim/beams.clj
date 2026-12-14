@@ -148,7 +148,6 @@
         o (double-array position)
         bx (box-array box)
         pr (double (:r power-w)) pg (double (:g power-w)) pb (double (:b power-w))
-        step-px (double step-px)
         max-steps (long max-steps)
         da (double-array 3) db (double-array 3) dm (double-array 3) de (double-array 3)
         sa (double-array 3) sb (double-array 3)
