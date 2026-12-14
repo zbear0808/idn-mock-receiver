@@ -700,7 +700,8 @@ only at half size: 43.2 / 68.1 ms at 16, 38.9 / 63.2 at 8, 34 / 57 at 1:
 no better at 16, worse below, as the full size's steps lose the lean
 fragment. What would help is not running the other pass's instances at
 all (a compute pass sorting them into two lists for indirect draws, in
-the order they came so the sums don't change); not tried.
+the order they came so the sums don't change): done since, Pass lists
+below.
 
 ### Quality
 
@@ -775,6 +776,191 @@ Through ffmpeg (x264 veryfast, both on) on the GTX 1060 at 1080p: N = 8
   preview, the GTX 1060 would rather have half size alone at N = 8, the HD
   630 both.
 
+## Pass lists, and the runs across the cores
+
+The branch `exp/pass-lists`. Two things on the CPU's side of a frame and
+the instances' lists, both at N = 200 (805k steps, 87k instances from the
+audience, 218k from the side) where they showed.
+
+- **The runs across the cores.** `render/steps-data` merged each
+  projector's steps into runs (still beams, sweeps) on the renderer's
+  thread, before the submit: 41-43 ms on the M1, 89-94 on the Linux
+  laptop from the audience, 75-84 and 153-167 from the side. The merge is
+  now `idn-mock.sim.runs`, per projector, sharing nothing: which steps join
+  a run doesn't depend on the light the run has gathered, so the runs are
+  found first and then written, the light still adding up in doubles step
+  by step, and the buffer is `main`'s byte for byte (checked on every frame
+  of the rig, N = 32 to 200, both cameras, with a rolling shutter and with
+  `:merge? false`). `render!` makes them across the common pool and copies
+  them into one direct buffer it keeps, writing each one's projector
+  number: 9.5-12 ms on the M1 and 22-23 on Linux from the audience, 15-20
+  and 38 from the side, 4x. `film/frame-at` can make them instead in the
+  task that made each projector's steps (the film's `:runs?`; stress
+  `--runs-in-frame`), leaving the renderer 1-3 ms of copying, but that's
+  the producer's time: on Linux its `frame-at` went from 65 to 90 ms, past
+  the GPU's frame, and the video fell to 6.2-7.1 fps at 1080p against
+  6.9-8.3 with the runs in the renderer (540p: 8.7-9.8 against 11.2-11.3),
+  where a pipelined stream does them while the GPU draws the frame before.
+  On the M1 it's the same either way. So the renderer makes them.
+- **Pass lists** (`render/renderer`'s `:pass-lists?`, on by default; stress
+  `--pass-lists on|off`, `sim render` and `sim preview` too). With pieces on,
+  each of the beams' draws (in the full size `vs_pieces` and `vs_fans`, in
+  the half size `vs_pieces`) ran every instance and dropped the others'
+  after working out its outline, 2 (K + 1) vertices an instance each. A
+  compute pass first (`cs_classify`, `cs_scan`, `cs_scatter` in
+  `beams.wgsl`, 0.2 ms from the audience, 0.4 from the side) sorts the
+  instances into three lists with `in_pass`'s and `fans`' tests at full
+  size: full size, fanning sweeps (kept at full size), half size. A prefix
+  sum (a workgroup's counts packed 10 bits a list, then one workgroup over
+  the workgroups'), not atomics, so each list keeps the instances' order,
+  and with it the blending's sums; the counts go straight into the
+  indirect draws' arguments. The listed vertex shaders read
+  `steps[list[instance]]` and don't sort. Sorting on the CPU would need the
+  shader's float maths to the bit.
+- **Only with pieces.** Per pixel the lists save nothing (side, N = 200:
+  GPU 426 and 422 ms off, 424 and 429 on), and `vs_main_listed`, compiled
+  apart from `vs_main`, puts a sweep within a thousandth of a pixel of
+  `:lowres-sweep-px` in the other pass now and then (that close: 1 of 74k
+  sweeps from the audience, 7 of 202k from the side; N = 32 from the side
+  came out off `main` by 1/255 at most). In pieces the compute pass agrees with
+  `vs_pieces` to the bit: frames with the lists on are `main`'s byte for
+  byte (N = 32 and 200, both cameras, 8 and 16 pieces), and so are they
+  with them off.
+- **Per pass piece counts** (`:along-pieces-half K`, with the lists; stress
+  and `sim` `--along-pieces-half K`): the full size's count is
+  `:along-pieces`, 0 draws it per pixel.
+
+N = 200, 1920x1080, `render/frame!` and the GPU (timestamps, first pass's
+start to last's end) in ms, best of two in one batch, interleaved with
+`main` (`prof200.clj`, adapted: it times the compute pass too):
+
+| machine | camera | | `main` frame! / GPU | branch frame! / GPU |
+|---|---|---|---|---|
+| M1 | audience | half size | 236 / 186 | 194 / 180 |
+| M1 | audience | 16 pieces, lists off | 217 / 169 | 186 / 170 |
+| M1 | audience | 16 pieces | 217 / 169 | 167 / 148 |
+| M1 | audience | 16, 8 at half size | | 153 / 134 |
+| M1 | audience | 8 pieces | | 149 / 131 |
+| M1 | audience | per pixel, 16 at half size | | 158 / 150 (earlier batch, 16 pieces 145 / 138 there) |
+| M1 | side | half size | 679 / 599 | 590 / 569 |
+| M1 | side | 16 pieces, lists off | 545 / 467 | 485 / 463 |
+| M1 | side | 16 pieces | 545 / 467 | 440 / 417 |
+| M1 | side | 16, 8 at half size | | 391 / 369 |
+| M1 | side | per pixel, 16 at half size | | 373 / 352 (earlier batch, 16 pieces 327 / 319 there) |
+| GTX 1060 | audience | half size | 192 / 86 | 122 / 87 |
+| GTX 1060 | audience | 16 pieces | 193 / 87 | 124 / 87 |
+| GTX 1060 | side | half size | 404 / 231 | 288 / 233 |
+| GTX 1060 | side | 16 pieces | 369 / 202 | 255 / 201 |
+| HD 630 | audience | half size | 844 | 774 |
+| HD 630 | audience | 16 pieces | 576 | 497 |
+
+(The M1's GPU times moved by 10-15% between batches, a busy machine; within
+a batch they repeat to 3%. Mesa's timestamps on the HD 630 are wrong, so no
+GPU column there.)
+
+- **The lists pay on the M1 only**: 20 ms of 169 from the audience, 47 of
+  467 from the side, all of it the full size's pass (82 → 61 ms from the
+  audience; the half size's had little to drop, nearly every instance
+  being its own). The GTX 1060 runs the dropped vertices for free, and on
+  the HD 630 they're a few ms of its half second.
+- **The half size's count sets the time**: with the lists the full size's
+  pass is small (5k of the 87k instances, and the fanning sweeps, about 15
+  ms of it per pixel), so 16 and 8 pieces there cost the same, and 16 / 8
+  is 8 / 8's time (134 against 131 ms). It is nearly 8 / 8's quality too
+  (below): what the half size draws is most of the light.
+- **The full size per pixel, pieces at half size only** is still slower
+  (150 against 138 ms from the audience, 352 against 319 from the side),
+  as the doc found before the lists: the full size's own instances lose
+  the lean fragment, and the fanning sweeps stay per pixel either way.
+
+### Frames a second
+
+`--frames 6 --warmup 3 --parallel`, video `--pipelined`, preview without,
+best of two runs, `main` / branch, the half size alone (the renderer's
+and the preview's default) and with 16 pieces (`sim render`'s); load
+averages 2-7 on the M1, 3-6 on Linux. `frame!` in ms
+from `--modes phases`:
+
+| machine | N | camera | size | frame! half | frame! 16 | video half | video 16 | preview half | preview 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| M1 | 8 | audience | 1080p | 15.0 / 13.7 | 14.0 / 15.3 | 124 / 124 | 120 / 137 | 70 / 70 | 70 / 68 |
+| M1 | 8 | audience | 540p | 7.3 / 7.3 | 9.4 / 7.6 | 199 / 220 | 188 / 210 | 104 / 108 | 95 / 99 |
+| M1 | 64 | audience | 1080p | 70 / 62 | 69 / 55 | 16.8 / 16.7 | 16.4 / 18.9 | 13.3 / 15.6 | 13.6 / 16.8 |
+| M1 | 64 | audience | 540p | 38.5 / 28.8 | 43.0 / 29.4 | 37.0 / 35.4 | 29.0 / 36.2 | 22.0 / 27.5 | 19.5 / 27.3 |
+| M1 | 200 | audience | 1080p | 225 / 197 | 218 / 161 | 5.0 / 5.0 | 5.3 / 6.1 | 4.2 / 4.8 | 4.3 / 5.6 |
+| M1 | 200 | audience | 540p | 122 / 91 | 142 / 90 | 11.2 / 11.9 | 8.8 / 11.0 | 7.0 / 9.0 | 6.2 / 9.3 |
+| M1 | 64 | side | 1080p | 239 / 218 | 197 / 160 | 4.2 / 4.3 | 5.2 / 6.0 | 4.2 / 4.5 | 4.9 / 6.0 |
+| M1 | 64 | side | 540p | 127 / 117 | 128 / 93 | 8.1 / 7.8 | 8.5 / 10.1 | 6.9 / 7.8 | 7.2 / 9.3 |
+| M1 | 200 | side | 1080p | 694 / 590 | 536 / 428 | 1.6 / 1.5 | 1.9 / 2.2 | 1.5 / 1.6 | 1.8 / 2.2 |
+| M1 | 200 | side | 540p | 454 / 383 | 362 / 266 | 2.6 / 2.6 | 2.9 / 3.7 | 2.4 / 2.5 | 2.5 / 3.5 |
+| GTX 1060 | 8 | audience | 1080p | 24.1 / 22.3 | 23.1 / 22.4 | 78 / 77 | 68 / 78 | 48 / 53 | 48 / 49 |
+| GTX 1060 | 8 | audience | 540p | 7.1 / 6.7 | 8.5 / 9.2 | 113 / 127 | 105 / 138 | 80 / 77 | 78 / 76 |
+| GTX 1060 | 64 | audience | 1080p | 70 / 47 | 67 / 50 | 22.4 / 26.3 | 20.5 / 24.1 | 11.9 / 14.6 | 11.4 / 15.5 |
+| GTX 1060 | 64 | audience | 540p | 42.5 / 21.4 | 42.7 / 22.9 | 27.4 / 32.1 | 25.6 / 35.6 | 15.6 / 25.7 | 15.9 / 25.9 |
+| GTX 1060 | 200 | audience | 1080p | 194 / 129 | 192 / 126 | 7.1 / 8.4 | 7.0 / 9.3 | 3.5 / 4.6 | 3.6 / 4.9 |
+| GTX 1060 | 200 | audience | 540p | 131 / 66 | 124 / 62 | 9.1 / 9.7 | 9.0 / 10.2 | 5.3 / 8.0 | 5.5 / 8.2 |
+| GTX 1060 | 64 | side | 1080p | 155 / 119 | 146 / 107 | 9.9 / 10.2 | 10.8 / 11.5 | 5.0 / 5.9 | 5.2 / 6.0 |
+| GTX 1060 | 64 | side | 540p | 96 / 62 | 92 / 63 | 15.1 / 17.9 | 14.9 / 17.9 | 7.6 / 9.3 | 8.2 / 10.6 |
+| GTX 1060 | 200 | side | 1080p | 410 / 299 | 381 / 266 | 3.6 / 3.7 | 3.9 / 4.3 | 2.0 / 2.4 | 2.1 / 2.4 |
+| GTX 1060 | 200 | side | 540p | 265 / 161 | 268 / 150 | 5.1 / 6.6 | 5.3 / 7.1 | 2.7 / 3.4 | 2.8 / 3.6 |
+| HD 630 | 64 | audience | 1080p | 273 / 256 | 201 / 170 | 3.9 / 4.0 | 5.6 / 5.7 | 3.4 / 3.7 | 4.5 / 5.0 |
+| HD 630 | 64 | audience | 540p | 134 / 109 | 108 / 83 | 9.7 / 10.0 | 12.8 / 14.1 | 6.0 / 6.8 | 7.8 / 8.4 |
+| HD 630 | 200 | audience | 1080p | 844 / 760 | 572 / 515 | 1.2 / 1.2 | 1.8 / 1.9 | 1.1 / 1.2 | 1.5 / 1.8 |
+| HD 630 | 200 | audience | 540p | 396 / 338 | 303 / 223 | 3.0 / 3.0 | 4.0 / 4.5 | 2.2 / 2.5 | 2.7 / 3.5 |
+
+- **`frame!`**: at N = 64 and 200 1.1-1.6x on the M1 (more with pieces,
+  where the lists add to the packing), 1.4-2x on the GTX 1060, whose frame
+  was half packing; 1.1-1.35x on the HD 630. At N = 8 nothing: the packing was
+  a millisecond or two.
+- **The video** gains less than `frame!`: pipelined, `main`'s packing
+  already overlapped the GPU's frame before. With pieces on the M1 1.15 to
+  1.3x for big rigs (the lists); the half size
+  alone about the same as `main` on the M1, where the GPU is the limit;
+  on the GTX 1060 1.1-1.4x with pieces.
+- **The preview** (`submit-frame!`: frame-at overlaps the GPU, packing
+  doesn't) 1.1-1.65x for N = 64 and 200, most on Linux at 540p (16 to 26
+  fps at N = 64), none at N = 8.
+- On Linux at N = 200 the CPU and the GPU are now about even in the
+  video: `feed` (26 ms, serial) and `frame-at` (62-65, the scanners and
+  steps), with the packing's 22, on the same four cores, against 87 ms of
+  GPU.
+
+### Quality
+
+N = 32, 1920x1080, `--modes phases --frames 1 --warmup 2 --parallel`,
+against `main`'s PNGs with everything off (`--lowres-sweep-px 0
+--along-pieces 0`), as in Both approximations; the lists on (the default):
+
+| | audience | side |
+|---|---|---|
+| both, 16 (`main`'s, byte for byte the branch's) | 0.79 0.84 0.89; 6.36%; 1.00%; 215 | 0.26 0.27 0.23; 1.69%; 0.44%; 201 |
+| both, 8 (the same) | 1.07 1.10 1.29; 10.4%; 1.10%; 215 | 0.31 0.30 0.28; 2.02%; 0.43%; 201 |
+| 16, 8 at half size | 0.98 1.04 1.19; 9.24%; 1.06%; 215 | 0.28 0.30 0.25; 1.77%; 0.43%; 201 |
+| 16, 4 at half size | 2.05 2.31 2.88; 26.2%; 3.10%; 215 | 0.43 0.44 0.33; 2.83%; 0.45%; 201 |
+| per pixel, 16 at half size | 0.73 0.81 0.83; 6.04%; 0.99%; 215 | 0.24 0.27 0.21; 1.62%; 0.43%; 201 |
+
+Light: `render-test`'s pieces test runs its twelve cases with 16 pieces at
+full size and 8 at half too (within its 5%, 10%, 3%), and
+`the-pass-lists-draw-what-the-passes-would-test` checks the float image to
+the bit with the lists on and off: steps, sweeps, a rolling shutter, a
+sweep across the lens, three projectors, both sizes, per pixel and in
+pieces, and 70k instances (the buffers grow, the scan spans 274
+workgroups). `runs-test` checks the merge on the CPU.
+
+So the defaults: the lists on (`:pass-lists? true`), as they're free and
+the frames the same; 16 pieces in both passes for `sim render` still, 16 /
+8 being 8 / 8 by the clock and nearly by the image; the runs in the
+renderer. Off is `:pass-lists? false` (`--pass-lists off`), `main`'s
+frames byte for byte either way.
+
+Risks and what's left: a dispatch has 65535 workgroups, so past 16.7M
+instances the lists are skipped (the vertex shaders sort as before); the
+lists take 12 octets an instance of capacity more. What's left in the
+pieces' vertex work is the outline, worked out again at each of an
+instance's 2 (K + 1) vertices: the compute pass could keep it per
+instance. On Linux the CPU is the limit now: the scanners and steps in
+`frame-at`, and `feed`, serial.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
@@ -817,6 +1003,9 @@ clj -M:mac-arm:sim:stress --n 8,64 --camera side --png target/stress
 ```
 
 `--along-pieces K` works the haze out per vertex (Haze shading per vertex),
+`--along-pieces-half K` gives the half size its own count and `--pass-lists
+on|off` turns the pass lists on or off (Pass lists), `--runs-in-frame`
+makes the runs with the steps,
 `--sheets` adds the fragment estimate for one primitive a segment,
 `--empty` the fixed cost, `--no-gpu` the CPU alone; `--parallel` expands the
 projectors across cores (the WIP does it in `film/frame-at`).
