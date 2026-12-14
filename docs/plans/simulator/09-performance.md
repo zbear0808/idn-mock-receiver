@@ -1169,6 +1169,275 @@ render` where frames matter more than matching `main`; 2.25 shades as
 many fragments with a kernel a little closer to the Gaussian (sd 0.68
 sigma), and isn't better by the PNGs.
 
+## An angular gather
+
+The branch `exp/gather`: `render/renderer`'s `:method :gather` (a job's
+own `:method` overrides it; `stress --method gather`, and `sim render` and
+`sim preview` take `--method gather`). `:scatter`, the default, is
+`main`'s frame byte for byte: the gather's shaders are a module of their
+own (`beams.wgsl` and `gather.wgsl` as one source), and the scatter
+passes are untouched (stress `--png` at N = 32 from both cameras:
+identical).
+
+**The idea.** Every beam of a projector at O lies on the image on a line
+through O's own image point (the epipole), and a pixel's ray gets light
+only from the beams in one plane: the one through the camera C, O and the
+ray. Around the axis from O to C (D long) a beam's direction has an
+azimuth φ (which plane) and a polar angle θ (where in it); a ray at θ_r
+meets the beams of its plane with θ < θ_r, at s = D sin θ / sin(θ_r − θ)
+along it, and s sin α, `fs_main`'s distance term, is D sin θ, the camera's
+distance from the beam's line. So a pixel's light from one projector is
+(1 / D) Σ over θ of f(θ) Σ over φ of E g / sin θ: f is `fs_main`'s
+scattering × density × phase × transmittance where the ray meets those
+beams, g its Gaussian across (the ray is sin θ_r (φ_r − φ) / pa pixels off
+a beam's plane). The prior art is shadowed single scattering:
+Engelhardt and Dachsbacher's epipolar sampling (I3D 2010) and Chen, Baran,
+Durand and Lehtinen's 1D min-max mipmaps (I3D 2011), which walk a ray
+through an epipolar slice of a shadow map with a hierarchy over the
+slice's row. Here a projector's map of its light by direction plays the
+shadow map, a column of φ the slice, and a mask of lit bins the min-max
+hierarchy.
+
+- **The maps** (`vs_splat`, `fs_splat`, into an `rgba32float` atlas, a
+  block a projector). φ across, a power of two of columns (at most 2048)
+  over what both the image and the projector's steps span (the box of the
+  steps' directions; all round when the projector's point or its opposite
+  is in view), a column at most 2 of the pass's pixels wide where the
+  image is farthest from the epipole (`:gather-column-px`); θ down, 8 bins
+  (`:gather-bins`) over the steps' range. A sweep is a segment from its
+  start's (φ, θ) to its end's; each cell it touches gets its light by the
+  share of it the cell clips (Liang-Barsky, half-open: a projector whose
+  beams all lie in one plane through the camera puts them on a column's
+  edge, and closed cells counted them twice): rgb the joules of each laser
+  line over sin θ, alpha that times the row, for a centroid.
+- **The levels** (`gather_mip.wgsl`, one compute pass): columns summed in
+  pairs up to 256 a column (a workgroup takes 256 columns of one bin, in
+  workgroup memory), and at every level a mask a column of which bins have
+  light (`atomicOr`).
+- **The gather** (`fs_gather`, a full-screen pass at the half size). For
+  each projector: the ray's θ_r and φ_r (passed over when θ_r is under the
+  map's least θ); the bins the ray crosses inside the haze box; the level
+  whose columns are 1.67 sigma (the 0.6 px floor) or wider here (near the
+  epipole a column spans little of the image); four columns' masks; then
+  for each lit bin the four columns weighted by the Gaussian integrated
+  over each (its light spread evenly in it), and f once, at the bin's
+  centroid: the noise and its drift, the box's falloff (`density_at`), the
+  phase function at θ_r − θ, transmittance over t + s. The projector's
+  colour matrix last.
+- **Left to scatter.** The full size is `main`'s own pass (still beams,
+  steps, narrow sweeps). Wide sweeps that fan across the lens (`vs_fans`'
+  5°) or pass so near it that the beam is wider than 3 px where it passes
+  closest (the gather takes sigma at its floor) are drawn at half size as
+  `main` draws them (`vs_rest`). A rolling shutter scatters the whole
+  frame: the maps hold the whole shutter's light (slicing them by rows'
+  windows is what it would take). Bloom, the tone map and the half size's
+  bookkeeping are `main`'s. `:along-pieces` doesn't apply: the rest is per
+  pixel.
+
+### Light
+
+`render-test/gathered-sweeps-are-scattered-ones-test` against the
+per-pixel shader at full size (total within 5%, along in 8-column bins
+within 10% summed and 5% in any bin), and
+`the-physics-holds-gathered-test`, the physics tests gathered. Totals, %
+of the per-pixel frame:
+
+| | half size (`main`) | gather |
+|---|---|---|
+| a sweep, even haze | -0.02 | -0.01 |
+| a sweep, lumpy haze | -0.01 | -0.01 |
+| a sweep, forward scattering | -0.02 | +0.58 |
+| a wide sweep, forward scattering | -0.42 | +0.46 |
+| a sweep edge on | 0.00 | +0.47 |
+| sweeping past the lens (0.6 m) | +24 | -4.3 |
+| edge on past the lens, % of its steps | +416 | -0.4 |
+
+The last is a scatter bug found on the way: a sweep edge on (all its
+beams in one plane through the camera) has the same e at every pixel of
+its line, and `fs_main` puts a spike where its beams start, seen end on:
+at full size 38% more light than its own steps (`:merge? false`), at half
+size 4x. The gather has no such case: its light is the steps'.
+
+Each projector of the N = 32 rig alone (frame 2), total light: against
+`main`'s frame, -1.2 to +3.3% from the audience, -1.2 to +0.1% from the
+side; against the full-size per-pixel frame (`--lowres-sweep-px 0`),
+-0.9 to +3.2% and -0.9 to +0.8% (`main`'s half size: -1.2 to +3.3%, -0.1
+to +1.3%). The +2 to +3% against the per-pixel frame are sweeps near the
+lens, at half size in both; the gather's own worst is a cone from a side
+tower, +2.1% (`main` -1.2%).
+
+Bins of θ: the gather pass at N = 200, 1080p, audience / side (ms), and
+the N = 32 frame against 32 bins':
+
+| bins | gather pass | the frame against 32 bins' |
+|---|---|---|
+| 32 | 88 / 62 | |
+| 16 | 77 / 52 | the same to 1/255 |
+| 8 | 69 / 44 | mean 0.02/255, at most 4/255 |
+| 4 | 66 / 41 | mean 0.03, at most 8 |
+| 2 | 63 / - | mean 0.06, 0.1% of pixels over 4/255 |
+
+The centroid puts a bin's light where it is, and along a ray the haze
+changes slowly next to that, so 8 it is.
+
+### Where the time goes
+
+N = 200, 1080p (the gather at 960x540), M1. 200 projectors tested a
+pixel; 85 with θ_r past their map's least; 31.6 reaching it (a lit column
+among the four): 16.4M projector-pixel pairs (the estimate was 36M), 3.8
+lit bins each, 62M bins against the half pass's 219M fragments. From the
+side 19.5 reach a pixel, 10.1M pairs, 2.65 bins each, 27M bins against
+559M fragments. GPU, ms (Apple's pass timestamps overlap; ends one after
+another, best of a few in a busy session):
+
+| | full size | half size (or splat + levels + gather) | bloom, tone map | all |
+|---|---|---|---|---|
+| audience, scatter | 24 | 109-135 | 5-7 | 140-166 |
+| audience, gather | 27 | 1 + 3-5 + 70-90 | 5 | 105-125 |
+| side, scatter | 72-83 | 324-420 | 4 | 400-510 |
+| side, gather | 88-105 | 1.5 + 1-7 + 42-83 | 4 | 140-200 |
+
+Of the gather pass from the audience: the wide sweeps left to scatter,
+12; the loop to the θ test, 10; the level and the masks, 15 (two integer
+modulos a column were another 15 before they became masks; reading the
+map's fields as needed rather than the whole struct another 10); the
+weights, 6; the bins, 25-45, of which f 8-19 and the rest texel loads,
+four `rgba32float` columns a bin. The CPU's maps (a pass over every step
+for the box of its directions, and 128 rays round the image's edge a
+projector) are 5.5 ms at N = 200, across the cores.
+
+### Frames a second
+
+`--frames 6 --warmup 3 --parallel`, `frame!` from `--modes phases`, fps
+from `--modes video --pipelined` and `--modes preview`, `main` (`db415e8`,
+the main checkout) and the gather interleaved, one run a lock, best of
+two. M1, `main` / gather:
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 14.7 / 19.6 | 101 / 63 | 89 / 88 |
+| 8 | audience | 540p | 7.0 / 7.4 | 107 / 106 | 147 / 134 |
+| 64 | audience | 1080p | 70.6 / 57.6 | 17.4 / 21.8 | 13.4 / 16.0 |
+| 64 | audience | 540p | 37.6 / 31.8 | 36 / 48 | 24.5 / 26.5 |
+| 200 | audience | 1080p | 223 / 163 | 5.0 / 7.7 | 4.2 / 5.5 |
+| 200 | audience | 540p | 124 / 96 | 11.1 / 14.8 | 7.5 / 8.8 |
+| 8 | side | 1080p | 39.2 / 20.4 | 27 / 69 | 26 / 53 |
+| 8 | side | 540p | 25.4 / 16.4 | 45 / 90 | 39 / 60 |
+| 64 | side | 1080p | 239 / 87 | 4.3 / 15.3 | 4.1 / 10.1 |
+| 64 | side | 540p | 134 / 83 | 8.3 / 16.9 | 7.0 / 10.8 |
+| 200 | side | 1080p | 620 / 260 | 1.5 / 5.2 | 1.5 / 3.5 |
+| 200 | side | 540p | 413 / 253 | 2.9 / 5.2 | 2.4 / 3.8 |
+
+N = 8 from the audience at 1080p is the JIT: with 40 frames of warm-up
+`frame!` is 11.5 / 13.5 ms and the video 124 / 149 fps. GTX 1060 (Linux,
+Vulkan):
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 17.6 / 31.2 | 53 / 30 | 64 / 54 |
+| 8 | audience | 540p | 6.7 / 8.6 | 79 / 89 | 114 / 105 |
+| 64 | audience | 1080p | 69.5 / 66.7 | 17.1 / 16.5 | 12.3 / 12.9 |
+| 64 | audience | 540p | 41.6 / 41.0 | 24.9 / 23.7 | 17.4 / 17.4 |
+| 200 | audience | 1080p | 187 / 181 | 7.2 / 7.4 | 3.8 / 4.2 |
+| 200 | audience | 540p | 122 / 116 | 8.5 / 8.1 | 5.6 / 5.9 |
+| 8 | side | 1080p | 34.0 / 25.0 | 39 / 40 | 29 / 37 |
+| 8 | side | 540p | 26.5 / 16.2 | 53 / 58 | 42 / 46 |
+| 64 | side | 1080p | 162 / 95 | 9.3 / 10.9 | 5.0 / 7.9 |
+| 64 | side | 540p | 97 / 86 | 15.2 / 14.4 | 7.8 / 8.7 |
+| 200 | side | 1080p | 419 / 266 | 3.5 / 4.5 | 2.0 / 2.7 |
+| 200 | side | 540p | 269 / 220 | 5.2 / 5.2 | 2.7 / 3.2 |
+
+HD 630 (Mesa):
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 45.5 / 56.2 | 31 / 24 | 26 / 28 |
+| 8 | audience | 540p | 16.7 / 18.0 | 68 / 78 | 51 / 56 |
+| 64 | audience | 1080p | 279 / 198 | 3.7 / 5.8 | 3.4 / 4.7 |
+| 64 | audience | 540p | 125 / 95 | 9.6 / 15.5 | 6.1 / 9.0 |
+| 200 | audience | 1080p | 822 / 584 | 1.2 / 1.9 | 1.1 / 1.6 |
+| 200 | audience | 540p | 383 / 280 | 3.0 / 4.8 | 2.2 / 3.0 |
+| 8 | side | 1080p | 161 / 53 | 6.8 / 22.6 | - / 15.7 |
+| 8 | side | 540p | 85 / 48 | 13.8 / 30.6 | - / 17.4 |
+| 64 | side | 1080p | 759 / 287 | 1.2 / 4.2 | - / 3.0 |
+| 64 | side | 540p | 403 / 231 | 2.5 / 5.3 | - / 3.7 |
+| 200 | side | 1080p | 2072 / 776 | lost / 1.5 | - / 1.1 |
+| 200 | side | 540p | 1081 / 620 | - / 1.9 | - / 1.4 |
+
+("lost": `main`'s video at N = 200 from the side lost the device, in both
+runs, its frames being 2 s on the GPU (Mesa ends a batch that hangs); the
+process aborted, so the previews after it weren't run. The gather's frame
+there is 0.8 s.)
+
+- **The M1**: 1.2-1.4x `frame!` from the audience for N = 64 and 200, 2.4
+  to 2.8x from the side at 1080p (1.6x at 540p, where the full size's
+  pass and the CPU are more of it); video 1.25-1.5x from the audience,
+  1.8-3.6x from the side. The side camera is now within 1.6x of the
+  audience (it was 2.8x).
+- **The GTX 1060**: from the audience nothing either way, though its GPU
+  gains: `prof200` at N = 200 has the half pass's 70 ms become the
+  gather's 43 (the map wait 92 to 65 ms), but packing is 89 ms before the
+  GPU starts either way; from the side 1.1-1.7x `frame!`, less in fps.
+- **The HD 630**, shading-bound: 1.3-1.4x from the audience for N = 64 and
+  200, 2.6-3x from the side at 1080p and 1.7-1.8x at 540p, and a frame
+  Mesa doesn't kill.
+- N = 8 from the audience is a wash or a little slower: two more passes,
+  the maps and the whole half size gathered for a few beams.
+
+### Quality
+
+N = 32, 1920x1080, `--modes phases --frames 1 --warmup 2 --parallel`,
+against `main`'s PNGs (and, for scale, `main`'s and the gather's against
+`main` at `--lowres-sweep-px 0`, the per-pixel frame):
+
+| | audience | side |
+|---|---|---|
+| gather against `main` | 0.24 0.32 0.26; 2.18%; 0.22%; 214 | 0.12 0.13 0.10; 0.83%; 0.09%; 201 |
+| `main` against per pixel | 0.87 0.86 0.95; 7.40%; 1.45%; 215 | 0.22 0.25 0.19; 1.58%; 0.43%; 203 |
+| gather against per pixel | 1.03 1.08 1.14; 8.95%; 1.91%; 215 | 0.30 0.34 0.25; 2.18%; 0.60%; 200 |
+
+(mean absolute difference per channel /255; pixels over 4/255 and 16/255;
+the most.) The worst 128 px square from the audience is a sheet's edge
+where its sweep turns back, softer in the gather. What the gather adds to
+the half size's softness: a column's light is spread evenly over it, so
+an edge along φ (a beam, seen as a line through the epipole) moves by up
+to half a column, and where the level changes (a doubling of the distance
+from the epipole) so does that, a faint staircase along such edges near
+a projector's point. The light is right; its place across is good to a
+column (1.67 to 3.3 sigma).
+
+### Left, and the risks
+
+- **Default: `:scatter`.** The gather is the better frame rate on the M1
+  for N >= 64 from either camera and from the side at any N, and on the
+  HD 630; from the audience on the GTX 1060 it's equal, at N = 8 a little
+  slower; the frames differ from `main`'s by a third (audience) to a half
+  (side) of what the half size did. A prototype, so an option: `--method gather` for big rigs
+  and side views.
+- **The rolling shutter** scatters. Maps by rows' windows (the steps'
+  `row-cell`) would gather it, a block per window.
+- **The beam's width** is its floor's: a beam wider than 3 px where it
+  passes the lens is left to scatter. A bin's sigma at its centroid, and
+  the level from it, would take that over, at a level a bin.
+- **Pixels × projectors**: 200 tested a pixel for 31 that reach it; a
+  list of projectors a tile (a compute pass over the maps' bounds) would
+  take most of the 25 ms that the θ test and the masks cost.
+- **Texel loads**: four `rgba32float` columns a bin; `rgba16float` levels
+  (scaled: joules over sin θ are under f16's normal range) would halve
+  them; blending two levels, which would take away the staircase, would
+  double them.
+- **The full size** is `main`'s pass, a third of the frame from the side
+  at N = 200 (88-105 ms); its narrow sweeps could be gathered too, at full
+  size, 4x the pixels.
+- **Memory**: the atlas and its levels are 8192 wide, 8 rows a shelf: 2 x
+  20 MB at N = 200; the masks 1.2 MB.
+- **Edge cases tested**: a sweep edge on (its beams on a column's edge), a
+  projector in view (the epipole: its pixel's ray passes through the
+  projector, where (point - O) / t is nothing over nothing, so the phase
+  angle comes from θ_r - θ), a projector whose beams surround the axis to
+  the camera (φ all round, the seam drawn twice), a sweep passing the
+  lens, from behind the camera.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an

@@ -475,3 +475,115 @@
                #'a-sweep-is-its-steps-test #'wide-sweeps-at-half-size-test]]
       (t))
     (#'the-physics-holds-in-pieces-test)))
+
+;; The angular gather
+
+(deftest gathered-sweeps-are-scattered-ones-test
+  ;; :method :gather draws the wide sweeps from each projector's angular map
+  ;; a pixel at a time (gather.wgsl) instead of shading their outlines: the
+  ;; same light as the per-pixel shader at full size, all of it and along
+  ;; the beam, to a few percent. A sweep edge on past the lens is against its
+  ;; steps: fs_main's sweep puts a spike where the beam starts seen end on
+  ;; (38% more light than its steps), which the gather doesn't
+  (let [gather (render/renderer {:width w :height h :method :gather})
+        full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        past-the-lens (fn [s] (-> s (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0})))
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    (try
+      (doseq [[what s smp against] [["a sweep in even haze" base [sweep]]
+                                    ["a sweep in lumpy haze" lumpy [sweep]]
+                                    ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
+                                    ["a wide sweep, forward scattering" forward [(samples -0.5 0.5 -0.3 9)]]
+                                    ["a sweep edge on" lumpy [(samples -0.2 0.2 0 2)]]
+                                    ["sweeping past the lens" (past-the-lens forward) [(samples -0.02 0.02 0 5)]]
+                                    ["edge on, past the lens" (past-the-lens base) [(samples -0.02 0.02 0 5)] :steps]]]
+        (testing what
+          (let [reference (binding [*r* full] (render s smp {:merge? (not= against :steps)}))
+                t (total reference)
+                gathered (binding [*r* gather] (render s smp))
+                off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile gathered))]
+            (is (pos? t))
+            (is (not (same? gathered (render s smp))) "it was gathered")
+            (is (< (Math/abs (- 1.0 (/ (total gathered) t))) 0.05) (str "all of it: " (total gathered) " against " t))
+            (is (< (reduce + off) (* 0.1 t)) "along it")
+            (is (< (apply max off) (* 0.05 t)) "and no stretch of it much off"))))
+      (testing "a rolling shutter isn't gathered: the frame is scatter's"
+        (let [smp [(samples -0.1 0.1 -0.1 5)] extra {:rolling-s (/ shutter-ns 1e9)}]
+          (is (same? (binding [*r* gather] (render lumpy smp extra)) (render lumpy smp extra)))))
+      (finally (render/close! gather) (render/close! full)))))
+
+(deftest the-physics-holds-gathered-test
+  ;; The physics tests with the wide sweeps gathered (a fan's, a sweep's
+  ;; against its steps, drawn as ever)
+  (let [r (render/renderer {:width w :height h :method :gather})]
+    (try
+      (binding [*r* r]
+        (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+                   #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'forward-scattering-test #'drifting-haze-test
+                   #'laser-colours-test #'bloom-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+                   #'a-sweep-is-its-steps-test]]
+          (t)))
+      (finally (render/close! r)))))
+
+;; All of them together
+
+(deftest the-gather-with-the-others-test
+  ;; :method :gather with the pieces, the lists and the compact kernel
+  ;; (render/renderer): the full size drawn as scattered, what the gather
+  ;; leaves at half size per pixel, the compact kernel on all that's
+  ;; scattered. Against the per-pixel shader at full size with the same
+  ;; kernel, the gather's own tolerances (gathered-sweeps-are-scattered-
+  ;; ones-test); the lists change nothing, to the bit; a sweep fanning across
+  ;; the lens is drawn once, at full size, as scattered in pieces; with no
+  ;; half size the pieces don't apply; a rolling shutter is scattered, with
+  ;; the rest as asked
+  (let [gather (render/renderer {:width w :height h :method :gather})
+        gather-full (render/renderer {:width w :height h :method :gather :lowres-sweep-px 0})
+        full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        from-behind (-> forward (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
+        three (update forward :projectors (fn [[p]] [p (assoc p :position [-30 6 -5]) (assoc p :position [30 1 -3] :rotation {:pan -90})]))
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
+        combos [["16 pieces" {:along-pieces 16}]
+                ["the compact kernel" {:support-sigmas support}]
+                ["16 pieces, the compact kernel" {:along-pieces 16 :support-sigmas support}]]]
+    (try
+      (doseq [[what s smp] [["a sweep in lumpy haze" lumpy [sweep]]
+                            ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
+                            ["a wide sweep, forward scattering" forward [(samples -0.5 0.5 -0.3 9)]]
+                            ["three projectors" three [sweep (samples -0.1 0.1 -0.1 5) (samples 0 0 0.05 2)]]]
+              [combo extra] combos]
+        (testing (str what ", " combo)
+          (let [reference (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
+                t (total reference)
+                listed (binding [*r* gather] (render s smp (assoc extra :pass-lists? true)))
+                unlisted (binding [*r* gather] (render s smp (assoc extra :pass-lists? false)))
+                off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile listed))]
+            (is (pos? t))
+            (is (same? listed unlisted) "the lists change nothing")
+            (is (not (same? listed (render s smp extra))) "it was gathered")
+            (is (< (Math/abs (- 1.0 (/ (total listed) t))) 0.05) (str "all of it: " (total listed) " against " t))
+            (is (< (reduce + off) (* 0.1 t)) "along it")
+            (is (< (apply max off) (* 0.05 t)) "and no stretch of it much off"))))
+      (doseq [[combo extra] combos]
+        (when (:along-pieces extra)
+          (testing (str "sweeping across the lens, " combo ": once, at full size in pieces, as scattered")
+            (let [smp [(samples -0.02 0.02 0.01 5)]
+                  scattered (render from-behind smp extra)]
+              (is (pos? (total scattered)))
+              (is (same? scattered (binding [*r* gather] (render from-behind smp extra)))))))
+        (testing (str "no half size, " combo ": the pieces don't apply")
+          (let [smp [(samples -0.1 0.1 -0.1 5)]]
+            (is (same? (binding [*r* gather-full] (render forward smp (assoc extra :along-pieces 0)))
+                       (binding [*r* gather-full] (render forward smp extra))))))
+        (testing (str "a rolling shutter, " combo ": scattered")
+          (let [smp [(samples -0.1 0.1 -0.1 5)] job (assoc extra :rolling-s (/ shutter-ns 1e9))]
+            (is (same? (binding [*r* gather] (render lumpy smp job)) (render lumpy smp job))))))
+      (finally (render/close! gather) (render/close! gather-full) (render/close! full)))))

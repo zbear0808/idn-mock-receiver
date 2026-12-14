@@ -14,7 +14,7 @@
   "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
                                 [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
                                 [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
-                                [--pass-lists on|off] [--support-sigmas K]
+                                [--pass-lists on|off] [--support-sigmas K] [--method M]
 
   Starts the units the scene names (on --host, default 0.0.0.0), and shows
   what they're sent, live, in the scene. Saving the scene file updates it.
@@ -22,9 +22,9 @@
   O: the overlay, P: copy the camera. --max-fps (default 60) caps the
   render; 0 renders as fast as it can, and the status line shows the
   headroom. --lowres-sweep-px, --along-pieces, --along-pieces-half,
-  --pass-lists and --support-sigmas as for render, but no pieces by
-  default: at the preview's size (half the camera's) they cost more than
-  the half size leaves them to save.
+  --pass-lists, --support-sigmas and --method as for render, but no
+  pieces by default: at the preview's size (half the camera's) they cost
+  more than the half size leaves them to save.
 
 clj -M:<platform>:sim render [options]
 
@@ -49,7 +49,12 @@ clj -M:<platform>:sim render [options]
                        (default on: they apply with pieces, the frames the same)
   --support-sigmas K   beams drawn with a compact kernel K sigmas wide (1.9 to
                        2.7), crisper, fewer pixels shaded (default 0: the
-                       Gaussian)")
+                       Gaussian)
+  --method M           scatter (default) or gather: the wide sweeps gathered
+                       a pixel at a time from each projector's map of its
+                       light, twice the frames from the side of a big rig;
+                       the full size as scattered, what the gather leaves
+                       at half size per pixel")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))
@@ -76,6 +81,7 @@ clj -M:<platform>:sim render [options]
         "--along-pieces-half" (recur more (assoc opts :along-pieces-half (long (num))))
         "--pass-lists" (recur more (assoc opts :pass-lists? (case b "on" true "off" false (fail! "--pass-lists is on or off, not" b))))
         "--support-sigmas" (recur more (assoc opts :support-sigmas (num)))
+        "--method" (recur more (assoc opts :method (or (#{:scatter :gather} (keyword b)) (fail! "--method is scatter or gather, not" b))))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
@@ -113,7 +119,7 @@ clj -M:<platform>:sim render [options]
         ;; the lens (09-performance.md, "Both approximations")
         r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16}
                                   (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                     :support-sigmas])))
+                                                     :support-sigmas :method])))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -184,7 +190,7 @@ clj -M:<platform>:sim render [options]
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
                       close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
                                                                                                    :lowres-sweep-px :along-pieces
-                                                                                                   :along-pieces-half :pass-lists? :support-sigmas]))]
+                                                                                                   :along-pieces-half :pass-lists? :support-sigmas :method]))]
                   @done
                   (close)
                   (stop-live! l)))

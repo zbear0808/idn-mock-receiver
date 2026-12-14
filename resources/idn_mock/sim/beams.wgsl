@@ -37,6 +37,7 @@ struct Frame {
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
   shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: a wide sweep's width
                       // (this pass's pixels); w: 0 draws all, 1 only wide sweeps, -1 all but them
+                      // (2: wide, as 1, but the gather's vs_rest leaves the fanning ones out)
   kernel: vec4f,      // the compact kernel (COMPACT, bump): x: its support K, sigmas; y: sigma's
                       // floor (this pass's pixels); z: 1 / its integral; w: endcap's beta
 }

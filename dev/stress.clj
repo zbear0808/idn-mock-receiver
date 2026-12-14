@@ -10,6 +10,7 @@
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
                                [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
                                [--pass-lists on|off] [--runs-in-frame] [--support-sigmas K]
+                               [--method scatter|gather]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -34,7 +35,9 @@
    --runs-in-frame makes the steps' runs with the steps, on the producer's
    side (film/frame-at's :runs?), not in the renderer. --support-sigmas K
    draws beams with the compact kernel of support K sigmas
-   (render/renderer's).
+   (render/renderer's). --method gather gathers the wide sweeps a pixel
+   at a time from each projector's angular map instead (render/renderer's
+   :method; 09-performance.md, An angular gather).
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
    --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
@@ -602,6 +605,7 @@
       "--along-pieces-half" (do (swap! renderer-opts assoc :along-pieces-half (parse-long b)) (recur more o))
       "--pass-lists" (do (swap! renderer-opts assoc :pass-lists? (not= "off" b)) (recur more o))
       "--support-sigmas" (do (swap! renderer-opts assoc :support-sigmas (parse-double b)) (recur more o))
+      "--method" (do (swap! renderer-opts assoc :method (keyword b)) (recur more o))
       "--count" (do (swap! renderer-opts assoc :count-fragments? true) (recur (rest all) o))
       (throw (ex-info (str "Unknown option " a) {})))))
 

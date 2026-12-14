@@ -38,7 +38,7 @@
             WGPURequestAdapterCallback WGPURequestAdapterOptions
             WGPURequestAdapterStatus WGPURequestDeviceCallback WGPURequestDeviceStatus
             WGPUSType WGPUShaderModule WGPUShaderModuleDescriptor WGPUShaderSourceWGSL
-            WGPUShaderStage WGPUStoreOp WGPUSupportedFeatures WGPUTexelCopyBufferInfo
+            WGPUShaderStage WGPUStorageTextureAccess WGPUStoreOp WGPUSupportedFeatures WGPUTexelCopyBufferInfo
             WGPUTexelCopyTextureInfo WGPUTexture WGPUTextureAspect
             WGPUTextureDescriptor WGPUTextureDimension WGPUTextureFormat
             WGPUTextureSampleType WGPUTextureUsage WGPUTextureView
@@ -413,9 +413,10 @@
   "`entries`: [{:binding 0 :visibility #{:vertex} :buffer :read-only-storage}
   {:binding 1 :visibility #{:fragment} :texture :unfilterable-float}
   {:binding 2 :visibility #{:fragment} :texture :float :dimension :3d}
-  {:binding 3 :visibility #{:fragment} :sampler :filtering}]."
+  {:binding 3 :visibility #{:fragment} :sampler :filtering}
+  {:binding 4 :visibility #{:compute} :storage-texture :rgba32float}] (write-only)."
   ^WGPUBindGroupLayout [{:keys [^WGPUDevice device] :as ctx} label entries]
-  (let [es (for [{:keys [binding visibility buffer texture sampler dimension]} entries]
+  (let [es (for [{:keys [binding visibility buffer texture sampler dimension storage-texture]} entries]
              (let [e (WGPUBindGroupLayoutEntry.)]
                (.setBinding e (int binding))
                (.setVisibility e ^WGPUShaderStage (flags WGPUShaderStage/None stages visibility))
@@ -427,6 +428,11 @@
                    (.setSampleType ^WGPUTextureSampleType (sample-types texture))
                    (.setViewDimension (if (= :3d dimension) WGPUTextureViewDimension/_3D WGPUTextureViewDimension/_2D))
                    (.setMultisampled 0)))
+               (when storage-texture
+                 (doto (.getStorageTexture e)
+                   (.setAccess WGPUStorageTextureAccess/WriteOnly)
+                   (.setFormat (format-of storage-texture))
+                   (.setViewDimension WGPUTextureViewDimension/_2D)))
                (when sampler
                  (doto (.getSampler e)
                    (.setType (case sampler
