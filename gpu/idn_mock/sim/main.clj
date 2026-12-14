@@ -57,9 +57,10 @@ clj -M:<platform>:sim render [options]
                        the full size as scattered, what the gather leaves
                        at half size per pixel
   --strips on|off      runs of a projector's sweeps drawn as strips, without
-                       the margins between them (default on: 1.3 to 4 times
-                       the frames for big rigs; off can be quicker for a few
-                       projectors on a fast GPU with a slow CPU)")
+                       the margins between them (default on: 1.6 to 4 times
+                       the frames for big rigs; a fast GPU with a slow CPU
+                       gains less, and may do better with --method gather
+                       --support-sigmas 2, which turns strips off)")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))

@@ -1634,6 +1634,236 @@ the one a pixel is in (haze, phase function), so a sheet nearly edge on
 can be a percent or two off; a strip's sweeps are all at one size, so one
 that's narrow at both ends goes to half size with the rest.
 
+## All together
+
+The branch `exp/all-perf`: `exp/pass-lists`, with `exp/tight-outlines`,
+`exp/gather` and `exp/sheets` merged into it in that order (merge commits
+`7084945`, `7c7f99c`, `aa0262d`). Every option off draws `main`'s frames
+byte for byte, each option alone its own branch's, and they combine as
+below (`render/renderer`'s docstring has the rules).
+
+- **Pass lists and the compact kernel.** The compact kernel's module
+  (`COMPACT` true) now makes all of `beams.wgsl`'s pipelines, the listed
+  ones and the lists' compute passes too, so its lists sort as its own
+  vertex shaders do; `vs_main_listed` widens its outline as `vs_main`
+  does (`exp/tight-outlines` had changed `vs_main` alone). `cs_classify`'s
+  tests use only the lines' ends, which the kernel doesn't change: with
+  16 pieces the compact kernel listed is the compact kernel unlisted to
+  the bit (`the-pass-lists-draw-what-the-passes-would-test` runs with both
+  kernels; the N = 32 PNGs too).
+- **The gather with the rest.** `render!` is one function for both
+  methods. Gathered, the full size is drawn as scattered: in pieces and
+  listed as asked, the fanning sweeps with it when in pieces, either
+  kernel. At half size what the gather leaves (fanning, near the lens) is
+  per pixel (`vs_rest`), so `:along-pieces-half` doesn't apply; when the
+  fanning sweeps are at full size, the half size's Frame has mode 2 and
+  `vs_rest` leaves them out. With no half size all that isn't gathered is
+  per pixel, so neither pieces nor lists apply there. The compact kernel
+  applies to all that's scattered (the gather's module is built per
+  kernel); the gathered sweeps keep the gather's weighting across, the
+  Gaussian at its 0.6 px floor over columns 1.67 sigmas or wider, which
+  would blur the kernel's shape away anyway. A rolling shutter scatters,
+  with the rest as asked. The gather's bindings in group 1 share numbers
+  with the lists' in one module; naga takes it, as each entry point uses
+  one set.
+- **Strips with the rest.** `strip-runs` is now `strip-join`, one
+  projector's, run in `projector-runs`' task right after that projector's
+  runs (`runs/runs` gives each run's step count, `:counts`): the joins go
+  across the cores with the runs, not as a pass after them, and the
+  strips' own pool is gone. The output is `exp/sheets`' to the bit (its
+  chunks were whole projectors already): N = 32 PNGs identical, both
+  cameras, with and without 16 pieces, and with `--runs-in-frame`. Strips
+  get their own pass lists when the steps' are made (`cs_classify` with
+  flag 4 reads `strips` and `vs_strips`' test, a strip whole in one list;
+  `vs_strips_listed`), the same frames as unlisted. With the compact kernel
+  there are no strips (their closed form across is the Gaussian's; the
+  sweeps are drawn as they are, `strips-and-the-compact-kernel-test`).
+  Gathered, strips come first: they're drawn as scattered in their pass,
+  and the gather has the steps they leave.
+
+What applies with what:
+
+| | pass lists | compact kernel | gather | strips |
+|---|---|---|---|---|
+| 16 pieces | yes (their point) | yes | full size only | strips per pixel, the rest in pieces |
+| pass lists | | its own | full size only | their own lists |
+| compact kernel | | | the scattered part | no strips |
+| gather | | | | strips first, gather the rest |
+
+### Correctness
+
+Byte for byte (`pngdiff.clj`, N = 32, 1920x1080, both cameras, max 0):
+everything off and `--along-pieces 16`, lists on and off, against `main`;
+`--support-sigmas 2` with and without 16 pieces (and with `--strips`)
+against `exp/tight-outlines`; `--method gather` against `exp/gather`;
+`--strips`, with 16 pieces (lists on and off) and with `--runs-in-frame`,
+against `exp/sheets`; the combinations listed against unlisted (gather,
+K = 2, 16 pieces; strips, gather, 16 pieces).
+
+The combinations against `main` (mean absolute difference per channel
+/255; pixels over 4/255 and 16/255; the most; light B / A):
+
+| | audience | side |
+|---|---|---|
+| 16 pieces (`main`'s `sim render`) | 0.47 0.42 0.57; 3.21%; 0.48%; 134; 0.996 | 0.07 0.06 0.07; 0.18%; 0.005%; 59; 1.002 |
+| strips | 0.04 0.06 0.05; 0.05%; 0.002%; 53; 1.001 | 0.01 0.02 0.02; 0.08%; 0.005%; 42; 1.001 |
+| strips, 16 pieces, against `main`'s 16 | 0.12 0.18 0.18; 0.45%; 0.005%; 73; 1.000 | 0.04 0.05 0.05; 0.15%; 0.009%; 43; 1.001 |
+| K = 2, 16 pieces | 1.91 1.46 2.21; 17.5%; 4.35%; 197; 1.001 | 0.40 0.17 0.43; 3.49%; 0.54%; 200; 0.993 |
+| gather | 0.24 0.32 0.26; 2.18%; 0.22%; 214; 1.002 | 0.12 0.13 0.10; 0.83%; 0.09%; 201; 1.000 |
+| gather, 16 pieces | 0.56 0.53 0.61; 4.80%; 0.70%; 214; 0.996 | 0.14 0.14 0.12; 0.91%; 0.09%; 201; 1.001 |
+| gather, K = 2 | 1.73 1.34 1.98; 16.0%; 3.83%; 214; 1.005 | 0.43 0.20 0.45; 3.74%; 0.59%; 202; 0.992 |
+| gather, K = 2, 16 pieces | 1.92 1.46 2.18; 17.7%; 4.49%; 214; 1.000 | 0.43 0.20 0.45; 3.80%; 0.60%; 202; 0.993 |
+| strips, gather | 0.15 0.21 0.17; 1.17%; 0.06%; 115; 1.002 | 0.05 0.05 0.04; 0.30%; 0.02%; 91; 1.001 |
+| strips, gather, 16 pieces | 0.47 0.43 0.53; 3.82%; 0.54%; 135; 0.996 | 0.08 0.06 0.07; 0.39%; 0.03%; 91; 1.003 |
+
+The differences add up about as each option's own do, and the light stays
+within 0.8% of `main`'s. Against the per-pixel frame (`--lowres-sweep-px
+0`), where `main` is 7.40% / 1.45% over 4 / 16 from the audience: strips
+with 16 pieces 5.98% / 0.99%, the gather with K = 2 and 16 pieces 19.8% /
+5.24%.
+
+`render-test`: `the-pass-lists-draw-what-the-passes-would-test` with both
+kernels and with strips; `the-gather-with-the-others-test` (the gather
+with 16 pieces, K = 2, both, strips, strips and 16 pieces: against the
+per-pixel shader with the same kernel within the gather's own 5 / 10 / 5%,
+lists on and off to the bit, a sweep fanning across the lens drawn once,
+at full size, as scattered in pieces; no half size: pieces don't apply; a
+rolling shutter scattered with the rest as asked);
+`strips-and-the-compact-kernel-test`; and every branch's own.
+
+### Frames a second
+
+`--frames 6 --warmup 3 --parallel` (video `--pipelined`), one stress run
+(N, camera, both sizes, all three modes) a lock, the six in turn, two
+rounds, best of two. Columns, left to right: `main`; `main` with 16 pieces
+(its `sim render`); this branch with the renderer's defaults (lists on, no
+pieces, no strips); strips and 16 pieces (`sim render` here); strips
+(`sim preview` here); 16 pieces, K = 2 and the gather. The preview's
+columns leave out `main`'s 16 pieces.
+
+M1:
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 15.1 / 13.8 / 17.7 / 18.8 / 17.5 / 18.5 | 140 / 136 / 139 / 113 / 124 / 149 | 64.2 / 69.3 / 70.5 / 73.1 / 77.2 |
+| 8 | audience | 540p | 7.51 / 8.79 / 7.04 / 9.01 / 8.08 / 6.56 | 203 / 204 / 214 / 188 / 202 / 233 | 105 / 117 / 121 / 123 / 114 |
+| 64 | audience | 1080p | 69.0 / 67.3 / 61.0 / 49.5 / 50.8 / 48.9 | 18.1 / 17.5 / 18.1 / 27.5 / 29.8 / 24.4 | 14.3 / 16.2 / 20.6 / 22.1 / 19.8 |
+| 64 | audience | 540p | 36.1 / 43.5 / 28.1 / 20.7 / 19.2 / 21.4 | 39.7 / 30.1 / 39.1 / 60.6 / 57.9 / 62.2 | 22.9 / 28.4 / 34.7 / 37.7 / 35.6 |
+| 200 | audience | 1080p | 201 / 204 / 166 / 117 / 118 / 131 | 5.89 / 5.84 / 5.94 / 9.62 / 10.5 / 8.41 | 4.56 / 5.49 / 7.66 / 7.88 / 6.87 |
+| 200 | audience | 540p | 119 / 138 / 85.3 / 68.2 / 62.7 / 63.9 | 12.2 / 9.67 / 12.8 / 20.3 / 21.8 / 19.7 | 7.31 / 9.53 / 13.1 / 13.0 / 12.2 |
+| 8 | side | 1080p | 34.9 / 32.2 / 33.0 / 34.4 / 33.0 / 17.0 | 29.6 / 33.1 / 30.0 / 92.0 / 87.1 / 116 | 27.8 / 28.8 / 48.4 / 49.9 / 62.0 |
+| 8 | side | 540p | 24.7 / 27.1 / 22.7 / 22.5 / 23.3 / 14.6 | 44.2 / 39.7 / 48.3 / 128 / 112 / 142 | 36.8 / 40.3 / 59.6 / 57.8 / 63.8 |
+| 64 | side | 1080p | 179 / 164 / 160 / 64.8 / 68.5 / 57.8 | 5.79 / 6.42 / 5.77 / 21.5 / 19.4 / 22.8 | 5.36 / 5.89 / 15.2 / 14.6 / 15.9 |
+| 64 | side | 540p | 104 / 120 / 97.0 / 37.1 / 39.6 / 43.2 | 10.2 / 8.95 / 10.0 / 35.2 / 34.5 / 28.0 | 8.37 / 9.98 / 22.3 / 20.6 / 18.6 |
+| 200 | side | 1080p | 492 / 447 / 435 / 158 / 167 / 152 | 2.13 / 2.38 / 2.11 / 7.95 / 7.16 / 8.23 | 1.94 / 2.16 / 5.53 / 5.33 / 5.90 |
+| 200 | side | 540p | 293 / 328 / 260 / 105 / 115 / 124 | 3.86 / 3.42 / 3.84 / 12.6 / 11.9 / 10.4 | 3.01 / 3.52 / 7.79 / 7.27 / 6.81 |
+
+GTX 1060 (i7-7700HQ):
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 17.9 / 23.7 / 21.3 / 30.7 / 34.0 / 41.4 | 74.3 / 77.2 / 77.1 / 51.9 / 61.4 / 76.6 | 48.3 / 52.2 / 48.6 / 45.5 / 49.0 |
+| 8 | audience | 540p | 6.80 / 7.91 / 8.41 / 14.3 / 14.6 / 7.71 | 110 / 114 / 116 / 111 / 91.0 / 119 | 78.8 / 77.9 / 92.1 / 74.6 / 80.8 |
+| 64 | audience | 1080p | 72.5 / 69.3 / 49.2 / 116 / 127 / 53.9 | 20.5 / 21.6 / 24.1 / 21.1 / 19.5 / 25.8 | 12.0 / 15.4 / 16.9 / 17.2 / 15.6 |
+| 64 | audience | 540p | 42.7 / 42.0 / 21.5 / 22.4 / 22.1 / 25.2 | 27.6 / 27.2 / 32.5 / 28.9 / 28.4 / 43.0 | 16.8 / 24.9 / 22.4 / 24.0 / 22.4 |
+| 200 | audience | 1080p | 188 / 193 / 123 / 122 / 109 / 119 | 7.43 / 7.06 / 9.18 / 8.70 / 9.11 / 9.39 | 3.69 / 4.63 / 5.06 / 6.15 / 5.39 |
+| 200 | audience | 540p | 126 / 127 / 63.3 / 74.6 / 68.6 / 66.4 | 8.19 / 8.83 / 10.5 / 10.2 / 10.0 / 10.9 | 5.43 / 8.08 / 8.48 / 8.67 / 7.96 |
+| 8 | side | 1080p | 38.4 / 33.0 / 30.7 / 75.0 / 67.4 / 25.2 | 47.8 / 48.3 / 50.1 / 39.8 / 40.7 / 55.8 | 25.0 / 27.8 / 27.7 / 31.2 / 37.9 |
+| 8 | side | 540p | 20.1 / 19.3 / 15.1 / 53.7 / 37.1 / 12.1 | 67.4 / 65.0 / 71.9 / 55.1 / 64.6 / 89.5 | 39.0 / 47.3 / 42.7 / 44.4 / 56.7 |
+| 64 | side | 1080p | 159 / 148 / 119 / 90.9 / 80.4 / 65.4 | 9.99 / 10.7 / 10.5 / 13.1 / 13.8 / 22.6 | 4.74 / 6.26 / 9.88 / 10.5 / 11.3 |
+| 64 | side | 540p | 98.8 / 96.4 / 67.4 / 49.4 / 45.1 / 40.9 | 13.5 / 15.1 / 17.8 / 16.3 / 17.2 / 30.3 | 7.87 / 8.95 / 12.2 / 13.3 / 14.3 |
+| 200 | side | 1080p | 424 / 386 / 300 / 173 / 177 / 147 | 3.51 / 3.82 / 3.70 / 5.74 / 6.40 / 7.27 | 1.99 / 2.35 / 3.73 / 3.77 / 4.09 |
+| 200 | side | 540p | 268 / 263 / 168 / 122 / 111 / 110 | 5.05 / 4.88 / 6.65 / 5.64 / 6.45 / 7.12 | 2.81 / 3.55 / 5.07 / 5.48 / 4.92 |
+
+HD 630:
+
+| N | camera | size | `frame!` ms | video fps | preview fps |
+|---|---|---|---|---|---|
+| 8 | audience | 1080p | 44.2 / 34.1 / 44.3 / 55.6 / 51.9 / 54.8 | 33.1 / 42.2 / 34.1 / 34.6 / 35.5 / 35.6 | 22.9 / 25.1 / 24.5 / 24.4 / 23.7 |
+| 8 | audience | 540p | 15.5 / 15.0 / 16.4 / 22.7 / 24.5 / 18.2 | 89.1 / 99.6 / 97.2 / 82.0 / 81.8 / 89.2 | 46.4 / 54.9 / 49.0 / 49.7 / 48.4 |
+| 64 | audience | 1080p | 273 / 214 / 251 / 243 / 205 / 209 | 3.89 / 5.57 / 3.93 / 5.32 / 5.93 / 5.40 | 3.43 / 3.72 / 4.56 / 4.52 / 4.18 |
+| 64 | audience | 540p | 130 / 108 / 108 / 78.4 / 84.2 / 73.3 | 9.81 / 13.0 / 9.37 / 16.4 / 17.5 / 17.0 | 6.54 / 7.26 / 8.35 / 9.39 / 11.7 |
+| 200 | audience | 1080p | 842 / 576 / 767 / 541 / 494 / 541 | 1.22 / 1.80 / 1.23 / 1.80 / 2.07 / 1.79 | 1.12 / 1.21 / 1.65 / 1.82 / 1.66 |
+| 200 | audience | 540p | 391 / 308 / 328 / 214 / 203 / 202 | 2.96 / 4.17 / 3.08 / 5.56 / 5.80 / 5.39 | 2.21 / 2.42 / 3.24 / 3.28 / 3.14 |
+| 8 | side | 1080p | 154 / 87.3 / 152 / 96.7 / 106 / 45.1 | 6.47 / 13.2 / 6.45 / 26.9 / 24.2 / 30.4 | 6.07 / 6.40 / 18.2 / 16.2 / 19.2 |
+| 8 | side | 540p | 81.2 / 48.4 / 75.2 / 58.6 / 64.1 / 27.4 | 13.7 / 22.8 / 13.6 / 47.1 / 51.0 / 51.5 | 10.3 / 11.4 / 30.6 / 29.2 / 29.9 |
+| 64 | side | 1080p | 782 / 419 / 741 / 220 / 352 / 189 | 1.25 / 2.60 / 1.25 / 5.54 / 4.84 / 6.38 | 1.24 / 1.30 / 3.51 / 3.52 / 3.85 |
+| 64 | side | 540p | 409 / 243 / 370 / 123 / 130 / 132 | 2.54 / 4.65 / 2.56 / 12.7 / 11.5 / 10.3 | 2.21 / 2.44 / 5.82 / 6.01 / 6.22 |
+| 200 | side | 1080p | 2075 / 1083 / 1961 / 556 / 628 / 472 | - / 0.95 / 0.46 / 2.02 / 1.72 / 2.20 | - / 0.49 / 1.45 / 1.31 / 1.79 |
+| 200 | side | 540p | 1081 / 655 / 976 / 257 / 314 / 307 | - / 1.71 / 0.94 / 4.52 / 4.04 / 3.68 | - / 0.94 / 2.38 / 2.21 / 2.45 |
+
+(The HD 630's `main` at N = 200 from the side loses the device in the
+video, as before; the process ends, so no preview either. The M1 and the
+laptop were shared with other work: cells move 10 to 20% between rounds,
+N = 8 most.)
+
+- **The M1**: strips with 16 pieces, `sim render`'s, 1.6 to 2.1x the
+  video of `main`'s (16 pieces) from the audience at N = 64 and 200, 3.3
+  to 3.9x from the side; the preview with strips 1.55 to 1.8x `main`'s
+  from the audience, 2.4 to 2.75x from the side. The gather with K = 2 is as fast or a little faster from
+  the side at 1080p (8.2 against 8.0 fps at N = 200), slower from the
+  audience (8.4 against 9.6), for a much more changed image.
+- **The GTX 1060**, a fast GPU behind a slow CPU: the gather with K = 2 and
+  16 pieces is its best nearly everywhere (video 1.2 to 2.1x `main`'s 16
+  pieces for N = 64 and 200; strips 0.98 to 1.5x), as it adds no CPU work;
+  strips cost the CPU their joins. Strips are no longer slower than `main`
+  for big rigs: `exp/sheets` alone had N = 200 from the audience at 6.1 fps
+  against `main`'s 6.6, and half the frames at N = 8; now 8.7 against 7.1,
+  and at N = 8 40 to 111 fps against `main`'s 48 to 110 (the rest is the
+  JIT, below).
+- **The HD 630**, shading-bound: strips with 16 pieces 1.0 to 1.35x the
+  video of `main`'s 16 pieces from the audience for N = 64 and 200, 2.1 to
+  2.7x from the side (1.4 to 5x `main`'s without); the gather with K = 2
+  about the same, better from the side at 1080p, worse at 540p.
+- **N = 8 with strips**: `frame!` here is the first frames of a fresh JVM,
+  and the joins' code runs interpreted for the first 20 to 30 frames: on
+  the i7 30 to 75 ms against 15 to 31 without strips. With `--warmup 30`,
+  N = 8 from the side is 25.5 ms with strips against 28.7 without, the
+  video 52.6 against 50.2 fps. A warm-up thread joining a synthetic cone
+  at the renderer's start changed nothing measurable (HotSpot's compile
+  queue, not the call count, sets when), nor did giving `projector-runs` a
+  pool of its own (5 to 15% on the video at N = 8 in one batch, nothing in
+  the next): both left out.
+
+### Recommended defaults
+
+- **`sim render`**: strips on and 16 pieces (as `exp/sheets` set it), the
+  lists on, the Gaussian, scatter. The image is `main`'s 16 pieces' to
+  0.45% of pixels over 4/255, and the video 1.6 to 3.9x `main`'s (16
+  pieces) on the M1, 1.0 to 2.7x on the HD 630, 0.98 to 1.5x on the GTX
+  1060 for big rigs. `--method gather --support-sigmas 2` is quicker on a
+  fast GPU with a slow CPU (the GTX 1060: a further 1.07 to 1.85x) and
+  from the side at 1080p, for a crisper, more changed image (17% of pixels
+  over 4/255).
+- **`sim preview`**: strips on, no pieces, the lists on (they don't apply
+  without pieces), scatter: at 540p, the preview's size for a 1080p
+  camera, the best or within 10% of it on all three GPUs, but for the HD
+  630 at N = 64 from the audience and N = 200 from the side, where the
+  gather with K = 2 is 1.25x and 1.11x.
+- **The renderer's own defaults** stay off for strips, the compact kernel
+  and the gather (`main`'s frames), the lists on.
+
+### Risks and what's left
+
+- **An edge-on sweep's spike** (found by `exp/gather`, not fixed here): a
+  sweep whose beams all lie in one plane through the camera has the same
+  e at every pixel of its line, and `fs_main` puts a spike where its beams
+  start, seen end on: 38% more light than its steps at full size, about
+  4x at half size. Strips don't join such sweeps and the gather has its
+  steps' light; scattered, it's still there.
+- **Modules compiled apart**: gathered, the full size's sort (`vs_main`,
+  or `cs_classify` with pieces) is the beams module's and `vs_rest` /
+  `vs_splat`'s the gather's, so a sweep within an ulp of `:lowres-sweep-px`
+  could be drawn twice or not at all, as in `exp/gather` alone; listed and
+  unlisted came out identical in every test and PNG here.
+- **The compact kernel has no strips** (a tapered kernel's closed form
+  across a strip, with the parabola's moments, is what it would take).
+- **The joins' JIT warm-up**: a few hundred ms over the first 30 frames of
+  a small rig on a 4-core laptop.
+- What each branch left stays left: the gather's rolling shutter and
+  per-tile projector lists, strips with a rolling shutter, the pieces'
+  outline worked out at every vertex.
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an
