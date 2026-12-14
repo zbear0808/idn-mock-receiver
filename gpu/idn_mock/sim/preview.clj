@@ -279,7 +279,7 @@
    :snapshot a PNG to save the window to after :after-s seconds (then it
    closes, for the README's picture and for checking by eye),
    :lowres-sweep-px, :along-pieces and :strips? for the renderer (its
-   defaults, but strips on: 09-performance.md, "Strips").
+   defaults, but strips on: 09-performance.md, Strips).
    on-close is called when the window is closed. Returns a function that
    closes everything it started."
   [scene-file units feed on-close & [{:keys [size latency-ms max-fps snapshot after-s] :or {latency-ms 50 max-fps 60 after-s 5} :as opts}]]
