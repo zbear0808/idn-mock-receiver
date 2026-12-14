@@ -772,3 +772,284 @@ fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
   }
   return vec4f(in.light * (light * frame.viewport.w), 1.0);
 }
+
+// Runs of sweeps as strips (the renderer's :strips?). Consecutive sweeps of
+// a projector that continue each other each drew their own margins, two
+// and a half sigmas and half a pixel each side, over their neighbours: at
+// the far end a sweep is a dozen pixels across and its margins four or
+// five, and near the projector, where it's under a pixel, every sweep's
+// margin covers the same few pixels. A strip's sweeps share their edges
+// instead (render.clj gives them the same direction where they meet), so
+// a pixel between them is shaded by one, and that one integrates the
+// Gaussian across the whole strip, not just its own part of it.
+//
+// The strip in closed form: a pixel's signed distance from the plane
+// through the camera and a beam (fs_main's e) is a sine of where that
+// plane is as it turns about the camera's line to the projector, so given
+// the sweep's own e0 and e1 the strip's ends' are sums of the two, the
+// sines worked out on the CPU (render.clj, strip-runs). The light across is the sweep's own per
+// pixel of e times the Gaussian's share between them: the light of the
+// sweeps the pixel is in the tails of is taken to be its own, which the
+// CPU sees to (about the same light per radian of turn, the same way).
+// Only the ends of a strip, and its near and far ends, have margins.
+
+struct StripStep {
+  dir: vec3f,
+  t: f32,
+  light: vec3f,
+  projector: f32,
+  dir1: vec3f,
+  duration: f32,
+  // The strip's start's e is x e0 - y de (x 0: the sweep starts the
+  // strip), its end's z e0 + w de (z 0: it ends it)
+  join: vec4f,
+  // xyz: the strip's first direction; w: the sign of e0 inside the sweep
+  first: vec4f,
+  // xyz: its last; w: the light per radian of the planes' turn of the
+  // strip's first sweep over this one's
+  last: vec4f,
+  // x, y: the strip's light before the sweep and after it, over the
+  // sweep's; z, w: the light per radian of the planes' turn of the sweeps
+  // just before and after it, over its own
+  parts: vec4f,
+  // x: the light per radian of the strip's last sweep, over this one's
+  end: vec4f,
+}
+
+@group(0) @binding(5) var<storage, read> strips: array<StripStep>;
+
+struct StripVaryings {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) origin: vec3f,
+  @location(1) @interpolate(flat) dir0: vec3f,
+  @location(2) @interpolate(flat) dir1: vec3f,
+  @location(3) @interpolate(flat) light: vec3f,
+  @location(4) @interpolate(flat) beam: vec2f,
+  @location(5) @interpolate(flat) time: vec2f,
+  @location(6) @interpolate(flat) join: vec4f,
+  @location(7) @interpolate(flat) parts: vec4f,
+  // The strip's first sweep's density and its last's, over this one's
+  @location(8) @interpolate(flat) ends: vec2f,
+}
+
+fn ray_at(q: vec2f) -> vec3f {
+  let ndc = vec2f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0);
+  return normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
+}
+
+fn image_dir(l: Line) -> vec2f {
+  let d = l.ends.zw - l.ends.xy;
+  let len = length(d);
+  return select(vec2f(1.0, 0.0), d / len, len > 1e-4);
+}
+
+// The normal to line l (along u, the beam along d) on the side where a
+// pixel's distance from the beam's plane has the sign outside: away from
+// the sweep. A pixel off the line's middle says which, even for a sweep
+// seen edge on, whose two lines are one
+fn outward(l: Line, u: vec2f, w: vec3f, d: vec3f, outside: f32) -> vec2f {
+  let n = vec2f(-u.y, u.x);
+  let e = dot(ray_at(0.5 * (l.ends.xy + l.ends.zw) + n), cross(w, d));
+  return select(-n, n, e * outside > 0.0);
+}
+
+fn off_strips() -> StripVaryings {
+  var v: StripVaryings;
+  v.position = vec4f(2.0, 2.0, 2.0, 1.0);
+  return v;
+}
+
+// A strip's sweep's outline: its two lines from their starts (less half a
+// beam's width there) to their ends (plus half), and the middle line's end
+// to bend round a corner of the box. A side the strip goes on past has no
+// margin; a side that ends it, the margin outward. The vertices of a side
+// come from its line alone, so two sweeps meeting there share the edge
+// exactly and the raster covers each pixel once. When the lines start at
+// the projector (in the haze, in front of the camera) they all cross
+// there: each sweep is the wedge ahead of that point, a fan about it, and
+// the strip's first sweep adds what's behind it, out to the strip's last
+// line, so the light around the point is drawn once, not by every sweep.
+// Else the fan is about the outline's first corner. vs_strips' 9
+// vertices: the hub, then the ring 1..8 (render.clj's strip-indices fan
+// them).
+@vertex
+fn vs_strips(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> StripVaryings {
+  let s = strips[ii];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  let beam = vec2f(p.origin.w, p.beam.x);
+  // A strip is wide or not as a whole, by its ends' lines, as in_pass
+  // sorts a sweep by its own: all its sweeps in one pass
+  let first = line_of(o, s.first.xyz, beam);
+  let last = line_of(o, s.last.xyz, beam);
+  if (frame.shutter.w != 0.0) {
+    var wide = false;
+    if (first.ok && last.ok) {
+      let d = first.ends - last.ends;
+      wide = max(dot(d.xy, d.xy), dot(d.zw, d.zw)) > frame.shutter.z * frame.shutter.z;
+    }
+    if (wide != (frame.shutter.w > 0.0)) { return off_strips(); }
+  }
+  let l0 = line_of(o, s.dir, beam);
+  let l2 = line_of(o, s.dir1, beam);
+  if (!l0.ok || !l2.ok) { return off_strips(); }
+  let l1 = line_of(o, normalize(s.dir + s.dir1), beam);
+  let u0 = image_dir(l0);
+  let u2 = image_dir(l2);
+  let w = frame.camera.xyz - o;
+  let sense = s.first.w;
+  var m0 = vec2f(0.0);
+  var m2 = vec2f(0.0);
+  if (s.join.x == 0.0) { m0 = outward(l0, u0, w, s.dir, -sense); }
+  if (s.join.z == 0.0) { m2 = outward(l2, u2, w, s.dir1, sense); }
+  let b0 = l0.ends.zw + (m0 + u0) * l0.half.y;
+  let b2 = l2.ends.zw + (m2 + u2) * l2.half.y;
+  var b1 = 0.5 * (b0 + b2);
+  if (l1.ok) { b1 = l1.ends.zw + image_dir(l1) * l1.half.y; }
+  let hub = l0.r.x == 0.0 && l2.r.x == 0.0 && all(l0.ends.xy == l2.ends.xy);
+
+  var q: vec2f;
+  if (hub) {
+    let c = l0.ends.xy;
+    // Behind the point, from the first sweep only
+    var back = array<vec2f, 3>(c, c, c);
+    if (s.join.x == 0.0 && last.ok) {
+      let ue = image_dir(last);
+      let me = outward(last, ue, w, s.last.xyz, sense);
+      back = array<vec2f, 3>(c + me * last.half.x, c + (me - ue) * last.half.x, c + (m0 - u0) * l0.half.x);
+    }
+    switch vi {
+      case 0u: { q = c; }
+      case 1u: { q = c + m0 * l0.half.x; }
+      case 2u: { q = b0; }
+      case 3u: { q = b1; }
+      case 4u: { q = b2; }
+      case 5u: { q = c + m2 * l2.half.x; }
+      case 6u: { q = back[0]; }
+      case 7u: { q = back[1]; }
+      default: { q = back[2]; }
+    }
+  } else {
+    let a0 = l0.ends.xy + (m0 - u0) * l0.half.x;
+    let a2 = l2.ends.xy + (m2 - u2) * l2.half.x;
+    switch vi {
+      case 2u: { q = b0; }
+      case 3u: { q = b1; }
+      case 4u: { q = b2; }
+      case 5u: { q = a2; }
+      default: { q = a0; }
+    }
+  }
+
+  var v: StripVaryings;
+  v.position = clip_of(q);
+  v.origin = o;
+  v.dir0 = s.dir;
+  v.dir1 = s.dir1;
+  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+  v.beam = beam;
+  v.time = vec2f(s.t, s.duration);
+  v.join = s.join;
+  v.parts = s.parts;
+  v.ends = vec2f(s.last.w, s.end.x);
+  return v;
+}
+
+// The Gaussian's mean over e from a to b: light spread evenly over that
+// range, at a pixel. fs_main's two cases, the narrow one for a range seen
+// end on or near the projector's point, where it's f32's rounding
+fn band(a: f32, b: f32, sigma: f32) -> f32 {
+  if (abs(b - a) > 0.02 * sigma) {
+    return normal_between(min(a, b) / sigma, max(a, b) / sigma) / abs(b - a);
+  }
+  let e = 0.5 * (a + b);
+  return exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
+}
+
+// Light l spread from a (the sweep's edge) to b (the strip's end), as
+// dense as near at a (the next sweep's) and far at b (the strip's end's),
+// a parabola between that holds l: so the tail of the next sweep is as it
+// was, whatever the strip does farther on. The sweeps of a cone slow down
+// towards its limbs, and a line (or one density) through the middle put
+// too much of their light where they're fastest; near the projector, where
+// a strip is a few pixels across, that's all of it
+fn part(a: f32, b: f32, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
+  let w = b - a;
+  if (abs(w) <= 0.02 * sigma) { return l * band(a, b, sigma); }
+  let lo = min(a, b);
+  let hi = max(a, b);
+  let p = normal_between(lo / sigma, hi / sigma);
+  let k = -0.5 / (sigma * sigma);
+  let s2 = sigma * sigma;
+  let glo = exp(k * lo * lo) * 0.39894228 / sigma;
+  let ghi = exp(k * hi * hi) * 0.39894228 / sigma;
+  // The Gaussian's moments over the range, about a
+  let m1 = s2 * (glo - ghi) - a * p;
+  let m2 = s2 * p + s2 * (lo * glo - hi * ghi) - 2.0 * a * (m1 + a * p) + a * a * p;
+  // density near + c1 x + c2 x^2 at x = (e - a) / w, its mean l / |w|
+  let mean = l / abs(w);
+  let c2 = 3.0 * (near + far) - 6.0 * mean;
+  let c1 = far - near - c2;
+  return max(near * p + c1 / w * m1 + c2 / (w * w) * m2, 0.0);
+}
+
+// fs_main's sweep, and the strip's light on either side of it
+@fragment
+fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
+  let row_open = in.position.y / frame.viewport.y * frame.shutter.y;
+  let t0 = in.time.x;
+  let duration = in.time.y;
+  let u_lo = clamp((row_open - t0) / duration, 0.0, 1.0);
+  let u_hi = clamp((row_open + frame.shutter.x - t0) / duration, 0.0, 1.0);
+  if (u_hi <= u_lo) { discard; }
+
+  let ndc = vec2f(in.position.x / frame.viewport.x * 2.0 - 1.0, 1.0 - in.position.y / frame.viewport.y * 2.0);
+  let ray = normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
+  let cam = frame.camera.xyz;
+  let w = cam - in.origin;
+  let pa = frame.viewport.z;
+
+  // The e's from the ray's offset from the projector's point, and de from
+  // the planes' difference: near the point a sweep is a hundredth of a
+  // pixel across, and e1 - e0 of the rays themselves is f32's rounding.
+  // fs_main doesn't mind (its range across is de's), the strip's does
+  let wn = normalize(w);
+  let off = ray - wn * dot(ray, wn);
+  let n0 = normalize(cross(w, in.dir0));
+  let n1 = normalize(cross(w, in.dir1));
+  let e0 = dot(off, n0) / pa;
+  let de = dot(off, n1 - n0) / pa;
+  let e1 = e0 + de;
+  let u = select(0.5, clamp(-e0 / de, u_lo, u_hi), abs(de) > 1e-6);
+  let dir = normalize(mix(in.dir0, in.dir1, u));
+  let span = box_span(in.origin, dir);
+  if (span.y <= 0.0) { discard; }
+
+  let b = dot(ray, dir);
+  let sin2 = max(1.0 - b * b, 1e-8);
+  let reach = (dot(dir, w) - b * dot(ray, w)) / sin2;
+  let t = clamp(reach, span.x, span.y);
+  let point = in.origin + dir * t;
+  let s = max(dot(point - cam, ray), 0.01);
+  let sin_alpha = max(sqrt(sin2), 0.01);
+
+  let sigma = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), 0.6);
+  let past = abs(reach - t) * sin_alpha / (s * pa);
+  let cap = exp(-0.5 * past * past / (sigma * sigma));
+  // The sweep's own light over its range of e, the strip's before it over
+  // the rest of the way to the strip's start and after it to its end
+  var across = (u_hi - u_lo) * band(e0 + u_lo * de, e0 + u_hi * de, sigma);
+  // The sweeps next to it as dense as its own over de, times theirs over
+  // its per radian of the planes' turn
+  let own = 1.0 / max(abs(de), 1e-9);
+  if (in.join.x != 0.0) { across += part(e0, in.join.x * e0 - in.join.y * de, in.parts.x, in.parts.z * own, in.ends.x * own, sigma); }
+  if (in.join.z != 0.0) { across += part(e1, in.join.z * e0 + in.join.w * de, in.parts.y, in.parts.w * own, in.ends.y * own, sigma); }
+  across *= cap;
+
+  let to_cam = normalize(cam - point);
+  let scattering = frame.haze.x * density_at(point) * phase(dot(dir, to_cam));
+  let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
+  let along = scattering * transmittance / (s * sin_alpha);
+
+  return vec4f(in.light * (along * across * frame.viewport.w), 1.0);
+}

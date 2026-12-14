@@ -43,6 +43,9 @@
 (def ^:private step-octets
   ;; beams.wgsl's Step
   48)
+(def ^:private strip-octets
+  ;; beams.wgsl's StripStep
+  128)
 
 (defn- on-gpu
   "(f) on the renderer's thread; its value, or what it threw."
@@ -55,15 +58,19 @@
   (slurp (or (io/resource (str "idn_mock/sim/" file))
              (throw (ex-info (str "no shader " file " on the classpath") {:file file})))))
 
-(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer low-frame-buffer projector-buffer noise-view noise-sampler]} capacity]
+(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer low-frame-buffer projector-buffer noise-view noise-sampler]} capacity strip-capacity]
   (let [b (gpu/buffer ctx "steps" (* (long capacity) step-octets) #{:storage :copy-dst})
+        sb (gpu/buffer ctx "strips" (* (long strip-capacity) strip-octets) #{:storage :copy-dst})
         group (fn [label frame] (gpu/bind-group ctx label bgl [{:binding 0 :buffer frame}
                                                                {:binding 1 :buffer b}
                                                                {:binding 2 :buffer projector-buffer}
                                                                {:binding 3 :view noise-view}
-                                                               {:binding 4 :sampler noise-sampler}]))]
+                                                               {:binding 4 :sampler noise-sampler}
+                                                               {:binding 5 :buffer sb}]))]
     {:steps-buffer b
      :capacity capacity
+     :strips-buffer sb
+     :strip-capacity strip-capacity
      :group (group "beams" frame-buffer)
      ;; The same steps seen by the half-size pass, with its own Frame
      :low-group (group "beams half size" low-frame-buffer)}))
@@ -122,6 +129,16 @@
         (.putShort b (short (+ (* 2 (+ p cx)) cy)))))
     (.flip b)))
 
+(defn- strip-indices
+  "vs_strips' index buffer: a fan from vertex 0 (the hub) around the ring
+   1..8 and back to 1 (beams.wgsl, vs_strips)."
+  ^ByteBuffer []
+  (let [b (gpu/direct-buffer 48)]
+    (doseq [k (range 1 9)]
+      (doseq [i [0 k (inc (mod k 8))]]
+        (.putShort b (short i))))
+    (.flip b)))
+
 (defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
@@ -133,7 +150,8 @@
                                                 {:binding 1 :visibility #{:vertex} :buffer :read-only-storage}
                                                 {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}
                                                 {:binding 3 :visibility #{:vertex :fragment} :texture :float :dimension :3d}
-                                                {:binding 4 :visibility #{:vertex :fragment} :sampler :filtering}])
+                                                {:binding 4 :visibility #{:vertex :fragment} :sampler :filtering}
+                                                {:binding 5 :visibility #{:vertex} :buffer :read-only-storage}])
         noise (noise-texture ctx)
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
         [lw lh] (or (low-size opts) [1 1])
@@ -188,6 +206,14 @@
             :piece-indices (let [b (gpu/buffer ctx "piece indices" (* 12 (long max-pieces)) #{:index :copy-dst})]
                              (gpu/write-buffer! ctx b 0 (piece-indices))
                              b)
+            ;; Runs of sweeps as strips (:strips?), shaded per pixel
+            :pipeline-strips (gpu/render-pipeline ctx {:label "strips" :module module
+                                                       :layout (gpu/pipeline-layout ctx "strips" [bgl])
+                                                       :vertex "vs_strips" :fragment "fs_strips"
+                                                       :targets [{:format :rgba32float :blend :additive}]})
+            :strip-indices (let [b (gpu/buffer ctx "strip indices" 48 #{:index :copy-dst})]
+                             (gpu/write-buffer! ctx b 0 (strip-indices))
+                             b)
             :hdr hdr :hdr-view hdr-view
             :ldr ldr :ldr-view (gpu/view ctx ldr)
             :tone-params tone-params
@@ -208,7 +234,7 @@
                   ;; frame-pipelined!'s second, for the frame in flight
                   :ldr-readback-b (gpu/buffer ctx "frame read-back b" (* (long (:ldr-row st)) (long height)) #{:map-read :copy-dst})
                   :ldr-out (gpu/direct-buffer (* (long (:ldr-row st)) (long height))))]
-    (merge st (make-steps-buffer ctx st 65536))))
+    (merge st (make-steps-buffer ctx st 65536 1024))))
 
 (defn renderer
   "A renderer for frames of width x height. opts: :max-projectors (64),
@@ -227,7 +253,11 @@
    pass, full size and half, draws its sweeps in pieces and the ones
    fanning out per pixel, those at full size; as fast as the half size
    alone at 1080p, slower at 540p, closer to the per-pixel frame near the
-   lens (09-performance.md, Both approximations)."
+   lens (09-performance.md, Both approximations). :strips? true draws runs
+   of a projector's sweeps that continue each other as strips, without the
+   margins between them (beams.wgsl, vs_strips; not with a rolling
+   shutter), per pixel whatever :along-pieces; a job's own :strips?
+   overrides it."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
@@ -247,6 +277,17 @@
 (defn- put-floats! [^ByteBuffer b xs]
   (doseq [x xs] (.putFloat b (float x))))
 
+(defn- view-proj
+  "The camera's projection times its view, column-major."
+  ^doubles [camera]
+  (let [v (optics/view camera) p (optics/projection camera)
+        m (double-array 16)]
+    (dotimes [c 4]
+      (dotimes [r 4]
+        (aset m (+ (* 4 c) r)
+              (double (reduce + (for [k (range 4)] (* (aget ^doubles p (+ (* 4 k) r)) (aget ^doubles v (+ (* 4 c) k)))))))))
+    m))
+
 (defn- frame-uniform
   "The Frame struct of beams.wgsl for camera, haze, a shutter of shutter-s
    seconds (its rolling sweep rolling-s), time-s into the film, drawn into
@@ -265,14 +306,7 @@
         ;; the line being the same): a half to put the total back
         scale (/ (double h) (double vh))
         b (gpu/direct-buffer frame-octets)
-        vp (let [v (optics/view camera) p (optics/projection camera)
-                 m (double-array 16)]
-             ;; p * v, column-major
-             (dotimes [c 4]
-               (dotimes [r 4]
-                 (aset m (+ (* 4 c) r)
-                       (double (reduce + (for [k (range 4)] (* (aget ^doubles p (+ (* 4 k) r)) (aget ^doubles v (+ (* 4 c) k)))))))))
-             m)
+        vp (view-proj camera)
         f (let [[x y z] (map - look-at position) n (Math/sqrt (+ (* x x) (* y y) (* z z)))] [(/ x n) (/ y n) (/ z n)])
         right (let [[fx _ fz] f n (Math/hypot fx fz)] [(/ (- fz) n) 0.0 (/ fx n)])
         up (let [[rx ry rz] right [fx fy fz] f]
@@ -364,6 +398,296 @@
                  (and (<= (Math/sqrt (+ (* ex ex) (* ey ey) (* ez ez))) tol)
                       (recur (inc j)))))))))
 
+;; Strips: runs of sweeps drawn without margins between them
+
+(def ^:private strip-floats
+  ;; beams.wgsl's StripStep: a Step, its join, the strip's first direction
+  ;; and which side of its plane the sweep is on, its last direction and
+  ;; the first sweep's density, the strip's light before and after it, the
+  ;; densities next to it and at the last sweep
+  32)
+
+(def ^:private ^:const fan-cos
+  ;; beams.wgsl's FAN: a sweep whose planes are farther apart fans out
+  ;; past the lens, and is drawn as it is
+  0.99619)
+
+(def ^:private ^:const max-strip-turn
+  ;; The most a strip's planes turn about the camera's line to the
+  ;; projector (radians): its ends' distances from a pixel stay sines of
+  ;; under a radian, nothing turning back
+  1.0)
+
+(def ^:private ^:const max-strip
+  ;; Sweeps a strip at most
+  256)
+
+(defn- plane!
+  "The unit normal of the plane through the camera and the beam along d
+   (3 floats of a from offset k) into dst, w being the camera less the
+   projector's origin; the normal's length before."
+  ^double [^doubles w ^floats a ^long k ^doubles dst]
+  (let [dx (aget a k) dy (aget a (+ k 1)) dz (aget a (+ k 2))
+        wx (aget w 0) wy (aget w 1) wz (aget w 2)
+        mx (- (* wy dz) (* wz dy)) my (- (* wz dx) (* wx dz)) mz (- (* wx dy) (* wy dx))
+        len (Math/sqrt (+ (* mx mx) (* my my) (* mz mz)))
+        s (if (> len 1e-12) (/ 1.0 len) 0.0)]
+    (aset dst 0 (* mx s)) (aset dst 1 (* my s)) (aset dst 2 (* mz s))
+    len))
+
+(defn- turn-sin
+  "The sine of the angle from unit normal a to b, about the unit w both
+   are square to."
+  ^double [^doubles a ^doubles b ^doubles w]
+  (+ (* (aget w 0) (- (* (aget a 1) (aget b 2)) (* (aget a 2) (aget b 1))))
+     (* (aget w 1) (- (* (aget a 2) (aget b 0)) (* (aget a 0) (aget b 2))))
+     (* (aget w 2) (- (* (aget a 0) (aget b 1)) (* (aget a 1) (aget b 0))))))
+
+(defn- dot3 ^double [^doubles a ^doubles b]
+  (+ (* (aget a 0) (aget b 0)) (* (aget a 1) (aget b 1)) (* (aget a 2) (aget b 2))))
+
+(defn- slab-lo ^double [^double o ^double d ^double lo ^double hi]
+  ;; As beams.wgsl's box_span: a direction within 1e-9 of square is 1e-9
+  (let [inv (/ 1.0 (if (< (Math/abs d) 1e-9) 1e-9 d))]
+    (Math/min (* (- lo o) inv) (* (- hi o) inv))))
+
+(defn- slab-hi ^double [^double o ^double d ^double lo ^double hi]
+  (let [inv (/ 1.0 (if (< (Math/abs d) 1e-9) 1e-9 d))]
+    (Math/max (* (- lo o) inv) (* (- hi o) inv))))
+
+(defn- clip-w
+  "The clip w of the point r along d (3 floats of a from k) from sc's
+   origin (line-ok?)."
+  ^double [^doubles sc ^floats a ^long k ^double r]
+  (+ (* (aget sc 12) (+ (aget sc 0) (* r (aget a k))))
+     (* (aget sc 16) (+ (aget sc 1) (* r (aget a (+ k 1)))))
+     (* (aget sc 20) (+ (aget sc 2) (* r (aget a (+ k 2)))))
+     (aget sc 24)))
+
+(defn- line-ok?
+  "Does the beam along d (3 floats of a from offset k) have a line on the
+   image as beams.wgsl's line_of finds one, with room to spare: through the
+   haze box and not all behind the camera. sc: the projector's origin, the
+   box's corners and the camera's view-projection, 25 doubles."
+  [^doubles sc ^floats a ^long k]
+  (let [near (Math/max (Math/max (slab-lo (aget sc 0) (aget a k) (aget sc 3) (aget sc 6))
+                                 (slab-lo (aget sc 1) (aget a (+ k 1)) (aget sc 4) (aget sc 7)))
+                       (Math/max (slab-lo (aget sc 2) (aget a (+ k 2)) (aget sc 5) (aget sc 8)) 0.0))
+        far (Math/min (Math/min (slab-hi (aget sc 0) (aget a k) (aget sc 3) (aget sc 6))
+                                (slab-hi (aget sc 1) (aget a (+ k 1)) (aget sc 4) (aget sc 7)))
+                      (slab-hi (aget sc 2) (aget a (+ k 2)) (aget sc 5) (aget sc 8)))]
+    (and (> far (+ near 1e-3))
+         (> (Math/max (clip-w sc a k near) (clip-w sc a k far)) 0.1))))
+
+(defn- turn-of
+  "The length of sweep o's turn (out from offset o: dir, then dir1 8 on)."
+  ^double [^floats out ^long o]
+  (let [x (- (aget out (+ o 8)) (aget out o))
+        y (- (aget out (+ o 9)) (aget out (+ o 1)))
+        z (- (aget out (+ o 10)) (aget out (+ o 2)))]
+    (Math/sqrt (+ (* x x) (* y y) (* z z)))))
+
+(defn- sweep-light
+  "Sweep i's light, its channels summed."
+  ^double [^floats out ^long i]
+  (let [o (* i (long sweep-floats))] (+ (aget out (+ o 4)) (aget out (+ o 5)) (aget out (+ o 6)))))
+
+(defn- strip-runs
+  "Runs of out's n sweeps (sweep-floats each, counts[i] steps in sweep i)
+   that continue each other, as strips: [steps k strips m], steps the k
+   instances in no run, in order, and strips the m in one as beams.wgsl's
+   StripStep. Sweep i goes on into i + 1 when they're one projector's,
+   one after the other in time and direction, moving the same way, inside
+   the shutter, and, seen from the camera, turning their planes (through
+   the camera and the beam) the same way, neither fanning out (FAN), at
+   about the same light per radian of that turn, and with lines on the
+   image where they meet. Where they meet both take the direction halfway
+   between their ends, so their outlines share an edge.
+
+   Primitive throughout: it runs for every sweep each frame."
+  [^floats out n ^ints counts projectors camera box shutter]
+  (let [n (long n) shutter (double shutter)
+        sw (long sweep-floats) stf (long strip-floats)
+        [cx cy cz] (map double (:position camera))
+        ^doubles vp (view-proj camera)
+        np (count projectors)
+        ;; Per projector: the camera less its origin, unit, and line-ok?'s
+        ws (object-array np)
+        scs (object-array np)
+        _ (dotimes [k np]
+            (let [[ox oy oz] (map double (:origin (nth projectors k)))
+                  ox (double ox) oy (double oy) oz (double oz)
+                  wx (- (double cx) ox) wy (- (double cy) oy) wz (- (double cz) oz)
+                  l (Math/sqrt (+ (* wx wx) (* wy wy) (* wz wz)))
+                  sc (double-array 25)]
+              (aset ws k (if (> l 1e-9) (double-array [(/ wx l) (/ wy l) (/ wz l)]) (double-array 3)))
+              (aset sc 0 ox) (aset sc 1 oy) (aset sc 2 oz)
+              (dotimes [c 3]
+                (aset sc (+ 3 c) (double (nth (:min box) c)))
+                (aset sc (+ 6 c) (double (nth (:max box) c))))
+              ;; The clip w row of the view-projection
+              (dotimes [c 4] (aset sc (+ 12 (* 4 c)) (aget vp (+ 3 (* 4 c)))))
+              (aset scs k sc)))
+        joined (boolean-array (max 1 n))
+        ;; Each joined sweep's planes' turn (sine), for its light's density,
+        ;; and its line's distance from the camera, over the projector's
+        turns (double-array (max 1 n))
+        lens (double-array (max 1 n))
+        ma (double-array 3) mj (double-array 3) mb (double-array 3)
+        j3 (float-array 3)
+        ;; The last meeting point's distance; the run's least and most of it,
+        ;; and of the light per radian of turn
+        st (double-array 5)]
+    ;; Within a run, a sweep's start is the last one's meeting point, its
+    ;; plane (mj) and line already found
+    (loop [i 0 run-turn 0.0 run-len 1]
+      (when (< i (dec n))
+        (let [oi (* i sw) oj (+ oi sw)
+              ti (aget out (+ oi 3)) duri (aget out (+ oi 11))
+              tj (aget out (+ oj 3)) durj (aget out (+ oj 11))
+              joins
+              (if-not (and (== (aget out (+ oi 7)) (aget out (+ oj 7)))
+                           (pos? duri) (pos? durj)
+                           (>= ti 0.0) (<= (+ ti duri) shutter) (>= tj 0.0) (<= (+ tj durj) shutter)
+                           (< run-len (long max-strip)))
+                0.0
+                (let [ci (double (aget counts i)) cj (double (aget counts (inc i)))
+                      gap (- tj (+ ti duri))
+                      ti* (turn-of out oi) tj* (turn-of out oj)
+                      si (/ ti* ci) sj (/ tj* cj)
+                      gx (- (aget out oj) (aget out (+ oi 8)))
+                      gy (- (aget out (+ oj 1)) (aget out (+ oi 9)))
+                      gz (- (aget out (+ oj 2)) (aget out (+ oi 10)))
+                      along (/ (+ (* (- (aget out (+ oi 8)) (aget out oi)) (- (aget out (+ oj 8)) (aget out oj)))
+                                  (* (- (aget out (+ oi 9)) (aget out (+ oi 1))) (- (aget out (+ oj 9)) (aget out (+ oj 1))))
+                                  (* (- (aget out (+ oi 10)) (aget out (+ oi 2))) (- (aget out (+ oj 10)) (aget out (+ oj 2)))))
+                               (Math/max (* ti* tj*) 1e-30))]
+                  (if-not (and (<= (Math/abs gap) (* 0.5 (Math/max (/ duri ci) (/ durj cj))))
+                               (<= (Math/sqrt (+ (* gx gx) (* gy gy) (* gz gz))) (* 0.5 (Math/max si sj)))
+                               (>= along 0.7))
+                    0.0
+                    (let [_ (dotimes [c 3] (aset j3 c (float (* 0.5 (+ (aget out (+ oi 8 c)) (aget out (+ oj c)))))))
+                          pk (long (aget out (+ oi 7)))
+                          ^doubles w (aget ws pk) ^doubles sc (aget scs pk)
+                          go-on? (> run-len 1)
+                          la (if go-on? (do (System/arraycopy mj 0 ma 0 3) (aget st 0)) (plane! w out oi ma))
+                          lj (plane! w j3 0 mj)
+                          lb (plane! w out (+ oj 8) mb)
+                          ;; Sines for angles: FAN keeps them under 5 degrees
+                          di (turn-sin ma mj w)
+                          dj (turn-sin mj mb w)
+                          adi (Math/abs di) adj (Math/abs dj)
+                          total (+ (if (== run-len 1) adi run-turn) adj)
+                          ;; Light per radian of turn, each channel, close; and
+                          ;; the same colour, as the shader spreads the light
+                          ;; before and after a sweep as a share of its own
+                          li (sweep-light out i)
+                          lk (sweep-light out (inc i))
+                          hue (* 0.02 li lk)
+                          ri0 (/ (aget out (+ oi 4)) adi) ri1 (/ (aget out (+ oi 5)) adi) ri2 (/ (aget out (+ oi 6)) adi)
+                          rj0 (/ (aget out (+ oj 4)) adj) rj1 (/ (aget out (+ oj 5)) adj) rj2 (/ (aget out (+ oj 6)) adj)
+                          tol (* 0.35 (Math/max (Math/max (Math/max ri0 ri1) (Math/max ri2 rj0)) (Math/max rj1 rj2)))
+                          ;; How far the camera is from the lines (as a share of
+                          ;; its distance from the projector): the light along a
+                          ;; beam goes as its inverse, and the shader takes the
+                          ;; sweeps next to a pixel's to be as bright along as
+                          ;; its own. Coming at the camera, they aren't
+                          lo (Math/min (Math/min la lj) lb) hi (Math/max (Math/max la lj) lb)
+                          lo (if go-on? (Math/min lo (aget st 1)) lo)
+                          hi (if go-on? (Math/max hi (aget st 2)) hi)
+                          ;; And the light per radian of turn within 1.5x over
+                          ;; the run: the shader's model of it on either side
+                          ;; of a sweep is a parabola
+                          rho-i (/ li adi) rho-j (/ lk adj)
+                          dlo (Math/min (if go-on? (aget st 3) rho-i) (Math/min rho-i rho-j))
+                          dhi (Math/max (if go-on? (aget st 4) rho-i) (Math/max rho-i rho-j))]
+                      (if (and (> (Math/min la (Math/min lj lb)) 1e-9)
+                               (>= (dot3 ma mj) fan-cos) (>= (dot3 mj mb) fan-cos)
+                               (> adi 1e-6) (> adj 1e-6) (pos? (* di dj))
+                               ;; Not seen nearly edge on: there a pixel's
+                               ;; neighbours are far along the beams from its
+                               ;; own, not as bright
+                               (>= adi (* 0.25 ti*)) (>= adj (* 0.25 tj*))
+                               (<= hi (* 1.3 lo))
+                               (<= dhi (* 1.5 dlo))
+                               (<= (Math/max lj la) (* 1.05 (Math/min lj la)))
+                               (<= (Math/max lj lb) (* 1.05 (Math/min lj lb)))
+                               (<= total max-strip-turn)
+                               (<= (Math/abs (- ri0 rj0)) tol) (<= (Math/abs (- ri1 rj1)) tol) (<= (Math/abs (- ri2 rj2)) tol)
+                               (pos? li) (pos? lk)
+                               (<= (Math/abs (- (* (aget out (+ oi 4)) lk) (* (aget out (+ oj 4)) li))) hue)
+                               (<= (Math/abs (- (* (aget out (+ oi 5)) lk) (* (aget out (+ oj 5)) li))) hue)
+                               (<= (Math/abs (- (* (aget out (+ oi 6)) lk) (* (aget out (+ oj 6)) li))) hue)
+                               (or go-on? (line-ok? sc out oi)) (line-ok? sc j3 0) (line-ok? sc out (+ oj 8)))
+                        (do (aset st 0 lj) (aset st 1 lo) (aset st 2 hi) (aset st 3 dlo) (aset st 4 dhi)
+                            (aset lens i (* 0.5 (+ la lj))) (aset lens (inc i) (* 0.5 (+ lj lb)))
+                            total)
+                        0.0)))))]
+          (if (pos? joins)
+            (do (dotimes [c 3]
+                  (aset out (+ oi 8 c) (aget j3 c))
+                  (aset out (+ oj c) (aget j3 c)))
+                (aset joined i true)
+                (aset turns i (Math/abs (turn-sin ma mj (aget ws (long (aget out (+ oi 7)))))))
+                (aset turns (inc i) (Math/abs (turn-sin mj mb (aget ws (long (aget out (+ oi 7)))))))
+                (recur (inc i) joins (inc run-len)))
+            (recur (inc i) 0.0 1)))))
+    (let [member? (fn [^long i] (or (aget joined i) (and (pos? i) (aget joined (dec i)))))
+          m (long (loop [i 0 m 0] (if (< i n) (recur (inc i) (if (member? i) (inc m) m)) m)))
+          steps (float-array (* (max 1 (- n m)) sw))
+          strips (float-array (* (max 1 m) stf))
+          ms (double-array 3) me (double-array 3)
+          ;; Light as bright as it looks: over the line's distance
+          bright (fn [^long i] (/ (sweep-light out i) (aget lens i)))
+          ratio (fn [^long i ^long j]
+                  (let [density (fn [^long i] (/ (double (bright i)) (Math/max (aget turns i) 1e-12)))]
+                    (Math/max 0.1 (Math/min 10.0 (/ (double (density i)) (double (density j)))))))]
+      ;; total and done: the run's light, and its light before this sweep
+      (loop [i 0 k 0 s 0 a 0 b 0 total 0.0 done 0.0]
+        (when (< i n)
+          (if-not (member? i)
+            (do (System/arraycopy out (* i sw) steps (* k sw) sw)
+                (recur (inc i) (inc k) s a b total done))
+            (let [starts? (not (and (pos? i) (aget joined (dec i))))
+                  a (if starts? i a)
+                  b (if starts? (loop [b i] (if (aget joined b) (recur (inc b)) b)) b)
+                  total (double (if starts? (loop [j i t 0.0] (if (<= j (long b)) (recur (inc j) (+ t (double (bright j)))) t)) total))
+                  done (if starts? 0.0 done)
+                  own (double (bright i))
+                  oi (* i sw) o (* s stf)
+                  ^doubles w (aget ws (long (aget out (+ oi 7))))]
+              (System/arraycopy out oi strips o sw)
+              ;; A run's sweeps start where the last one ended
+              (if starts?
+                (do (plane! w out oi ma)
+                    (System/arraycopy ma 0 ms 0 3)
+                    (plane! w out (+ (* (long b) sw) 8) me))
+                (System/arraycopy mb 0 ma 0 3))
+              (plane! w out (+ oi 8) mb)
+              (let [sd (turn-sin ma mb w)]
+                ;; e at the strip's start is x e0 - y e1, at its end z e1 -
+                ;; w e0 (beams.wgsl): as (x - y) e0 - y de and (z - w) e0 +
+                ;; z de, so that the shader needn't take e0 from e1
+                (when (> i a)
+                  (let [x (/ (turn-sin ms mb w) sd) y (/ (turn-sin ms ma w) sd)]
+                    (aset strips (+ o 12) (float (- x y)))
+                    (aset strips (+ o 13) (float y))))
+                (when (< i b)
+                  (let [z (/ (turn-sin ma me w) sd) v (/ (turn-sin mb me w) sd)]
+                    (aset strips (+ o 14) (float (- z v)))
+                    (aset strips (+ o 15) (float z))))
+                (System/arraycopy out (* a sw) strips (+ o 16) 3)
+                (aset strips (+ o 19) (float (Math/signum sd)))
+                (System/arraycopy out (+ (* b sw) 8) strips (+ o 20) 3)
+                (aset strips (+ o 24) (float (/ done own)))
+                (aset strips (+ o 25) (float (/ (- total done own) own)))
+                (aset strips (+ o 26) (float (if (> i a) (ratio (dec i) i) 1.0)))
+                (aset strips (+ o 27) (float (if (< i b) (ratio (inc i) i) 1.0)))
+                (aset strips (+ o 23) (float (ratio a i)))
+                (aset strips (+ o 28) (float (ratio b i))))
+              (recur (inc i) k (inc s) (long a) (long b) total (+ done own))))))
+      [steps (- n m) strips m])))
+
 (defn- steps-data
   "All the projectors' steps in one buffer, as beams.wgsl's Steps, and how
    many there are: [buffer n]. Runs of steps become one each, so the GPU
@@ -374,12 +698,17 @@
    - a beam that turns steadily: steps of the same light, evenly spaced,
      along a line, become a sweep from half a step before the first to
      half a step after the last.
-   :merge? false draws every step as it is (for comparing)."
-  [projectors {:keys [rolling-s shutter-s height merge?] :or {merge? true}}]
+   :merge? false draws every step as it is (for comparing).
+   With :strips {:camera :box}, runs of sweeps that continue each other
+   come out apart, as strips (strip-runs): [buffer n strips-buffer m]. Not
+   with a rolling shutter: a row's window would cut a strip short where
+   its sweeps don't know it."
+  [projectors {:keys [rolling-s shutter-s height merge? strips] :or {merge? true}}]
   (let [total (long (reduce + (map :count projectors)))
         per (long beams/floats-per-step)
         sw (long sweep-floats)
         out (float-array (* (max 1 total) sw))
+        counts (int-array (max 1 total))
         rolling (double (or rolling-s 0.0)) shutter (double shutter-s) height (long height)
         ;; The run of n steps from step i of a, as sweep number at in out;
         ;; still? when it's one step or a still beam's merged ones
@@ -401,7 +730,8 @@
                       (aset out (+ o 3) (float (- (aget a (+ si 3)) (* 0.5 dt))))
                       (aset out (+ o 11) (float (* n dt)))))
                   (dotimes [c 3] (aset out (+ o 4 c) (float (aget light c))))
-                  (aset out (+ o 7) (float projector))))
+                  (aset out (+ o 7) (float projector))
+                  (aset counts (long at) (int n))))
         n (loop [[p & more] projectors pi 0 at 0]
             (if-not p
               at
@@ -438,17 +768,26 @@
                                          (take! k)
                                          (recur (inc k) k 1 true (inc at)))))))))]
                 (recur more (inc pi) (long at)))))
-        b (gpu/direct-buffer (* (max 1 (long n)) sw 4))]
-    (.put (.asFloatBuffer b) out 0 (int (* (long n) sw)))
-    (.limit b (int (* (max 1 (long n)) sw 4)))
-    [b n]))
+        pack (fn [^floats a n per]
+               (let [b (gpu/direct-buffer (* (max 1 (long n)) (long per) 4))]
+                 (.put (.asFloatBuffer b) a 0 (int (* (long n) (long per))))
+                 (.limit b (int (* (max 1 (long n)) (long per) 4)))
+                 b))]
+    (if (and strips merge? (<= rolling 0.0))
+      (let [[steps k runs m] (strip-runs out n counts projectors (:camera strips) (:box strips) shutter)]
+        [(pack steps k sw) k (pack runs m strip-floats) m])
+      [(pack out n sw) n])))
 
-(defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback
+(defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans pipeline-strips ^WGPUBuffer piece-indices ^WGPUBuffer strip-indices
+                        hdr-view ldr ldr-view ldr-readback
                         tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
                 {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
-  (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
-                                          :height (second (:resolution camera))})
+  (let [strips? (if (contains? job :strips?) (:strips? job) (:strips? opts))
+        [data n strip-data m] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
+                                                      :height (second (:resolution camera))
+                                                      :strips (when strips? {:camera camera :box (:box haze)})})
         n (long n)
+        m (long (or m 0))
         low (low-size opts)
         wide-px (:lowres-sweep-px opts)
         pieces (long (min (long max-pieces) (long (or (if (contains? job :along-pieces) (:along-pieces job) (:along-pieces opts)) 0))))
@@ -465,10 +804,16 @@
                       (.setPipeline pass pipeline-fans)
                       (.draw pass 6 (int n) 0 0))
                   (do (.setPipeline pass pipeline)
-                      (.draw pass 6 (int n) 0 0))))
-        st (if (> n (long (:capacity st)))
-             (do (gpu/release! (:steps-buffer st) (:group st) (:low-group st))
-                 (merge st (make-steps-buffer ctx st (* 2 n))))
+                      (.draw pass 6 (int n) 0 0)))
+                ;; The strips per pixel, in either pass: their outlines
+                ;; have no margins between sweeps for vs_pieces to cut
+                (when (pos? m)
+                  (.setPipeline pass pipeline-strips)
+                  (.setIndexBuffer pass strip-indices WGPUIndexFormat/Uint16 0 48)
+                  (.drawIndexed pass 24 (int m) 0 0 0)))
+        st (if (or (> n (long (:capacity st))) (> m (long (:strip-capacity st))))
+             (do (gpu/release! (:steps-buffer st) (:strips-buffer st) (:group st) (:low-group st))
+                 (merge st (make-steps-buffer ctx st (max (long (:capacity st)) (* 2 n)) (max (long (:strip-capacity st)) (* 2 m)))))
              st)]
     (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
                                                          {:wide-px wide-px :mode (if low -1 0) :pieces pieces}))
@@ -477,12 +822,13 @@
                                                                {:size low :wide-px wide-px :mode 1 :pieces pieces})))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
+    (when (pos? m) (gpu/write-buffer! ctx (:strips-buffer st) 0 strip-data))
     (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) (if low 1 0)]) (.flip)))
     (gpu/submit! ctx
                  (fn [encoder]
                    (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
                                      (fn [^WGPURenderPassEncoder pass]
-                                       (when (pos? n)
+                                       (when (or (pos? n) (pos? m))
                                          (draw! pass (:group st)))))
                    ;; Every instance again: the vertex shader keeps the wide
                    ;; sweeps here and drops them from the pass above, which
@@ -491,7 +837,7 @@
                    (when low
                      (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0]}
                                        (fn [^WGPURenderPassEncoder pass]
-                                         (when (pos? n)
+                                         (when (or (pos? n) (pos? m))
                                            (draw! pass (:low-group st))))))
                    ;; No bloom, no glow to make: the tone map adds none of it
                    (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
@@ -571,7 +917,7 @@
    bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well. :merge?
    false draws each step on its own, not runs of them as one (steps-data);
-   :along-pieces, the renderer's option for this frame."
+   :along-pieces and :strips?, the renderer's options for this frame."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []
               (let [st (render! @state job)]
