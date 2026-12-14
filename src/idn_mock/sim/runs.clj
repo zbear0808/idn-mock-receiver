@@ -11,11 +11,11 @@
      along a line, become a sweep from half a step before the first to half
      a step after the last.
 
-   Per projector, sharing nothing: film/frame-at merges each on the core
-   that made its steps, and the renderer only copies them out (it merges
-   the ones that come without, across the cores). The renderer's thread
-   was spending as long on this as the GPU on its beams for 200 projectors
-   on a 4-core laptop (09-performance.md, Pass lists)."
+   Per projector, sharing nothing: the renderer merges them across the
+   cores, where one thread had spent as long on it as the GPU on its beams
+   for 200 projectors on a 4-core laptop; film/frame-at can instead, on
+   the core that made each one's steps (:runs?), and the renderer only
+   copies them out (09-performance.md, Pass lists)."
   (:require [idn-mock.sim.beams :as beams]))
 
 (set! *warn-on-reflection* true)

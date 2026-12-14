@@ -374,9 +374,10 @@
 (def ^:private sweep-floats runs/floats-per-run)
 
 (defn- projector-runs
-  "The projectors' runs (runs/runs), in order: those that came with them
-   for this frame's key (film/frame-at makes them), the rest made across
-   the cores, as frame-at makes the steps."
+  "The projectors' runs (runs/runs), in order: made across the cores, as
+   frame-at makes the steps, but for those that came with them for this
+   frame's key (frame-at's :runs?). Here, in pipelined frames
+   (frame-pipelined!, submit-frame!) they overlap the GPU's frame before."
   [projectors rolling-s shutter-s height merge?]
   (let [k (conj (runs/key-of rolling-s shutter-s height) (boolean merge?))
         make (fn [p] (if (= k (:runs-key p)) p (runs/runs p rolling-s shutter-s height merge?)))

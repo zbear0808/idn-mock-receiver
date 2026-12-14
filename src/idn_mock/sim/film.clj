@@ -106,8 +106,10 @@
 
    Each projector's scanner and steps on a core of its own: they share
    nothing, and a frame waits for the slowest rather than for all of them.
-   Its steps' runs too (idn-mock.sim.runs), which the renderer would
-   otherwise make on its own thread, unless the film's :runs? is false."
+   With the film's :runs? true, its steps' runs too (idn-mock.sim.runs),
+   which the renderer otherwise makes across the cores as it starts the
+   frame: there they overlap the GPU's last frame, here they hold up the
+   next (09-performance.md, Pass lists)."
   [{:keys [scene tracks] :as film} t0 t1 k]
   (let [t0 (long t0) t1 (long t1)
         cam (:camera scene)
@@ -116,7 +118,7 @@
         shutter-s (/ (shutter-ns cam) 1e9)
         rolling-s (/ (rolling-ns cam) 1e9)
         height (second (:resolution cam))
-        runs? (not (false? (:runs? film)))
+        runs? (true? (:runs? film))
         one (fn [tr p]
               (let [[tr samples] (track/window tr t0 t1)
                     s (beams/steps p samples t0 t1 opts)]

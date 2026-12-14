@@ -8,7 +8,8 @@
                                [--modes phases,video,preview] [--frames 12] [--warmup 4]
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
-                               [--lowres-sweep-px P] [--along-pieces K]
+                               [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
+                               [--pass-lists on|off] [--runs-in-frame]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -28,7 +29,10 @@
    nothing (the frame's fixed cost); --no-gpu times the CPU only; --profile
    needs clj-async-profiler on the classpath (and -Djdk.attach.allowAttachSelf).
    --along-pieces K works the haze out per vertex, K pieces a beam
-   (render/renderer's :along-pieces).
+   (render/renderer's :along-pieces), --along-pieces-half K the half size's
+   own count, --pass-lists on|off the renderer's :pass-lists?;
+   --runs-in-frame makes the steps' runs with the steps, on the producer's
+   side (film/frame-at's :runs?), not in the renderer.
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
    --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
@@ -213,8 +217,9 @@
                (:step-px scene) (assoc :step-px (:step-px scene))
                (:merge? scene) (assoc :merge? true))
         shutter-s (/ (film/shutter-ns cam) 1e9) rolling-s (/ (film/rolling-ns cam) 1e9)
-        ;; As film/frame-at: each projector's runs where its steps are made
-        runs? (not (:render-runs? scene))
+        ;; As film/frame-at with :runs?: each projector's runs where its
+        ;; steps are made
+        runs? (:frame-runs? scene)
         a (System/nanoTime)
         windows (map-par parallel? #(track/window % t0 t1) tracks)
         track-ms (ms a)
@@ -450,7 +455,7 @@
   (let [s (cond-> (film/with-camera (rig n camera opts) {:resolution [width height]})
             step-px (assoc :step-px step-px)
             (:merge? opts) (assoc :merge? true)
-            (:render-runs? opts) (assoc :render-runs? true)
+            (:frame-runs? opts) (assoc :frame-runs? true)
             (:reference-cpu? opts) (assoc :reference-cpu? true)
             (:sheets-gpu? opts) (assoc :sheets-gpu? true))
         start-ns 0]
@@ -590,7 +595,7 @@
       "--pipelined" (do (swap! renderer-opts assoc :timestamps? false) (recur (rest all) (assoc o :pipelined? true)))
       "--no-timestamps" (do (swap! renderer-opts assoc :timestamps? false) (recur (rest all) o))
       "--merge" (recur (rest all) (assoc o :merge? true))
-      "--runs-in-render" (recur (rest all) (assoc o :render-runs? true))
+      "--runs-in-frame" (recur (rest all) (assoc o :frame-runs? true))
       "--along-pieces" (do (swap! renderer-opts assoc :along-pieces (parse-long b)) (recur more o))
       "--along-pieces-half" (do (swap! renderer-opts assoc :along-pieces-half (parse-long b)) (recur more o))
       "--pass-lists" (do (swap! renderer-opts assoc :pass-lists? (not= "off" b)) (recur more o))
