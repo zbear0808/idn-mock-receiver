@@ -13,13 +13,16 @@
 (def ^:private usage
   "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
                                 [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
+                                [--lowres-sweep-px P] [--along-pieces K]
 
   Starts the units the scene names (on --host, default 0.0.0.0), and shows
   what they're sent, live, in the scene. Saving the scene file updates it.
   Drag to orbit, scroll to zoom, shift-drag to pan; C: the scene's camera,
   O: the overlay, P: copy the camera. --max-fps (default 60) caps the
   render; 0 renders as fast as it can, and the status line shows the
-  headroom.
+  headroom. --lowres-sweep-px and --along-pieces as for render, but no
+  pieces by default: at the preview's size (half the camera's) they cost
+  more than the half size leaves them to save.
 
 clj -M:<platform>:sim render [options]
 
@@ -34,7 +37,11 @@ clj -M:<platform>:sim render [options]
   --preset P           x264's preset (default veryfast; slow is smaller, slower)
   --crf N              x264 quality (default 16)
   --bitrate B          the videotoolbox encoders' (default 40M, 30M for HEVC)
-  --ffmpeg PATH        default: ffmpeg on the PATH")
+  --ffmpeg PATH        default: ffmpeg on the PATH
+  --lowres-sweep-px P  sweeps wider than P px drawn at half size (default 6;
+                       0 draws all at full size, sharper and slower)
+  --along-pieces K     the haze along each beam worked out at K pieces of it,
+                       not every pixel (default 16; 0 every pixel)")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))
@@ -56,6 +63,8 @@ clj -M:<platform>:sim render [options]
                          (recur more (assoc opts :resolution [(parse-long w) (parse-long h)])))
         "--audio" (recur more (assoc opts :audio b))
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
+        "--lowres-sweep-px" (recur more (assoc opts :lowres-sweep-px (num)))
+        "--along-pieces" (recur more (assoc opts :along-pieces (long (num))))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
@@ -88,7 +97,11 @@ clj -M:<platform>:sim render [options]
         ffmpeg (when (video/ffmpeg-available? ffmpeg) ffmpeg)
         w (video/writer (assoc opts :ffmpeg ffmpeg :width width :height height :fps (:fps cam) :out out))
         ;; Offline, a frame of a big rig may take seconds: wait a minute
-        r (render/renderer {:width width :height height :timeout-ms 60000})
+        ;; Pieces as well as the half size: at 1080p as fast as the half
+        ;; size alone, and closer to the per-pixel frame where beams pass
+        ;; the lens (09-performance.md, "Both approximations")
+        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16}
+                                  (select-keys opts [:lowres-sweep-px :along-pieces])))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -157,7 +170,8 @@ clj -M:<platform>:sim render [options]
                 (doseq [r (:units (:units l))]
                   (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
-                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s]))]
+                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
+                                                                                                   :lowres-sweep-px :along-pieces]))]
                   @done
                   (close)
                   (stop-live! l)))

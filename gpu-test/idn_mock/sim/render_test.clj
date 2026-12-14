@@ -12,6 +12,10 @@
 
 (def ^:dynamic *r* nil)
 
+(def ^:dynamic *pieces*
+  ;; The renderer's :along-pieces for render-job: nil, the haze per pixel
+  nil)
+
 (use-fixtures :once (fn [f]
                       (let [r (render/renderer {:width w :height h})]
                         (try (binding [*r* r] (f))
@@ -47,7 +51,7 @@
                                   :beam (:beam p) :wavelength-nm (:wavelength-nm p)))
                          (:projectors s) per-projector)]
     (render/frame! *r* (merge {:camera cam :haze (:haze s) :projectors projectors
-                               :shutter-s (/ shutter-ns 1e9) :float? true}
+                               :shutter-s (/ shutter-ns 1e9) :float? true :along-pieces *pieces*}
                               (dissoc extra :window-ns)))))
 
 (defn- render
@@ -265,3 +269,72 @@
           (is (pos? (total whole)))
           (is (same? half whole))))
       (finally (render/close! full)))))
+
+;; The haze per vertex
+
+(defn- profile
+  "The light in 8-column bins: along a beam across the image."
+  [img]
+  (mapv #(reduce + %) (partition 8 (map #(column img %) (range w)))))
+
+(deftest the-haze-in-pieces-is-the-haze-per-pixel-test
+  ;; :along-pieces 16 works out what changes along a beam at the ends of
+  ;; pieces of it, not at every pixel: its light, all of it and along it, is
+  ;; the per-pixel shader's to a few percent. Lumpy haze is the worst for it
+  ;; (the noise finer than a piece is lost) and a beam coming at the camera
+  ;; (the forward lobe is a few pixels where it's seen end on). The same
+  ;; with the wide sweeps at half size (the fixture's renderer), each pass
+  ;; drawing its own in pieces: against the per-pixel shader at full size,
+  ;; as the half size's own error near the lens (a sweep past it at 0.6 m
+  ;; is 24% too bright per pixel at half size) would hide the pieces'
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        ;; From the box's far end, past the lens 0.6 m to its side
+        past-the-lens (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
+        ;; Across the view half a metre in front of the lens
+        before-the-lens (assoc-in forward [:projectors 0 :position] [-30 3 9.5])
+        ;; From just behind the camera, away from it
+        from-behind (-> forward (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    (try
+      (doseq [[what s smp extra] [["even haze" base [(samples 0 0 0 2)]]
+                                  ["lumpy haze" lumpy [(samples 0 0 0 2)]]
+                                  ["forward scattering" forward [(samples 0 0 0 2)]]
+                                  ["a sweep in even haze" base [sweep]]
+                                  ["a sweep in lumpy haze" lumpy [sweep]]
+                                  ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
+                                  ["a sweep, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
+                                  ["past the lens" past-the-lens [(samples 0 0 0 2)]]
+                                  ["sweeping past the lens" past-the-lens [(samples -0.02 0.02 0 5)]]
+                                  ["before the lens" before-the-lens [(samples 0 0 0 2)]]
+                                  ["from behind the camera" from-behind [(samples 0 0 0 2)]]
+                                  ;; The camera inside the sweep: fs_main draws it
+                                  ["sweeping across the lens" from-behind [(samples -0.02 0.02 0.01 5)]]]]
+        (testing what
+          (let [per-pixel (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
+                t (total per-pixel)]
+            (is (pos? t))
+            (doseq [[size r] [["at full size" full] ["wide sweeps at half size" *r*]]]
+              (testing size
+                (let [pieces (binding [*r* r] (render s smp (assoc extra :along-pieces 16)))
+                      off (map #(Math/abs (- (double %1) (double %2))) (profile per-pixel) (profile pieces))]
+                  (is (< (Math/abs (- 1.0 (/ (total pieces) t))) 0.05) (str "all of it: " (total pieces) " against " t))
+                  (is (< (reduce + off) (* 0.1 t)) "along it")
+                  (is (< (apply max off) (* 0.03 t)) "and no stretch of it much off")))))))
+      (finally (render/close! full)))))
+
+(deftest the-physics-holds-in-pieces-test
+  ;; All but drifting-haze-test's contrast along the beam: its noise has 1 m
+  ;; cells (octaves down to 25 cm) over 27 m of beam in view, and 16 pieces
+  ;; smooth it, the brightest column over the dimmest going from 1.77 to
+  ;; about 1.5 (1.47 to 1.62 for 8 to 64 pieces, as the knots fall). The
+  ;; test above has the default 2 m noise
+  (binding [*pieces* 16]
+    (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+               #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'forward-scattering-test
+               #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+               #'a-sweep-is-its-steps-test]]
+      (t))))
