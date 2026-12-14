@@ -211,16 +211,17 @@ struct Outline {
 fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   var ol: Outline;
   ol.lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
-  // How far each line's outline goes on past its ends (vs_main)
-  var ext = array<vec2f, 3>();
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
   if (COMPACT) {
-    let t0 = tightened(ol.lines[0], o, s.dir, beam);
-    let t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
-    let t2 = tightened(ol.lines[2], o, s.dir1, beam);
+    t0 = tightened(ol.lines[0], o, s.dir, beam);
+    t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
+    t2 = tightened(ol.lines[2], o, s.dir1, beam);
     ol.lines[0].half = t0.xy;
     ol.lines[1].half = t1.xy;
     ol.lines[2].half = t2.xy;
-    ext = array<vec2f, 3>(t0.zw, t1.zw, t2.zw);
   }
   var axis = vec2f(0.0);
   ol.ok = false;
@@ -233,16 +234,42 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   ol.n = vec2f(-ol.u.y, ol.u.x);
   ol.near = vec3f(1e9, 1e9, -1e9);
   ol.far = vec3f(-1e9, 1e9, -1e9);
+  if (COMPACT) {
+    var e = Ends(ol.near, ol.far);
+    e = widened(e, ol.lines[0], t0, ol.u, ol.n);
+    e = widened(e, ol.lines[1], t1, ol.u, ol.n);
+    e = widened(e, ol.lines[2], t2, ol.u, ol.n);
+    ol.near = e.near;
+    ol.far = e.far;
+    return ol;
+  }
   for (var i = 0; i < 3; i++) {
     let l = ol.lines[i];
     if (!l.ok) { continue; }
     let a0 = dot(l.ends.xy, ol.u); let n0 = dot(l.ends.xy, ol.n);
     let a1 = dot(l.ends.zw, ol.u); let n1 = dot(l.ends.zw, ol.n);
-    let past = select(l.half, ext[i], COMPACT);
-    ol.near = vec3f(min(ol.near.x, a0 - past.x), min(ol.near.y, n0 - l.half.x), max(ol.near.z, n0 + l.half.x));
-    ol.far = vec3f(max(ol.far.x, a1 + past.y), min(ol.far.y, n1 - l.half.y), max(ol.far.z, n1 + l.half.y));
+    ol.near = vec3f(min(ol.near.x, a0 - l.half.x), min(ol.near.y, n0 - l.half.x), max(ol.near.z, n0 + l.half.x));
+    ol.far = vec3f(max(ol.far.x, a1 + l.half.y), min(ol.far.y, n1 - l.half.y), max(ol.far.z, n1 + l.half.y));
   }
   return ol;
+}
+
+// A trapezoid's near and far ends in (along u, across n): along, across
+// min, across max (outline_of)
+struct Ends {
+  near: vec3f,
+  far: vec3f,
+}
+
+// e grown over line l with the compact kernel's widths t (tightened): line
+// by line, not looping over an array, which the GPU kept in memory (4 ms
+// of vs_main's at N = 200)
+fn widened(e: Ends, l: Line, t: vec4f, u: vec2f, n: vec2f) -> Ends {
+  if (!l.ok) { return e; }
+  let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+  let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+  return Ends(vec3f(min(e.near.x, a0 - t.z), min(e.near.y, n0 - t.x), max(e.near.z, n0 + t.x)),
+              vec3f(max(e.far.x, a1 + t.w), min(e.far.y, n1 - t.y), max(e.far.z, n1 + t.y)));
 }
 
 fn clip_of(q: vec2f) -> vec4f {
@@ -304,17 +331,14 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     if (wide != (frame.shutter.w > 0.0)) { return off_screen(); }
   }
 
-  // How far each line's outline goes on past its ends: the compact kernel's
-  // are its own (tightened), the Gaussian's its half-widths
-  var ext = array<vec2f, 3>();
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
   if (COMPACT) {
-    let t0 = tightened(lines[0], o, s.dir, beam);
-    let t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
-    let t2 = tightened(lines[2], o, s.dir1, beam);
-    lines[0].half = t0.xy;
-    lines[1].half = t1.xy;
-    lines[2].half = t2.xy;
-    ext = array<vec2f, 3>(t0.zw, t1.zw, t2.zw);
+    t0 = tightened(lines[0], o, s.dir, beam);
+    t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+    t2 = tightened(lines[2], o, s.dir1, beam);
   }
 
   let len = length(axis);
@@ -326,14 +350,22 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   // widen all of its length
   var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
   var far = vec3f(-1e9, 1e9, -1e9);
-  for (var i = 0; i < 3; i++) {
-    let l = lines[i];
-    if (!l.ok) { continue; }
-    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
-    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
-    let past = select(l.half, ext[i], COMPACT);
-    near = vec3f(min(near.x, a0 - past.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
-    far = vec3f(max(far.x, a1 + past.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+  if (COMPACT) {
+    var e = Ends(near, far);
+    e = widened(e, lines[0], t0, u, n);
+    e = widened(e, lines[1], t1, u, n);
+    e = widened(e, lines[2], t2, u, n);
+    near = e.near;
+    far = e.far;
+  } else {
+    for (var i = 0; i < 3; i++) {
+      let l = lines[i];
+      if (!l.ok) { continue; }
+      let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+      let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+      near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+      far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+    }
   }
 
   // Two triangles over it, from bit masks: no vertex buffer
