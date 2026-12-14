@@ -15,6 +15,7 @@
                                 [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
                                 [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
                                 [--pass-lists on|off] [--support-sigmas K] [--method M]
+                                [--strips on|off]
 
   Starts the units the scene names (on --host, default 0.0.0.0), and shows
   what they're sent, live, in the scene. Saving the scene file updates it.
@@ -22,9 +23,9 @@
   O: the overlay, P: copy the camera. --max-fps (default 60) caps the
   render; 0 renders as fast as it can, and the status line shows the
   headroom. --lowres-sweep-px, --along-pieces, --along-pieces-half,
-  --pass-lists, --support-sigmas and --method as for render, but no
-  pieces by default: at the preview's size (half the camera's) they cost
-  more than the half size leaves them to save.
+  --pass-lists, --support-sigmas, --method and --strips as for render,
+  but no pieces by default: at the preview's size (half the camera's)
+  they cost more than the half size leaves them to save.
 
 clj -M:<platform>:sim render [options]
 
@@ -54,7 +55,11 @@ clj -M:<platform>:sim render [options]
                        a pixel at a time from each projector's map of its
                        light, twice the frames from the side of a big rig;
                        the full size as scattered, what the gather leaves
-                       at half size per pixel")
+                       at half size per pixel
+  --strips on|off      runs of a projector's sweeps drawn as strips, without
+                       the margins between them (default on: 1.3 to 4 times
+                       the frames for big rigs; off can be quicker for a few
+                       projectors on a fast GPU with a slow CPU)")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))
@@ -82,6 +87,7 @@ clj -M:<platform>:sim render [options]
         "--pass-lists" (recur more (assoc opts :pass-lists? (case b "on" true "off" false (fail! "--pass-lists is on or off, not" b))))
         "--support-sigmas" (recur more (assoc opts :support-sigmas (num)))
         "--method" (recur more (assoc opts :method (or (#{:scatter :gather} (keyword b)) (fail! "--method is scatter or gather, not" b))))
+        "--strips" (recur more (assoc opts :strips? (case b "on" true "off" false (fail! "--strips is on or off, not" b))))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
@@ -117,9 +123,10 @@ clj -M:<platform>:sim render [options]
         ;; Pieces as well as the half size: at 1080p as fast as the half
         ;; size alone, and closer to the per-pixel frame where beams pass
         ;; the lens (09-performance.md, "Both approximations")
-        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16}
+        ;; And strips: 09-performance.md, "Strips"
+        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
                                   (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                     :support-sigmas :method])))
+                                                     :support-sigmas :method :strips?])))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -190,7 +197,7 @@ clj -M:<platform>:sim render [options]
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
                       close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
                                                                                                    :lowres-sweep-px :along-pieces
-                                                                                                   :along-pieces-half :pass-lists? :support-sigmas :method]))]
+                                                                                                   :along-pieces-half :pass-lists? :support-sigmas :method :strips?]))]
                   @done
                   (close)
                   (stop-live! l)))

@@ -362,7 +362,8 @@
   ;; With :pass-lists? each draw runs only its own pass's instances, sorted
   ;; on the GPU, in their order: the same image to the bit, at full size
   ;; and with the half size, per pixel and in pieces, with the Gaussian
-  ;; and the compact kernel (whose module makes its own lists). The lumpy
+  ;; and the compact kernel (whose module makes its own lists), and with
+  ;; strips (theirs, a strip whole in one list). The lumpy
   ;; forward haze of the pieces' test, steps, sweeps, a rolling shutter, a
   ;; sweep across the lens (kept at full size), several projectors at once
   (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
@@ -382,9 +383,10 @@
                                   ["three projectors" three [sweep (samples -0.1 0.1 -0.1 5) (samples 0 0 0.05 2)]]]
               [size r] [["at full size" full] ["wide sweeps at half size" *r*]]
               pieces [0 16]
-              kernel [nil support]]
-        (testing (str what ", " size ", " pieces " pieces" (when kernel ", the compact kernel"))
-          (let [job (assoc extra :along-pieces pieces :support-sigmas kernel)
+              kernel [nil support]
+              strips? [false true]]
+        (testing (str what ", " size ", " pieces " pieces" (when kernel ", the compact kernel") (when strips? ", strips"))
+          (let [job (assoc extra :along-pieces pieces :support-sigmas kernel :strips? strips?)
                 off (binding [*r* r] (render s smp (assoc job :pass-lists? false)))
                 on (binding [*r* r] (render s smp (assoc job :pass-lists? true)))]
             (is (pos? (total off)))
@@ -537,7 +539,8 @@
   ;; leaves at half size per pixel, the compact kernel on all that's
   ;; scattered. Against the per-pixel shader at full size with the same
   ;; kernel, the gather's own tolerances (gathered-sweeps-are-scattered-
-  ;; ones-test); the lists change nothing, to the bit; a sweep fanning across
+  ;; ones-test); strips are drawn as scattered, the gather having the rest;
+  ;; the lists change nothing, to the bit; a sweep fanning across
   ;; the lens is drawn once, at full size, as scattered in pieces; with no
   ;; half size the pieces don't apply; a rolling shutter is scattered, with
   ;; the rest as asked
@@ -553,7 +556,9 @@
                :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
         combos [["16 pieces" {:along-pieces 16}]
                 ["the compact kernel" {:support-sigmas support}]
-                ["16 pieces, the compact kernel" {:along-pieces 16 :support-sigmas support}]]]
+                ["16 pieces, the compact kernel" {:along-pieces 16 :support-sigmas support}]
+                ["strips" {:strips? true}]
+                ["strips, 16 pieces" {:along-pieces 16 :strips? true}]]]
     (try
       (doseq [[what s smp] [["a sweep in lumpy haze" lumpy [sweep]]
                             ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
@@ -561,14 +566,17 @@
                             ["three projectors" three [sweep (samples -0.1 0.1 -0.1 5) (samples 0 0 0.05 2)]]]
               [combo extra] combos]
         (testing (str what ", " combo)
-          (let [reference (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
+          (let [reference (binding [*r* full] (render s smp (assoc extra :along-pieces 0 :strips? false)))
                 t (total reference)
                 listed (binding [*r* gather] (render s smp (assoc extra :pass-lists? true)))
                 unlisted (binding [*r* gather] (render s smp (assoc extra :pass-lists? false)))
                 off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile listed))]
             (is (pos? t))
             (is (same? listed unlisted) "the lists change nothing")
-            (is (not (same? listed (render s smp extra))) "it was gathered")
+            ;; Stripped, all of a sweep that's one strip is scattered
+            (if (:strips? extra)
+              (is (not (same? listed (binding [*r* gather] (render s smp (assoc extra :strips? false))))) "it was stripped")
+              (is (not (same? listed (render s smp extra))) "it was gathered"))
             (is (< (Math/abs (- 1.0 (/ (total listed) t))) 0.05) (str "all of it: " (total listed) " against " t))
             (is (< (reduce + off) (* 0.1 t)) "along it")
             (is (< (apply max off) (* 0.05 t)) "and no stretch of it much off"))))
@@ -587,3 +595,117 @@
           (let [smp [(samples -0.1 0.1 -0.1 5)] job (assoc extra :rolling-s (/ shutter-ns 1e9))]
             (is (same? (binding [*r* gather] (render lumpy smp job)) (render lumpy smp job))))))
       (finally (render/close! gather) (render/close! gather-full) (render/close! full)))))
+
+;; Strips
+
+(defn- circle
+  "A circle of n samples over the shutter, radius r about [0 cy], white: a
+   cone."
+  [r cy n]
+  (let [a (fn [i] (* 2 Math/PI (/ i (double (dec n)))))]
+    {:n n
+     :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
+     :x (double-array (for [i (range n)] (* r (Math/cos (a i)))))
+     :y (double-array (for [i (range n)] (+ cy (* r (Math/sin (a i))))))
+     :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))}))
+
+(defn- to-and-fro
+  "A line swept from x0 to x1 and back over the shutter at y: a sheet."
+  [x0 x1 y n]
+  (assoc (samples x0 x1 y n)
+         :x (double-array (for [i (range n)] (let [u (/ i (double (dec n)))] (+ x0 (* (- x1 x0) (- 1.0 (Math/abs (- (* 2 u) 1.0))))))))))
+
+(def ^:private strip-cases
+  ;; [what scene samples strips?]: strips? whether any sweeps join
+  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        ;; In the haze and on the image: its sweeps meet at its point
+        in-the-box (assoc-in forward [:projectors 0 :position] [-8 2 -2])
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    [["a sweep, even haze" base [sweep] true]
+     ["a sweep, lumpy haze" lumpy [sweep] true]
+     ["a sheet, to and fro" lumpy [(to-and-fro -0.1 0.1 -0.1 41)] true]
+     ["a cone" forward [(circle 0.1 0 126)] true]
+     ["a cone from in the haze" in-the-box [(circle 0.1 0 126)] true]
+     ["a sheet from in the haze" in-the-box [(to-and-fro -0.1 0.1 -0.1 41)] true]
+     ;; Its plane all but through the camera; in it, nothing joins
+     ["nearly edge on" lumpy [(samples -0.2 0.2 0.02 2)] true]
+     ["edge on" lumpy [(samples -0.2 0.2 0 2)] false]
+     ["half a metre before the lens" (assoc-in forward [:projectors 0 :position] [-30 3 9.5]) [(samples -0.1 0.1 -0.05 5)] true]
+     ;; Its sweeps fan out across the image: drawn as they are
+     ["sweeping past the lens" (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
+      [(samples -0.02 0.02 0 5)] false]]))
+
+(deftest a-strip-is-its-sweeps-test
+  ;; :strips? true draws runs of sweeps that go on into each other without
+  ;; margins between them, a pixel shaded by one of them for the light of
+  ;; the whole run: the sweeps' light and the steps', at full size and with
+  ;; the half size. A little more than either, as their quads cut off the
+  ;; Gaussian's tails past 2.5 sigmas (1.2% of a beam's light) and a strip
+  ;; keeps them between its sweeps: with quads twice as wide the three
+  ;; agree to 0.01% (09-performance.md, Strips)
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
+    (try
+      (doseq [[what s smp joins?] strip-cases
+              [size r] [["with the half size" *r*] ["at full size" full]]]
+        (testing (str what ", " size)
+          (binding [*r* r]
+            (let [sweeps (render s smp)
+                  strips (render s smp {:strips? true})
+                  steps (render s smp {:merge? false})]
+              (is (pos? (total sweeps)))
+              ;; Past the lens the half size itself is a quarter too bright
+              ;; (the-haze-in-pieces-is-the-haze-per-pixel-test): unjoined,
+              ;; it's the sweeps' frame
+              (if-not joins?
+                (is (same? sweeps strips) "drawn as sweeps")
+                (do (is (not (same? sweeps strips)) "drawn as strips")
+                    (is (< (Math/abs (- 1.0 (/ (total strips) (total sweeps)))) 0.02)
+                        (str "strips " (total strips) ", sweeps " (total sweeps)))
+                    (is (< (Math/abs (- 1.0 (/ (total strips) (total steps)))) 0.025)
+                        (str "strips " (total strips) ", steps " (total steps)))
+                    (is (close-images? strips sweeps 0.02))))))))
+      (finally (render/close! full)))))
+
+(deftest strips-and-the-rolling-shutter-test
+  ;; A row's window would cut a strip short where its sweeps don't know
+  ;; it: with a rolling shutter the sweeps are drawn as they are
+  (let [s (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+        smp [(samples -0.1 0.1 -0.1 5)]
+        rolling {:rolling-s (/ shutter-ns 1e9)}]
+    (is (not (same? (render s smp) (render s smp {:strips? true}))) "without it, strips")
+    (is (same? (render s smp rolling) (render s smp (assoc rolling :strips? true))))))
+
+(deftest strips-with-the-haze-in-pieces-test
+  ;; With :along-pieces the strips are still shaded per pixel, the rest in
+  ;; pieces: the light of the pieces alone
+  (doseq [[what s smp joins?] strip-cases :when joins?]
+    (testing what
+      (let [pieces (render s smp {:along-pieces 16})
+            both (render s smp {:along-pieces 16 :strips? true})]
+        (is (< (Math/abs (- 1.0 (/ (total both) (total pieces)))) 0.025)
+            (str "strips and pieces " (total both) ", pieces " (total pieces)))))))
+
+(deftest the-physics-holds-in-strips-test
+  ;; The physics tests with every run of sweeps a strip, the half size on
+  ;; (the fixture's renderer, strips on)
+  (let [r (render/renderer {:width w :height h :strips? true})]
+    (try
+      (binding [*r* r]
+        (doseq [t [#'a-still-beam-lands-where-the-camera-says-test #'light-follows-power-test #'a-fan-is-its-beams-test
+                   #'light-stops-at-the-haze-test #'farther-is-dimmer-test #'drifting-haze-test #'forward-scattering-test
+                   #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
+                   #'a-sweep-is-its-steps-test]]
+          (t)))
+      (finally (render/close! r)))))
+
+(deftest strips-and-the-compact-kernel-test
+  ;; The strips' closed form across is the Gaussian's: with the compact
+  ;; kernel the sweeps are drawn as they are, in pieces or not
+  (doseq [[what s smp] strip-cases
+          pieces [0 16]]
+    (testing (str what ", " pieces " pieces")
+      (let [job {:support-sigmas support :along-pieces pieces}]
+        (is (same? (render s smp job) (render s smp (assoc job :strips? true))))))))

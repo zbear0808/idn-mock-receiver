@@ -279,7 +279,8 @@
    :snapshot a PNG to save the window to after :after-s seconds (then it
    closes, for the README's picture and for checking by eye),
    :lowres-sweep-px, :along-pieces, :along-pieces-half, :pass-lists?,
-   :support-sigmas and :method for the renderer (its defaults).
+   :support-sigmas, :method and :strips? for the renderer (its defaults,
+   but strips on: 09-performance.md, Strips).
    on-close is called when the window is closed. Returns a function that
    closes everything it started."
   [scene-file units feed on-close & [{:keys [size latency-ms max-fps snapshot after-s] :or {latency-ms 50 max-fps 60 after-s 5} :as opts}]]
@@ -287,9 +288,9 @@
         [cw ch] (get-in s [:camera :resolution])
         [width height] (or size [(quot (long cw) 2) (quot (long ch) 2)])
         *ui (atom {:problems [] :selected nil})
-        r (render/renderer (merge {:width width :height height :format :bgra8unorm}
+        r (render/renderer (merge {:width width :height height :format :bgra8unorm :strips? true}
                                   (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                     :support-sigmas :method])))
+                                                     :support-sigmas :method :strips?])))
         ctx {:r r :feed feed :units (:units units) :width width :height height
              :latency-ns (* 1000000 (long latency-ms))
              :max-fps max-fps

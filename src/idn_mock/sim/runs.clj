@@ -153,12 +153,22 @@
   [rolling-s shutter-s height]
   [(double (or rolling-s 0.0)) (double shutter-s) (long height)])
 
+(defn- run-counts
+  "How many of the c steps each of the m runs (starts from run-starts) has."
+  ^ints [c ^ints starts m]
+  (let [m (long m) mask (dec (long still-bit))
+        out (int-array (max 1 m))]
+    (dotimes [r m]
+      (let [e (if (< (inc r) m) (bit-and (aget starts (inc r)) mask) (long c))]
+        (aset out r (int (- e (bit-and (aget starts r) mask))))))
+    out))
+
 (defn runs
   "Projector steps' (beams/steps: :steps float[], :count) runs, for a frame
    whose rows open over rolling-s, each for shutter-s, height rows:
-   {:runs float[] :run-count n :runs-key (key-of ...)}, the projector
-   number in each 0 (the renderer writes it). merge? false: each step its
-   own."
+   {:runs float[] :run-count n :counts int[] (the steps in each)
+   :runs-key (key-of ...)}, the projector number in each 0 (the renderer
+   writes it). merge? false: each step its own."
   ([projector-steps rolling-s shutter-s height] (runs projector-steps rolling-s shutter-s height true))
   ([{:keys [steps count]} rolling-s shutter-s height merge?]
    (let [k (key-of rolling-s shutter-s height)
@@ -166,4 +176,4 @@
          [starts m] (run-starts steps c merge? k)
          m (long m)
          out (emit! steps c starts m (float-array (* m (long floats-per-run))))]
-     {:runs out :run-count m :runs-key (conj k (boolean merge?))})))
+     {:runs out :run-count m :counts (run-counts c starts m) :runs-key (conj k (boolean merge?))})))
