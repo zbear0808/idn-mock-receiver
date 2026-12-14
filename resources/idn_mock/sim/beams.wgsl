@@ -616,45 +616,53 @@ fn endcap(x: f32) -> f32 {
 // u_hi: where it crosses the pixel, the Gaussian across picking out the
 // beams within a few sigmas of there. Unless all of that part is within a
 // sigma or two (floor, sigma's floor in pixels), as when a sweep is seen
-// all but edge on: then every beam of it reaches the pixel about as much,
-// the crossing means little (edge on, there's none), and the light along
-// is taken at the Gaussian's centroid over the sweep, the mean of the
-// normal truncated to [ea, eb]; for light along that changes linearly
-// across it, the exact integral. Its crossing, or the end nearer it, left
-// a sweep coming at the camera past the lens at 0.25 to 1 m, tilted a
-// degree off edge on, 2% over its steps, the beams' distances from the
-// camera going 4x across it; the centroid, 0.9%. From 2 sigmas to 1 the
-// one goes over into the other, and past 2 it's the crossing, as it was
-fn sweep_u(e0: f32, de: f32, u_lo: f32, u_hi: f32, floor: f32) -> f32 {
+// all but edge on, and the light along differs across it: then every beam
+// of it reaches the pixel about as much, the crossing means little (edge
+// on, there's none), and the light along is taken at the Gaussian's
+// centroid over the sweep, the mean of the normal truncated to [ea, eb]
+// (to second order in its width); for light along that changes linearly
+// across the sweep, the exact integral. A sweep coming at the camera past
+// the lens at 0.25 to 1 m, tilted a degree off edge on, was 2% over its
+// steps with the crossing, 0.9% with the centroid. The light along goes as
+// one over the camera's distance from the beam's line, its ends' lens0 and
+// lens1: within 5% of each other, as for nearly every sweep, it's the
+// crossing, as it was: the centroid for every sweep within two sigmas
+// cost the M1 20% of a big rig's frame from the side as the truncated
+// normal's mean, 6% to second order. From 2 sigmas to 1 the one goes over
+// into the other
+fn sweep_u(e0: f32, de: f32, u_lo: f32, u_hi: f32, floor: f32, lens0: f32, lens1: f32) -> f32 {
   if (abs(de) <= 1e-6) { return 0.5; }
   let u = clamp(-e0 / de, u_lo, u_hi);
+  if (max(lens0, lens1) <= 1.05 * min(lens0, lens1)) { return u; }
   let ea = e0 + u_lo * de;
   let eb = e0 + u_hi * de;
   let range = abs(eb - ea) / floor;
   if (range >= 2.0) { return u; }
-  let a = min(ea, eb) / floor;
-  let b = max(ea, eb) / floor;
-  let mass = normal_between(a, b);
-  if (mass <= 1e-6) { return u; }
-  let mean = floor * (exp(-0.5 * a * a) - exp(-0.5 * b * b)) / (2.5066283 * mass);
+  let mean = 0.5 * (ea + eb) * (1.0 - range * range / 12.0);
   return mix(u, clamp((mean - e0) / de, u_lo, u_hi), min(2.0 - range, 1.0));
 }
 
 // How far past the beam's ends (pixels) a sweep's pixel is, where its
-// beam is the one at u, e pixels off the pixel, and point the beam's
-// nearest to the ray: past as fs_main finds it, from how far along the
+// beam is the one at u (the pixel ea to eb off its beams' planes) and
+// point the beam's nearest to the ray: past as fs_main finds it, from how far along the
 // beam the nearest point would be, unless the beam's own distance from the
 // ray there, as a still beam has it (d, its steps' light), is three sigmas
 // or more beyond what e and past make of it. Then that beam leaves the
 // pixel as dark as its steps would: the ray meets its line behind the
 // camera (s held at 1 cm), or nearly runs along it, coming at the camera,
 // where half a pixel off the beam's plane moves the nearest point tens of
-// metres along it, to just before the lens. Either put a spike where a
+// metres along it, to just before the lens (only then, sin alpha under
+// 0.1 or s held, is it looked at). Either put a spike where a
 // sweep seen edge on starts: 38% more light than its steps at full size,
 // four times at half (09-performance.md, All together). Closer than that
 // it's fs_main's own past: a sweep fanning out is a pixel or so off its
 // own linear e, and its steps' light is the linear e's
-fn edge_past(past: f32, cam: vec3f, ray: vec3f, point: vec3f, s: f32, pa: f32, e: f32, sigma: f32) -> f32 {
+fn edge_past(past: f32, cam: vec3f, ray: vec3f, point: vec3f, s: f32, pa: f32, ea: f32, eb: f32, sigma: f32, sin_alpha: f32) -> f32 {
+  // Nearly every pixel: the ray well off along the beam, in front of the
+  // camera (s isn't held)
+  if (sin_alpha >= 0.1 && s > 0.01) { return past; }
+  // The nearest the pixel is to the planes of the sweep's beams
+  let e = select(min(abs(ea), abs(eb)), 0.0, ea * eb <= 0.0);
   let d = length(cam + ray * s - point) / (s * pa);
   if (d > sqrt(e * e + past * past) + 3.0 * sigma) { return sqrt(d * d - e * e); }
   return past;
@@ -688,13 +696,14 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
   var dir = in.dir0;
   var e0 = 0.0;
   var e1 = 0.0;
-  var u = 0.0;
   if (duration > 0.0) {
     let m0 = cross(w, in.dir0);
     let m1 = cross(w, in.dir1);
-    e0 = dot(ray, m0) / (max(length(m0), 1e-9) * pa);
-    e1 = dot(ray, m1) / (max(length(m1), 1e-9) * pa);
-    u = sweep_u(e0, e1 - e0, u_lo, u_hi, select(0.6, frame.kernel.y * dot(ray, frame.forward.xyz), COMPACT));
+    let lens0 = length(m0);
+    let lens1 = length(m1);
+    e0 = dot(ray, m0) / (max(lens0, 1e-9) * pa);
+    e1 = dot(ray, m1) / (max(lens1, 1e-9) * pa);
+    let u = sweep_u(e0, e1 - e0, u_lo, u_hi, select(0.6, frame.kernel.y * dot(ray, frame.forward.xyz), COMPACT), lens0, lens1);
     dir = normalize(mix(in.dir0, in.dir1, u));
   }
   let span = box_span(in.origin, dir);
@@ -718,7 +727,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
     // Sigma's floor is in pixels (tightened), cos theta the ray's
     let sk = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), frame.kernel.y * dot(ray, frame.forward.xyz));
     var past = abs(reach - t) * sin_alpha / (s * pa);
-    if (duration > 0.0) { past = edge_past(past, cam, ray, point, s, pa, e0 + u * (e1 - e0), sk); }
+    if (duration > 0.0) { past = edge_past(past, cam, ray, point, s, pa, e0 + u_lo * (e1 - e0), e0 + u_hi * (e1 - e0), sk, sin_alpha); }
     // Past the beam's ends only: nearly all its pixels aren't
     var cap = 1.0;
     if (past > 0.0) { cap = endcap(past / sk); }
@@ -742,7 +751,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
     let de = e1 - e0;
     let ea = e0 + u_lo * de;
     let eb = e0 + u_hi * de;
-    let past = edge_past(abs(reach - t) * sin_alpha / (s * pa), cam, ray, point, s, pa, e0 + u * de, sigma);
+    let past = edge_past(abs(reach - t) * sin_alpha / (s * pa), cam, ray, point, s, pa, ea, eb, sigma, sin_alpha);
     let cap = exp(-0.5 * past * past / (sigma * sigma));
     if (abs(eb - ea) > 0.02 * sigma) {
       across = cap * normal_between(min(ea, eb) / sigma, max(ea, eb) / sigma) / abs(de);
@@ -1105,7 +1114,7 @@ fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
     // e(u_lo) to e(u_hi)
     let e1 = dot(ray, in.plane1);
     let de = e1 - e0;
-    let u = sweep_u(e0, de, u_lo, u_hi, select(0.6, frame.kernel.y * dot(ray, frame.forward.xyz), COMPACT));
+    let u = sweep_u(e0, de, u_lo, u_hi, select(0.6, frame.kernel.y * dot(ray, frame.forward.xyz), COMPACT), in.lens.x, in.lens.y);
     let sigma = mix(in.sigma.x, in.sigma.y, u);
     let ea = e0 + u_lo * de;
     let eb = e0 + u_hi * de;
