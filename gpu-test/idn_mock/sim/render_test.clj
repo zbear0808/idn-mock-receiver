@@ -162,10 +162,14 @@
         glow (:rgba (render-job glowing [(samples 0 0 0 2)] {}))
         ^bytes plain plain ^bytes glow glow
         row (fn [^bytes img y] (bit-and (aget img (* 4 (+ 160 (* y w)))) 0xFF))
+        ;; The glow eight rows off is under an 8-bit step, so whether one
+        ;; pixel shows it is up to the dither (it doesn't on a GTX 1060): the
+        ;; whole row does, the dither being the same in both frames
+        row-sum (fn [^bytes img y] (reduce + (for [x (range w)] (bit-and (aget img (* 4 (+ x (* y w)))) 0xFF))))
         [_ beam-row] (optics/project (:camera base) [0 3 0])
         off (+ (long beam-row) 8)]
     (is (= 0 (row plain off)) "without bloom, eight rows off the beam is dark")
-    (is (< 0 (row glow off)) "with it, the beam glows there")))
+    (is (< (row-sum plain off) (row-sum glow off)) "with it, the beam glows there")))
 
 (deftest rolling-shutter-test
   ;; A beam straight up the middle, lit for the first half of the shutter.
