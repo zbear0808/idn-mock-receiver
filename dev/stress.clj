@@ -9,7 +9,7 @@
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
                                [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
-                               [--pass-lists on|off] [--runs-in-frame]
+                               [--pass-lists on|off] [--runs-in-frame] [--support-sigmas K]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -32,7 +32,9 @@
    (render/renderer's :along-pieces), --along-pieces-half K the half size's
    own count, --pass-lists on|off the renderer's :pass-lists?;
    --runs-in-frame makes the steps' runs with the steps, on the producer's
-   side (film/frame-at's :runs?), not in the renderer.
+   side (film/frame-at's :runs?), not in the renderer. --support-sigmas K
+   draws beams with the compact kernel of support K sigmas
+   (render/renderer's).
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
    --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
@@ -599,6 +601,7 @@
       "--along-pieces" (do (swap! renderer-opts assoc :along-pieces (parse-long b)) (recur more o))
       "--along-pieces-half" (do (swap! renderer-opts assoc :along-pieces-half (parse-long b)) (recur more o))
       "--pass-lists" (do (swap! renderer-opts assoc :pass-lists? (not= "off" b)) (recur more o))
+      "--support-sigmas" (do (swap! renderer-opts assoc :support-sigmas (parse-double b)) (recur more o))
       "--count" (do (swap! renderer-opts assoc :count-fragments? true) (recur (rest all) o))
       (throw (ex-info (str "Unknown option " a) {})))))
 

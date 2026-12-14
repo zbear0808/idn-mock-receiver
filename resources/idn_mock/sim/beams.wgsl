@@ -37,6 +37,8 @@ struct Frame {
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
   shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: a wide sweep's width
                       // (this pass's pixels); w: 0 draws all, 1 only wide sweeps, -1 all but them
+  kernel: vec4f,      // the compact kernel (COMPACT, bump): x: its support K, sigmas; y: sigma's
+                      // floor (this pass's pixels); z: 1 / its integral; w: endcap's beta
 }
 
 struct Step {
@@ -73,6 +75,13 @@ struct Varyings {
 }
 
 const PI: f32 = 3.14159265;
+
+// The compact kernel (bump) instead of the Gaussian: render.clj compiles a
+// second module with this true for :support-sigmas. A constant, not a
+// uniform: holding both kernels' code, the shader drew the compact
+// kernel's frames 10% slower (its full-size pass 48 ms against 42 at N =
+// 200), and each module's code is only its own kernel's
+const COMPACT: bool = false;
 
 // Where the ray enters and leaves the haze box, (0, 0) when it misses it.
 fn box_span(o: vec3f, d: vec3f) -> vec2f {
@@ -140,6 +149,50 @@ fn line_of(o: vec3f, d: vec3f, beam: vec2f) -> Line {
   return l;
 }
 
+// Line l's half-widths (xy) and how far the outline goes on past its ends
+// (zw), for the beam from o along d with the compact kernel (COMPACT): its
+// support exactly, as it's 0 past that, so no pad. Sigma's floor is
+// frame.kernel.y pixels times cos theta (fs_main): on the image at least
+// that many pixels, the floor being there for the pixels' sake (moire,
+// render.clj's ripple-bound), while the light across a column is sigma's
+// to keep whatever it is. Past an end, along the line, a unit of fs_main's
+// is 1 / (cos theta sqrt(1 - (u.q)^2 / (q.q + F^2))) pixels, q the end on
+// the image from its centre, u the line's way, F the focal length in
+// pixels; across it, 1 / (cos theta |m_xy|), m the normal of the plane
+// through the camera and the beam, m_xy its part on the image. Linear
+// between the ends, the half-widths cover the support all along: sigma
+// over cos theta is linear on the image (as line_of's), and the floor's
+// the same everywhere
+fn tightened(l: Line, o: vec3f, d: vec3f, beam: vec2f) -> vec4f {
+  let cam = frame.camera.xyz;
+  let m = cross(cam - o, d);
+  let mf = dot(m, frame.forward.xyz) * inverseSqrt(max(dot(m, m), 1e-18));
+  // At most 20: a plane nearly facing the camera is a line far off the image
+  let across = inverseSqrt(max(1.0 - mf * mf, 0.0025));
+  let axis = l.ends.zw - l.ends.xy;
+  let u = axis * inverseSqrt(max(dot(axis, axis), 1e-12));
+  let near = end_widths(o + d * l.r.x - cam, l.r.x, l.w.x, l.ends.xy, u, across, beam);
+  let far = end_widths(o + d * l.r.y - cam, l.r.y, l.w.y, l.ends.zw, u, across, beam);
+  return vec4f(near.x, far.x, near.y, far.y);
+}
+
+// tightened's half-width and reach past the end at one end: to is the end
+// from the camera, r how far along the beam, w its clip w, q on the image
+fn end_widths(to: vec3f, r: f32, w: f32, q: vec2f, u: vec2f, across: f32, beam: vec2f) -> vec2f {
+  let pa = frame.viewport.z;
+  let dist = max(length(to), 1e-6);
+  let sec = dist / max(w, 1e-6);
+  // In fs_main's units, then on the image across the line
+  let sigma = max(0.5 * (beam.x + beam.y * r) / (dist * pa), frame.kernel.y / sec);
+  let c = q - 0.5 * frame.viewport.xy;
+  let uc = dot(u, c);
+  // Seen end on (u is 0), the worst way: radially
+  let along = select(1.0 / sec, sqrt(max(1.0 - uc * uc / (dot(c, c) + 1.0 / (pa * pa)), 0.0)), dot(u, u) > 0.5);
+  let cap = 32.0 / frame.forward.w;
+  let k = frame.kernel.x;
+  return vec2f(min(k * sigma * sec * across, cap), min(k * sigma * sec / max(along, 1e-3), cap));
+}
+
 // What an instance covers on the image: the lines at the sweep's ends and
 // halfway (the haze box's corners can bend the far edge; a step's three are
 // the same), and a trapezoid in (along u, across n) over every line's near
@@ -158,6 +211,23 @@ struct Outline {
 fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   var ol: Outline;
   ol.lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(ol.lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(ol.lines[2], o, s.dir1, beam);
+    }
+    ol.lines[0].half = t0.xy;
+    ol.lines[1].half = t1.xy;
+    ol.lines[2].half = t2.xy;
+  }
   var axis = vec2f(0.0);
   ol.ok = false;
   for (var i = 0; i < 3; i++) {
@@ -169,6 +239,15 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   ol.n = vec2f(-ol.u.y, ol.u.x);
   ol.near = vec3f(1e9, 1e9, -1e9);
   ol.far = vec3f(-1e9, 1e9, -1e9);
+  if (COMPACT) {
+    var e = Ends(ol.near, ol.far);
+    e = widened(e, ol.lines[0], t0, ol.u, ol.n);
+    e = widened(e, ol.lines[1], t1, ol.u, ol.n);
+    e = widened(e, ol.lines[2], t2, ol.u, ol.n);
+    ol.near = e.near;
+    ol.far = e.far;
+    return ol;
+  }
   for (var i = 0; i < 3; i++) {
     let l = ol.lines[i];
     if (!l.ok) { continue; }
@@ -178,6 +257,24 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
     ol.far = vec3f(max(ol.far.x, a1 + l.half.y), min(ol.far.y, n1 - l.half.y), max(ol.far.z, n1 + l.half.y));
   }
   return ol;
+}
+
+// A trapezoid's near and far ends in (along u, across n): along, across
+// min, across max (outline_of)
+struct Ends {
+  near: vec3f,
+  far: vec3f,
+}
+
+// e grown over line l with the compact kernel's widths t (tightened): line
+// by line, not looping over an array of them, which cost the full-size
+// pass 3 ms of its 33 at N = 200
+fn widened(e: Ends, l: Line, t: vec4f, u: vec2f, n: vec2f) -> Ends {
+  if (!l.ok) { return e; }
+  let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+  let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+  return Ends(vec3f(min(e.near.x, a0 - t.z), min(e.near.y, n0 - t.x), max(e.near.z, n0 + t.x)),
+              vec3f(max(e.far.x, a1 + t.w), min(e.far.y, n1 - t.y), max(e.far.z, n1 + t.y)));
 }
 
 fn clip_of(q: vec2f) -> vec4f {
@@ -239,6 +336,21 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     if (wide != (frame.shutter.w > 0.0)) { return off_screen(); }
   }
 
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(lines[2], o, s.dir1, beam);
+    }
+  }
+
   let len = length(axis);
   let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
   let n = vec2f(-u.y, u.x);
@@ -248,13 +360,22 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   // widen all of its length
   var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
   var far = vec3f(-1e9, 1e9, -1e9);
-  for (var i = 0; i < 3; i++) {
-    let l = lines[i];
-    if (!l.ok) { continue; }
-    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
-    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
-    near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
-    far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+  if (COMPACT) {
+    var e = Ends(near, far);
+    e = widened(e, lines[0], t0, u, n);
+    e = widened(e, lines[1], t1, u, n);
+    e = widened(e, lines[2], t2, u, n);
+    near = e.near;
+    far = e.far;
+  } else {
+    for (var i = 0; i < 3; i++) {
+      let l = lines[i];
+      if (!l.ok) { continue; }
+      let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+      let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+      near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+      far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+    }
   }
 
   // Two triangles over it, from bit masks: no vertex buffer
@@ -310,6 +431,21 @@ fn vs_main_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u
   }
   if (!any) { return off_screen(); }
 
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(lines[2], o, s.dir1, beam);
+    }
+  }
+
   let len = length(axis);
   let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
   let n = vec2f(-u.y, u.x);
@@ -319,13 +455,22 @@ fn vs_main_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u
   // widen all of its length
   var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
   var far = vec3f(-1e9, 1e9, -1e9);
-  for (var i = 0; i < 3; i++) {
-    let l = lines[i];
-    if (!l.ok) { continue; }
-    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
-    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
-    near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
-    far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+  if (COMPACT) {
+    var e = Ends(near, far);
+    e = widened(e, lines[0], t0, u, n);
+    e = widened(e, lines[1], t1, u, n);
+    e = widened(e, lines[2], t2, u, n);
+    near = e.near;
+    far = e.far;
+  } else {
+    for (var i = 0; i < 3; i++) {
+      let l = lines[i];
+      if (!l.ok) { continue; }
+      let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+      let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+      near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+      far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+    }
   }
 
   // Two triangles over it, from bit masks: no vertex buffer
@@ -418,6 +563,53 @@ fn normal_between(a: f32, b: f32) -> f32 {
   return 1.0 - upper_tail(-a) - upper_tail(b);
 }
 
+// The compact kernel (render.clj, :support-sigmas): across the beam, at x
+// sigmas, a Gaussian tapered to 0 at K sigmas, exp(-x^2 / 2) (1 - x^2 / K^2)^2.
+// Smooth at K, so a thin beam's column sums hardly depend on where between
+// pixel centres it passes (a cut Gaussian's do, by its value at the cut);
+// narrower than the Gaussian (its sd is 0.63 to 0.73 sigma for K = 2 to
+// 2.5), its integral (frame.kernel.z) keeps the light
+fn bump(x: f32) -> f32 {
+  let k = frame.kernel.x;
+  let q = max(1.0 - x * x / (k * k), 0.0);
+  return exp(-0.5 * x * x) * q * q;
+}
+
+// At x sigmas, the standard normal's upper tail beyond |x| (upper_tail)
+// and the part of the bump's integral that isn't the Gaussian's, sharing
+// their exp: an exp per end of a sweep's band, as normal_between has
+fn bump_parts(x: f32, k2: f32) -> vec2f {
+  let z = abs(x) * 0.70710678;
+  let t = 1.0 / (1.0 + 0.3275911 * z);
+  let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  let e = exp(-0.5 * x * x);
+  return vec2f(0.5 * poly * e, e * (2.0 * x * k2 - (x * x * x + 3.0 * x) * k2 * k2));
+}
+
+// The bump's integral from a to b (sigmas), a <= b: (1 - 2 / K^2 + 3 / K^4)
+// of the Gaussian's, as normal_between, and the rest in closed form
+fn bump_between(a: f32, b: f32) -> f32 {
+  let k = frame.kernel.x;
+  let lo = clamp(a, -k, k);
+  let hi = clamp(b, -k, k);
+  if (hi <= lo) { return 0.0; }
+  let k2 = 1.0 / (k * k);
+  let pa = bump_parts(lo, k2);
+  let pb = bump_parts(hi, k2);
+  var tails: f32;
+  if (lo >= 0.0) { tails = pa.x - pb.x; } else if (hi <= 0.0) { tails = pb.x - pa.x; } else { tails = 1.0 - pa.x - pb.x; }
+  return 2.5066283 * (1.0 - 2.0 * k2 + 3.0 * k2 * k2) * tails + pb.y - pa.y;
+}
+
+// Past a beam's end, x sigmas: 1 at the end, 0 at K, (1 - t^2)^2 (1 + beta
+// t^2) at t = x / K, beta such that it adds the Gaussian's sqrt(pi / 2)
+// sigmas of beam to each end: a short beam (one seen end on) keeps its light
+fn endcap(x: f32) -> f32 {
+  let t = min(x / frame.kernel.x, 1.0);
+  let q = 1.0 - t * t;
+  return q * q * (1.0 + frame.kernel.w * t * t);
+}
+
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4f {
   // A rolling shutter: each row's window opens a little later than the one
@@ -470,7 +662,30 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
   // Across the line: a Gaussian of the beam's width there, in pixels
   let sigma = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), 0.6);
   var across: f32;
-  if (duration > 0.0) {
+  if (COMPACT) {
+    // The compact kernel: the same, the bump for the Gaussian. A step's
+    // distance is across and past its end, as a sweep's, at right angles.
+    // Sigma's floor is in pixels (tightened), cos theta the ray's
+    let sk = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), frame.kernel.y * dot(ray, frame.forward.xyz));
+    let past = abs(reach - t) * sin_alpha / (s * pa);
+    // Past the beam's ends only: nearly all its pixels aren't
+    var cap = 1.0;
+    if (past > 0.0) { cap = endcap(past / sk); }
+    if (duration > 0.0) {
+      let de = e1 - e0;
+      let ea = e0 + u_lo * de;
+      let eb = e0 + u_hi * de;
+      if (abs(eb - ea) > 0.02 * sk) {
+        across = cap * bump_between(min(ea, eb) / sk, max(ea, eb) / sk) * frame.kernel.z / abs(de);
+      } else {
+        across = cap * (u_hi - u_lo) * bump(0.5 * (ea + eb) / sk) * frame.kernel.z / sk;
+      }
+    } else {
+      var d = length(cam + ray * s - point) / (s * pa);
+      if (past > 0.0) { d = sqrt(max(d * d - past * past, 0.0)); }
+      across = cap * bump(d / sk) * frame.kernel.z / sk;
+    }
+  } else if (duration > 0.0) {
     // Swept from e(u_lo) to e(u_hi); past the beam's ends it falls off as a
     // step's does, from the end
     let de = e1 - e0;
@@ -762,7 +977,7 @@ fn along_of(o: vec3f, d: vec3f, l: Line, u: vec2f, a: f32, beam: vec2f) -> vec2f
   let clamped = max(lens, 0.01 * s);
   let scattering = frame.haze.x * density_at(point) * phase(dot(d, to_cam / s));
   let transmittance = exp(-frame.haze.y * (t + s));
-  let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), 0.6);
+  let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), select(0.6, -frame.kernel.y * dot(to_cam, frame.forward.xyz) / s, COMPACT));
   return vec2f(scattering * transmittance * lens / clamped, sigma);
 }
 
@@ -844,13 +1059,22 @@ fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
     let ea = e0 + u_lo * de;
     let eb = e0 + u_hi * de;
     var across: f32;
-    if (abs(eb - ea) > 0.02 * sigma) {
+    if (COMPACT) {
+      if (abs(eb - ea) > 0.02 * sigma) {
+        across = bump_between(min(ea, eb) / sigma, max(ea, eb) / sigma) * frame.kernel.z / abs(de);
+      } else {
+        across = (u_hi - u_lo) * bump(0.5 * (ea + eb) / sigma) * frame.kernel.z / sigma;
+      }
+    } else if (abs(eb - ea) > 0.02 * sigma) {
       across = normal_between(min(ea, eb) / sigma, max(ea, eb) / sigma) / abs(de);
     } else {
       let e = 0.5 * (ea + eb);
       across = (u_hi - u_lo) * exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
     }
     light = mix(in.along.x, in.along.y, u) / max(mix(in.lens.x, in.lens.y, u), 1e-4) * across;
+  } else if (COMPACT) {
+    let sigma = in.sigma.x;
+    light = in.along.x / max(in.lens.x, 1e-4) * bump(e0 / sigma) * frame.kernel.z / sigma;
   } else {
     let sigma = in.sigma.x;
     light = in.along.x / max(in.lens.x, 1e-4) * exp(-0.5 * e0 * e0 / (sigma * sigma)) / (2.5066283 * sigma);

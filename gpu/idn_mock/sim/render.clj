@@ -23,6 +23,7 @@
    1.0 shows a still 1 W beam near full brightness at ten-odd metres in the
    default haze, whatever the shutter."
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [idn-mock.gpu :as gpu]
             [idn-mock.sim.light :as light]
             [idn-mock.sim.optics :as optics]
@@ -38,7 +39,7 @@
   ;; the camera comes out bright but not white
   4000.0)
 
-(def ^:private frame-octets 240)
+(def ^:private frame-octets 256)
 (def ^:private projector-octets 80)
 (def ^:private step-octets
   ;; beams.wgsl's Step
@@ -152,6 +153,38 @@
         (.putShort b (short (+ (* 2 (+ p cx)) cy)))))
     (.flip b)))
 
+(defn- beam-pipelines
+  "beams.wgsl's pipelines in module: per pixel, in pieces, the sweeps the
+   pieces leave out (fanning out), shaded per pixel, each listed too, and
+   the compute passes that make the lists. The lists are made in the
+   module that draws them: their sort is then the vertex shaders' to the
+   bit (09-performance.md, Pass lists)."
+  [ctx {:keys [bgl listed-layout list-layout]} module label]
+  (let [pipeline (fn [what layout vertex fragment]
+                   (gpu/render-pipeline ctx {:label (str what label) :module module
+                                             :layout (or layout (gpu/pipeline-layout ctx (str what label) [bgl]))
+                                             :vertex vertex :fragment fragment
+                                             :targets [{:format :rgba32float :blend :additive}]}))]
+    {:module module
+     :pipeline (pipeline "beams" nil "vs_main" "fs_main")
+     :pipeline-pieces (pipeline "beams in pieces" nil "vs_pieces" "fs_pieces")
+     :pipeline-fans (pipeline "beams fanning out" nil "vs_fans" "fs_main")
+     :pipeline-listed (pipeline "beams listed" listed-layout "vs_main_listed" "fs_main")
+     :pipeline-pieces-listed (pipeline "beams in pieces listed" listed-layout "vs_pieces_listed" "fs_pieces")
+     :pipeline-fans-listed (pipeline "beams fanning out listed" listed-layout "vs_fans_listed" "fs_main")
+     :list-pipelines (mapv #(gpu/compute-pipeline ctx {:label (str % label) :module module :layout list-layout :entry %})
+                           ["cs_classify" "cs_scan" "cs_scatter"])}))
+
+(defn- compact-pipelines
+  "beam-pipelines with the compact kernel (beams.wgsl, COMPACT), made the
+   first time a frame asks for it."
+  [{:keys [ctx compact] :as st}]
+  (or compact
+      (let [src (shader-source "beams.wgsl")
+            on (str/replace src "const COMPACT: bool = false;" "const COMPACT: bool = true;")]
+        (when (= src on) (throw (ex-info "beams.wgsl has no COMPACT to set" {})))
+        (beam-pipelines ctx st (gpu/shader ctx "beams.wgsl, compact kernel" on) ", compact kernel"))))
+
 (defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
@@ -205,19 +238,9 @@
                                                                     :targets [{:format :rgba16float}]}))
         st {:ctx ctx :opts opts
             :bgl bgl :list-bgl list-bgl :list-compute-bgl list-compute-bgl
+            :listed-layout listed-layout :list-layout list-layout
             :list-params (gpu/buffer ctx "pass lists' params" 16 #{:uniform :copy-dst})
             :list-draws (gpu/buffer ctx "pass lists' draws" list-draws-octets #{:storage :indirect})
-            :list-pipelines (mapv #(gpu/compute-pipeline ctx {:label % :module module :layout list-layout :entry %})
-                                  ["cs_classify" "cs_scan" "cs_scatter"])
-            :pipeline-listed (gpu/render-pipeline ctx {:label "beams listed" :module module :layout listed-layout
-                                                       :vertex "vs_main_listed"
-                                                       :targets [{:format :rgba32float :blend :additive}]})
-            :pipeline-pieces-listed (gpu/render-pipeline ctx {:label "beams in pieces listed" :module module :layout listed-layout
-                                                              :vertex "vs_pieces_listed" :fragment "fs_pieces"
-                                                              :targets [{:format :rgba32float :blend :additive}]})
-            :pipeline-fans-listed (gpu/render-pipeline ctx {:label "beams fanning out listed" :module module :layout listed-layout
-                                                            :vertex "vs_fans_listed"
-                                                            :targets [{:format :rgba32float :blend :additive}]})
             :noise noise
             :noise-view (gpu/view ctx noise :dimension :3d)
             :noise-sampler (gpu/sampler ctx "noise")
@@ -225,18 +248,7 @@
             :low-frame-buffer (gpu/buffer ctx "frame, half size" frame-octets #{:uniform :copy-dst})
             :low low :low-view low-view
             :projector-buffer (gpu/buffer ctx "projectors" (* (long max-projectors) projector-octets) #{:storage :copy-dst})
-            :pipeline (gpu/render-pipeline ctx {:label "beams" :module module
-                                                :layout (gpu/pipeline-layout ctx "beams" [bgl])
-                                                :targets [{:format :rgba32float :blend :additive}]})
-            :pipeline-pieces (gpu/render-pipeline ctx {:label "beams in pieces" :module module
-                                                       :layout (gpu/pipeline-layout ctx "beams in pieces" [bgl])
-                                                       :vertex "vs_pieces" :fragment "fs_pieces"
-                                                       :targets [{:format :rgba32float :blend :additive}]})
-            ;; The sweeps vs_pieces leaves out, shaded as without pieces
-            :pipeline-fans (gpu/render-pipeline ctx {:label "beams fanning out" :module module
-                                                     :layout (gpu/pipeline-layout ctx "beams fanning out" [bgl])
-                                                     :vertex "vs_fans"
-                                                     :targets [{:format :rgba32float :blend :additive}]})
+            :beams (beam-pipelines ctx {:bgl bgl :listed-layout listed-layout :list-layout list-layout} module "")
             :piece-indices (let [b (gpu/buffer ctx "piece indices" (* 12 (long max-pieces)) #{:index :copy-dst})]
                              (gpu/write-buffer! ctx b 0 (piece-indices))
                              b)
@@ -262,6 +274,64 @@
                   :ldr-out (gpu/direct-buffer (* (long (:ldr-row st)) (long height))))]
     (merge st (make-steps-buffer ctx st 65536))))
 
+(def ^:private ripple-bound
+  ;; The most a thin beam's column sums may vary with where between pixel
+  ;; centres it passes, over their mean: the Gaussian's own, cut by its
+  ;; outline at 2.5 sigmas and half a pixel, at a sigma of 1 to 1.2 px
+  ;; (09-performance.md, A compact kernel). Under an 8-bit step at half
+  ;; brightness
+  0.0075)
+
+(defn- bump
+  "beams.wgsl's bump: the compact kernel at x sigmas, support k."
+  ^double [^double k ^double x]
+  (let [q (Math/max 0.0 (- 1.0 (/ (* x x) (* k k))))]
+    (* (Math/exp (* -0.5 x x)) q q)))
+
+(defn- ripple
+  "How much the column sums of a line drawn with the bump of support r
+   pixels (k sigmas) vary with where it passes between pixel centres, over
+   their mean."
+  ^double [^double k ^double r]
+  (let [sigma (/ r k)
+        sums (for [i (range 100)]
+               (let [y0 (/ i 100.0)]
+                 (reduce + (for [j (range (- -2 (long (Math/ceil r))) (+ 2 (long (Math/ceil r))))]
+                             (bump k (/ (- (+ j 0.5) y0) sigma))))))
+        mean (/ (reduce + sums) 100.0)]
+    (/ (- (apply max sums) (apply min sums)) mean)))
+
+(defn- kernel-params*
+  "beams.wgsl's Frame.kernel for the compact kernel of support k sigmas, or
+   zeros (the Gaussian) for nil or 0: [k, sigma's floor (px), 1 / the bump's
+   integral, the endcap's beta]. The floor keeps the support to at least
+   the narrowest width (px, in 0.05s) past which the ripple stays under
+   ripple-bound for 2 px more (it falls with the width, unevenly), and
+   sigma to at least fs_main's 0.6 px."
+  [k]
+  (if (or (nil? k) (zero? (double k)))
+    [0.0 0.0 0.0 0.0]
+    (let [k (double k)
+          _ (when-not (<= 1.9 k 2.7)
+              ;; The endcap's beta goes past 2 below 1.9 (it stops falling
+              ;; monotonically) and under -1 above 2.74 (negative)
+              (throw (ex-info ":support-sigmas is 1.9 to 2.7" {:support-sigmas k})))
+          steps 4000
+          h (/ (* 2.0 k) steps)
+          ;; Simpson's rule
+          integral (* (/ h 3.0)
+                      (reduce + (for [i (range (inc steps))]
+                                  (* (cond (or (zero? i) (= i steps)) 1.0 (odd? i) 4.0 :else 2.0)
+                                     (bump k (+ (- k) (* i h)))))))
+          widths (map #(* 0.05 %) (range 20 80))
+          floor-px (first (filter (fn [r] (every? #(<= (ripple k %) ripple-bound)
+                                                  (filter #(<= r % (+ r 2.0)) widths)))
+                                  widths))]
+      [k (max 0.6 (/ (double floor-px) k)) (/ 1.0 integral)
+       (* (- (/ (Math/sqrt (/ Math/PI 2.0)) k) (/ 8.0 15.0)) (/ 105.0 8.0))])))
+
+(def ^:private kernel-params (memoize kernel-params*))
+
 (defn renderer
   "A renderer for frames of width x height. opts: :max-projectors (64),
    :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
@@ -285,8 +355,13 @@
    when either pass draws in pieces, has a compute pass sort the instances
    into each draw's own, so a vertex shader runs only its own instead of
    dropping the other's after working out its outline: the same image,
-   less vertex work (09-performance.md, Pass lists). Each of these three a
-   job's own overrides as well."
+   less vertex work (09-performance.md, Pass lists). :support-sigmas K
+   (1.9 to 2.7) draws each beam with a compact kernel, a Gaussian tapered
+   to nothing at K sigmas, its outline no wider: fewer fragments, the same
+   light (beams.wgsl, bump); nil or 0 (the default) is the Gaussian, its
+   outline at 2.5 sigmas and half a pixel. It's a module of its own, with
+   its own lists, so with the pieces and the lists as without. Each of
+   these four a job's own overrides as well."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
@@ -314,9 +389,9 @@
    a target of size [vw vh] (the camera's resolution, or the half size),
    with sweeps wider than wide-px (full-size pixels) drawn when mode is 1,
    the rest when -1, all when 0; the outline cut into pieces along the
-   beam (0: not)."
+   beam (0: not); kernel, Frame.kernel (kernel-params)."
   ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s
-               {[vw vh] :size :keys [wide-px mode pieces]}]
+               {[vw vh] :size :keys [wide-px mode pieces kernel]}]
   (let [[w h] resolution
         [vw vh] (if vw [vw vh] [w h])
         ;; Full-size pixels per pass pixel, upright. The light scales by its
@@ -358,6 +433,7 @@
       (put-floats! b [amount (/ 1.0 (double scale-m)) (mod (* 101.37 (double (mod (long seed) 1000))) 16.0) time-s])
       (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
     (put-floats! b [shutter-s rolling-s (/ (double (or wide-px 0.0)) scale) (or mode 0)])
+    (put-floats! b (or kernel [0 0 0 0]))
     (.flip b)))
 
 (defn- projectors-uniform ^ByteBuffer [projectors]
@@ -415,8 +491,7 @@
     (.limit b (int octets))
     [b n]))
 
-(defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback
-                        pipeline-listed pipeline-pieces-listed pipeline-fans-listed list-pipelines list-params ^WGPUBuffer list-draws
+(defn- render! [{:keys [ctx ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback list-params ^WGPUBuffer list-draws
                         tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
                 {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
   (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
@@ -434,6 +509,11 @@
         opt (fn [k] (if (contains? job k) (get job k) (get opts k)))
         clamp-pieces (fn ^long [k] (min (long max-pieces) (long (or k 0))))
         pieces (clamp-pieces (opt :along-pieces))
+        kernel (kernel-params (opt :support-sigmas))
+        compact? (pos? (double (first kernel)))
+        st (if compact? (assoc st :compact (compact-pipelines st)) st)
+        {:keys [pipeline pipeline-pieces pipeline-fans pipeline-listed pipeline-pieces-listed pipeline-fans-listed
+                list-pipelines]} (if compact? (:compact st) (:beams st))
         blocks (quot (+ n (dec (long list-group))) (long list-group))
         ;; A dispatch's workgroups: 16M instances
         listable? (and (opt :pass-lists?) (pos? n) (<= blocks 65535))
@@ -488,10 +568,10 @@
                     (do (.setPipeline pass pipeline)
                         (.draw pass 6 (int n) 0 0)))))]
     (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
-                                                         {:wide-px wide-px :mode (if low -1 0) :pieces pieces}))
+                                                         {:wide-px wide-px :mode (if low -1 0) :pieces pieces :kernel kernel}))
     (when low
       (gpu/write-buffer! ctx low-frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
-                                                               {:size low :wide-px wide-px :mode 1 :pieces half-pieces})))
+                                                               {:size low :wide-px wide-px :mode 1 :pieces half-pieces :kernel kernel})))
     (when lists?
       (gpu/write-buffer! ctx list-params 0 (doto (gpu/direct-buffer 16)
                                              (.putInt (int n))
@@ -603,7 +683,7 @@
    bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well. :merge?
    false draws each step on its own, not runs of them as one (steps-data);
-   :along-pieces, the renderer's option for this frame."
+   :along-pieces and :support-sigmas, the renderer's options for this frame."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []
               (let [st (render! @state job)]
