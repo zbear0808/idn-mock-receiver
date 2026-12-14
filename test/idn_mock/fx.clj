@@ -7,6 +7,7 @@
             [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
   (:import [java.net DatagramPacket DatagramSocket InetAddress]
+           [javafx.animation AnimationTimer]
            [javafx.application Platform]
            [javafx.embed.swing SwingFXUtils]
            [javafx.scene Node Scene]
@@ -25,6 +26,23 @@
       (cond (nil? r) (throw (ex-info "The FX thread didn't run it within 5 s" {}))
             error (throw error)
             :else ok))))
+
+(defn pulses!
+  "Wait for n FX pulses, at most 5 s. A whole pulse after the call means
+   every canvas's AnimationTimer has run on what had arrived by then;
+   runLater alone can run before any pulse comes."
+  [n]
+  (let [done (promise)
+        left (atom n)
+        timer (proxy [AnimationTimer] []
+                (handle [_]
+                  (when (<= (swap! left dec) 0)
+                    (.stop ^AnimationTimer this)
+                    (deliver done true))))]
+    (fx! #(.start timer))
+    (when-not (deref done 5000 nil)
+      (fx! #(.stop timer))
+      (throw (ex-info (str "No " n " FX pulses within 5 s") {})))))
 
 (defn- showing-stage
   "On the FX thread: the showing viewer window, or nil."

@@ -47,11 +47,10 @@
     (Thread/sleep 16)))
 
 (defn- settle!
-  "Wait for the canvases to draw what has arrived (they redraw on the next
-   pulse)."
+  "Wait for the canvases to draw what has arrived: they redraw on the pulse,
+   so two pulses make sure one has run since."
   []
-  (ui/fx! (constantly nil))
-  (ui/fx! (constantly nil)))
+  (ui/pulses! 2))
 
 (deftest streams-screenshot-test
   (ui/with-viewer [r {:name "Bench DAC"}]
