@@ -308,6 +308,40 @@ Through ffmpeg at 1080p: N = 8 55 (39), N = 64 7.4 (6.4).
 
 ![32 projectors from the audience](../../images/sim-stress-32.png)
 
+### Where it goes now, and what's left
+
+N = 64, audience camera, `render/frame!` in ms, 1080p / 540p:
+
+| | 1080p | 540p |
+|---|---|---|
+| An empty frame (clear, tone map, read-back) | 5.5 | 3.5 |
+| The beams with a fragment shader that returns at once (raster, blend, vertex) | 43 | 25 |
+| The beams as they are | 125 | 52 |
+
+So shading is about two thirds, and no one part of it: without the noise
+texture's two samples 114 ms, without the phase function 114, without the
+box test 115, one noise sample 115 (each about 8%). What's left to win is
+fragments, not maths.
+
+- **Sheets (item 2) are no longer the next big step from the audience.**
+  The prototype's whole frame at N = 64 1080p was 152 ms against the WIP's
+  292; the frame is now 118-125 ms without them, the step sizing having
+  taken most of the overdraw they removed. From the side it may still pay
+  (346 ms now, the prototype 159): an *estimate* of 2x there, for a second
+  pipeline and the CPU outline.
+- **Longer sweeps are slower.** Letting a sweep turn through 0.2 rad
+  instead of 16 steps (2x fewer primitives for N = 8) made frames 2-3x
+  slower: the vertex shader's box over a sweep's three lines grows much
+  faster than the wedge it covers. A sweep wants a tighter outline (the
+  sheets' hull) before it can be longer.
+- Steps merge into about 11 a primitive at N = 64 (16 at most); what ends a
+  run is the path's curve (circles, the galvos' bow) against the sweep's
+  great circle, not the light.
+- **The preview's steps** are 1.5 px apart (item 7): N = 64 at 540p 16.9
+  to 19.6 fps, N = 8 117 to 137; 3 px would be 23 and 150, with the steps'
+  rays starting to show.
+
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an

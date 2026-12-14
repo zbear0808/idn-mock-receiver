@@ -100,14 +100,16 @@
 
 (defn frame-at
   "[film' job]: the frame whose window is [t0, t1) (ns, on the units'
-   clock), numbered k. Windows go forward.
+   clock), numbered k. Windows go forward. The film's :step-px, when it has
+   one, is beams/steps's (the preview's is coarser than a video's).
 
    Each projector's scanner and steps on a core of its own: they share
    nothing, and a frame waits for the slowest rather than for all of them."
   [{:keys [scene tracks] :as film} t0 t1 k]
   (let [t0 (long t0) t1 (long t1)
         cam (:camera scene)
-        opts {:camera cam :box (get-in scene [:haze :box])}
+        opts (cond-> {:camera cam :box (get-in scene [:haze :box])}
+               (:step-px film) (assoc :step-px (:step-px film)))
         one (fn [tr p]
               (let [[tr samples] (track/window tr t0 t1)]
                 [tr (assoc (beams/steps p samples t0 t1 opts)

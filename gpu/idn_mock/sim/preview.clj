@@ -291,7 +291,10 @@
              :max-fps max-fps
              ;; The scanner looks ahead no further than the latency: frames
              ;; that come later than that start late, not at a time gone by
-             :*film (atom (film/film s [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms))}))
+             ;; Steps 1.5 px apart, not 0.75: +16% at 540p with 64
+             ;; projectors (09-performance.md), and a preview hardly shows it
+             :*film (atom (assoc (film/film s [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms))})
+                                 :step-px 1.5))
              :*scene-next (atom nil)
              :*orbit (atom (orbit-of (:camera s)))
              :*use-orbit? (atom false)
