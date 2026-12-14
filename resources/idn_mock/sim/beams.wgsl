@@ -273,13 +273,84 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   return v;
 }
 
-fn main_vertex(vi: u32, ii: u32, sharp: bool) -> Varyings {
+
+// The pass lists (render.clj, :pass-lists?): cs_classify, cs_scan and
+// cs_scatter sort the instances into three lists, each in the order they
+// came, so that each draw runs only its own and adds them up in the same
+// order as it would have drawn them from all of them: 0 at full size, 1
+// the fanning sweeps kept at full size (FAN, vs_fans), 2 the wide sweeps
+// at half size. A listed vertex shader's instance is the instance_index'th
+// of its list, already sorted
+@group(1) @binding(0) var<storage, read> lists: array<u32>;
+
+fn listed(list: u32, i: u32) -> u32 {
+  return lists[list * (arrayLength(&lists) / 3u) + i];
+}
+
+// This pass's own list: the half size's, or the full size's
+fn own_list() -> u32 {
+  return select(0u, 2u, frame.shutter.w > 0.0);
+}
+
+// vs_main's own copy, for the same reason it has one (above), but for the
+// sorting, which its list has done
+@vertex
+fn vs_main_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  let s = steps[listed(own_list(), ii)];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  let beam = vec2f(p.origin.w, p.beam.x);
+  // The lines at the sweep's ends and halfway (the haze box's corners can
+  // bend the far edge); a step's three are the same
+  var lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+  var axis = vec2f(0.0);
+  var any = false;
+  for (var i = 0; i < 3; i++) {
+    if (lines[i].ok) { axis += lines[i].ends.zw - lines[i].ends.xy; any = true; }
+  }
+  if (!any) { return off_screen(); }
+
+  let len = length(axis);
+  let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
+  let n = vec2f(-u.y, u.x);
+
+  // A trapezoid in (along u, across n) over every line's near and far ends,
+  // each widened by its half-width: so a beam coming at the camera doesn't
+  // widen all of its length
+  var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
+  var far = vec3f(-1e9, 1e9, -1e9);
+  for (var i = 0; i < 3; i++) {
+    let l = lines[i];
+    if (!l.ok) { continue; }
+    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+    near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+    far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+  }
+
+  // Two triangles over it, from bit masks: no vertex buffer
+  let corner = vec2f(f32((0x32u >> vi) & 1u), f32((0x2cu >> vi) & 1u));
+  let end = mix(near, far, corner.x);
+  let q = u * end.x + n * mix(end.y, end.z, corner.y);
+
+  var v: Varyings;
+  v.position = vec4f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0, 0.5, 1.0);
+  v.origin = o;
+  v.dir0 = s.dir;
+  v.dir1 = s.dir1;
+  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+  v.beam = beam;
+  v.time = vec2f(s.t, s.duration);
+  return v;
+}
+
+fn main_vertex(vi: u32, ii: u32, sorted: bool) -> Varyings {
   let s = steps[ii];
   let p = projectors[u32(s.projector)];
   let o = p.origin.xyz;
   let beam = vec2f(p.origin.w, p.beam.x);
   let ol = outline_of(o, s, beam);
-  if (!ol.ok || !in_pass(s, ol, sharp)) { return off_screen(); }
+  if (!ol.ok || !(sorted || in_pass(s, ol, true))) { return off_screen(); }
 
   // Two triangles over it, from bit masks: no vertex buffer
   let corner = vec2f(f32((0x32u >> vi) & 1u), f32((0x2cu >> vi) & 1u));
@@ -494,7 +565,12 @@ fn vs_fans(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   // sweep across the lens came out 76 times as bright at half size as at
   // full, the same as drawn at half the resolution (render-test, "sweeping
   // across the lens"). A percent of the instances
-  return main_vertex(vi, ii, true);
+  return main_vertex(vi, ii, false);
+}
+
+@vertex
+fn vs_fans_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  return main_vertex(vi, listed(1u, ii), true);
 }
 
 // How far past the image (the image's px) a beam's line still counts as on
@@ -690,15 +766,14 @@ fn along_of(o: vec3f, d: vec3f, l: Line, u: vec2f, a: f32, beam: vec2f) -> vec2f
   return vec2f(scattering * transmittance * lens / clamped, sigma);
 }
 
-@vertex
-fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+fn pieces_vertex(vi: u32, ii: u32, sort: bool) -> PieceVaryings {
   let s = steps[ii];
   let p = projectors[u32(s.projector)];
   let o = p.origin.xyz;
   let beam = vec2f(p.origin.w, p.beam.x);
-  if (fans(s, o)) { return off_pieces(); }
+  if (sort && fans(s, o)) { return off_pieces(); }
   let ol = outline_of(o, s, beam);
-  if (!ol.ok || !in_pass(s, ol, false)) { return off_pieces(); }
+  if (!ol.ok || (sort && !in_pass(s, ol, false))) { return off_pieces(); }
 
   // Corner vi % 2 (across) of knot vi / 2 of the trapezoid's pieces: the
   // renderer's index buffer makes each piece two triangles of its knots'
@@ -729,6 +804,16 @@ fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
   v.along = select(vec2f(h0.x, h1.x), vec2f(0.0), knot.past);
   v.sigma = vec2f(h0.y, h1.y);
   return v;
+}
+
+@vertex
+fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+  return pieces_vertex(vi, ii, true);
+}
+
+@vertex
+fn vs_pieces_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+  return pieces_vertex(vi, listed(own_list(), ii), false);
 }
 
 @fragment
@@ -771,4 +856,126 @@ fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
     light = in.along.x / max(in.lens.x, 1e-4) * exp(-0.5 * e0 * e0 / (sigma * sigma)) / (2.5066283 * sigma);
   }
   return vec4f(in.light * (light * frame.viewport.w), 1.0);
+}
+
+// The pass lists, made on the GPU before the beams' passes. Sorting each
+// instance on the CPU would need the vertex shaders' float maths to the
+// bit, or a sweep on the edge of :lowres-sweep-px could be drawn twice or
+// not at all; here it's the same line_of, and each instance lands in
+// exactly one list. A prefix sum, not atomics, keeps each list in the
+// instances' order, and so the blending's.
+struct ListParams {
+  n: u32,            // instances
+  flags: u32,        // 1: wide sweeps to the half size; 2: fanning sweeps kept at full size
+  full_indices: u32, // a full-size piece draw's indices (6 K), 0 per pixel
+  half_indices: u32, // the half size's
+}
+
+@group(1) @binding(1) var<uniform> list_params: ListParams;
+@group(1) @binding(2) var<storage, read_write> list_out: array<u32>;
+// An instance's list (bits 30, 31) and how many of its workgroup's before
+// it are in each list (10 bits each)
+@group(1) @binding(3) var<storage, read_write> list_local: array<u32>;
+// A workgroup's count in each list; then where its first goes in each
+@group(1) @binding(4) var<storage, read_write> list_blocks: array<vec4u>;
+// The beams' passes' indirect draws (render.clj, list-draw): an indexed
+// and a plain one for lists 0 and 2, a plain one for list 1
+@group(1) @binding(5) var<storage, read_write> list_draws: array<u32>;
+
+const LIST_GROUP: u32 = 256u;
+var<workgroup> list_scan: array<vec4u, 256>;
+
+// Which list instance i goes in: in_pass's and fans' tests, at full size
+// (the half size's pixels are exactly half of them, and the test squared)
+fn list_of(i: u32) -> u32 {
+  let s = steps[i];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  if ((list_params.flags & 2u) != 0u && fans(s, o)) { return 1u; }
+  if ((list_params.flags & 1u) != 0u && s.duration > 0.0) {
+    let beam = vec2f(p.origin.w, p.beam.x);
+    var lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+    if (lines[0].ok && lines[2].ok) {
+      let a = lines[0].ends - lines[2].ends;
+      if (max(dot(a.xy, a.xy), dot(a.zw, a.zw)) > frame.shutter.z * frame.shutter.z) { return 2u; }
+    }
+  }
+  return 0u;
+}
+
+// Hillis and Steele's inclusive scan of list_scan across the workgroup
+fn scan_workgroup(l: u32) -> vec4u {
+  for (var d = 1u; d < LIST_GROUP; d = d << 1u) {
+    var v = vec4u(0u);
+    if (l >= d) { v = list_scan[l - d]; }
+    workgroupBarrier();
+    list_scan[l] += v;
+    workgroupBarrier();
+  }
+  return list_scan[l];
+}
+
+@compute @workgroup_size(256)
+fn cs_classify(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_id) l: vec3u,
+               @builtin(workgroup_id) wg: vec3u) {
+  let i = g.x;
+  var c = 3u;
+  if (i < list_params.n) { c = list_of(i); }
+  // One counter per list, packed: a workgroup's counts fit in 10 bits
+  let one = select(0u, 1u << (10u * c), c < 3u);
+  list_scan[l.x] = vec4u(one, 0u, 0u, 0u);
+  workgroupBarrier();
+  let total = scan_workgroup(l.x).x;
+  if (i < list_params.n) { list_local[i] = (c << 30u) | (total - one); }
+  if (l.x == LIST_GROUP - 1u) {
+    list_blocks[wg.x] = vec4u(total & 1023u, (total >> 10u) & 1023u, (total >> 20u) & 1023u, 0u);
+  }
+}
+
+// One workgroup: each thread a run of the workgroups' counts
+@compute @workgroup_size(256)
+fn cs_scan(@builtin(local_invocation_id) l: vec3u) {
+  let blocks = (list_params.n + LIST_GROUP - 1u) / LIST_GROUP;
+  let per = (blocks + LIST_GROUP - 1u) / LIST_GROUP;
+  let first = min(l.x * per, blocks);
+  let last = min(first + per, blocks);
+  var sum = vec4u(0u);
+  for (var b = first; b < last; b++) { sum += list_blocks[b]; }
+  list_scan[l.x] = sum;
+  workgroupBarrier();
+  let total = scan_workgroup(l.x);
+  var at = total - sum;
+  for (var b = first; b < last; b++) {
+    let c = list_blocks[b];
+    list_blocks[b] = at;
+    at += c;
+  }
+  if (l.x == LIST_GROUP - 1u) {
+    // drawIndexedIndirect: indices, instances, first index, base vertex,
+    // first instance; drawIndirect: vertices, instances, first vertex,
+    // first instance
+    var k = array<u32, 3>(list_params.full_indices, 0u, list_params.half_indices);
+    for (var c = 0u; c < 3u; c++) {
+      let o = c * 12u;
+      list_draws[o] = k[c];
+      list_draws[o + 1u] = total[c];
+      list_draws[o + 2u] = 0u;
+      list_draws[o + 3u] = 0u;
+      list_draws[o + 4u] = 0u;
+      list_draws[o + 8u] = 6u;
+      list_draws[o + 9u] = total[c];
+      list_draws[o + 10u] = 0u;
+      list_draws[o + 11u] = 0u;
+    }
+  }
+}
+
+@compute @workgroup_size(256)
+fn cs_scatter(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) wg: vec3u) {
+  let i = g.x;
+  if (i >= list_params.n) { return; }
+  let v = list_local[i];
+  let c = v >> 30u;
+  let at = list_blocks[wg.x][c] + ((v >> (10u * c)) & 1023u);
+  list_out[c * (arrayLength(&list_out) / 3u) + at] = i;
 }

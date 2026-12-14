@@ -592,6 +592,8 @@
       "--merge" (recur (rest all) (assoc o :merge? true))
       "--runs-in-render" (recur (rest all) (assoc o :render-runs? true))
       "--along-pieces" (do (swap! renderer-opts assoc :along-pieces (parse-long b)) (recur more o))
+      "--along-pieces-half" (do (swap! renderer-opts assoc :along-pieces-half (parse-long b)) (recur more o))
+      "--pass-lists" (do (swap! renderer-opts assoc :pass-lists? (not= "off" b)) (recur more o))
       "--count" (do (swap! renderer-opts assoc :count-fragments? true) (recur (rest all) o))
       (throw (ex-info (str "Unknown option " a) {})))))
 

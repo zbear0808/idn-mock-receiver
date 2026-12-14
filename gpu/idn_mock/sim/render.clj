@@ -55,18 +55,37 @@
   (slurp (or (io/resource (str "idn_mock/sim/" file))
              (throw (ex-info (str "no shader " file " on the classpath") {:file file})))))
 
-(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer low-frame-buffer projector-buffer noise-view noise-sampler]} capacity]
-  (let [b (gpu/buffer ctx "steps" (* (long capacity) step-octets) #{:storage :copy-dst})
+(def ^:private list-group
+  ;; beams.wgsl's LIST_GROUP
+  256)
+
+(defn- make-steps-buffer
+  "The steps' buffer for capacity instances, and the pass lists' buffers
+   to match (beams.wgsl's lists, list_local, list_blocks), with their bind
+   groups."
+  [ctx {:keys [bgl list-bgl list-compute-bgl frame-buffer low-frame-buffer projector-buffer noise-view noise-sampler
+               list-params list-draws]} capacity]
+  (let [capacity (long capacity)
+        b (gpu/buffer ctx "steps" (* capacity step-octets) #{:storage :copy-dst})
         group (fn [label frame] (gpu/bind-group ctx label bgl [{:binding 0 :buffer frame}
                                                                {:binding 1 :buffer b}
                                                                {:binding 2 :buffer projector-buffer}
                                                                {:binding 3 :view noise-view}
-                                                               {:binding 4 :sampler noise-sampler}]))]
+                                                               {:binding 4 :sampler noise-sampler}]))
+        lists (gpu/buffer ctx "pass lists" (* 3 4 capacity) #{:storage})
+        local (gpu/buffer ctx "pass lists, per instance" (* 4 capacity) #{:storage})
+        blocks (gpu/buffer ctx "pass lists, per workgroup" (* 16 (quot (+ capacity (dec (long list-group))) (long list-group))) #{:storage})]
     {:steps-buffer b
      :capacity capacity
      :group (group "beams" frame-buffer)
      ;; The same steps seen by the half-size pass, with its own Frame
-     :low-group (group "beams half size" low-frame-buffer)}))
+     :low-group (group "beams half size" low-frame-buffer)
+     :list-buffers [lists local blocks]
+     :list-group (gpu/bind-group ctx "pass lists" list-bgl [{:binding 0 :buffer lists}])
+     :list-compute-group (gpu/bind-group ctx "pass lists, made" list-compute-bgl
+                                         [{:binding 1 :buffer list-params} {:binding 2 :buffer lists}
+                                          {:binding 3 :buffer local} {:binding 4 :buffer blocks}
+                                          {:binding 5 :buffer list-draws}])}))
 
 (def ^:private noise-size
   ;; Texels each way of noise.wgsl's texture (its SIZE)
@@ -106,6 +125,17 @@
   (when (and lowres-sweep-px (pos? (double lowres-sweep-px)))
     [(quot (inc (long width)) 2) (quot (inc (long height)) 2)]))
 
+(def ^:private list-draws-octets
+  ;; beams.wgsl's list_draws: for each list, an indexed draw's 5 u32 and a
+  ;; plain one's 4 at 32, 48 octets a list
+  144)
+
+(defn- list-draw
+  "The octet in list_draws of list's (0 full size, 1 fanning, 2 half size)
+   indexed draw, or its plain one."
+  ^long [list indexed?]
+  (+ (* 48 (long list)) (if indexed? 0 32)))
+
 (def ^:private max-pieces
   ;; beams.wgsl's vs_pieces takes at most this many
   64)
@@ -129,11 +159,20 @@
             (throw (ex-info "This GPU can't blend rgba32float (float32-blendable): the renderer needs it"
                             {:info (:info ctx)})))
         module (gpu/shader ctx "beams.wgsl" (shader-source "beams.wgsl"))
-        bgl (gpu/bind-group-layout ctx "beams" [{:binding 0 :visibility #{:vertex :fragment} :buffer :uniform}
-                                                {:binding 1 :visibility #{:vertex} :buffer :read-only-storage}
-                                                {:binding 2 :visibility #{:vertex} :buffer :read-only-storage}
+        ;; The pass lists' compute shaders read the frame, steps and projectors too
+        bgl (gpu/bind-group-layout ctx "beams" [{:binding 0 :visibility #{:vertex :fragment :compute} :buffer :uniform}
+                                                {:binding 1 :visibility #{:vertex :compute} :buffer :read-only-storage}
+                                                {:binding 2 :visibility #{:vertex :compute} :buffer :read-only-storage}
                                                 {:binding 3 :visibility #{:vertex :fragment} :texture :float :dimension :3d}
                                                 {:binding 4 :visibility #{:vertex :fragment} :sampler :filtering}])
+        list-bgl (gpu/bind-group-layout ctx "pass lists" [{:binding 0 :visibility #{:vertex} :buffer :read-only-storage}])
+        list-compute-bgl (gpu/bind-group-layout ctx "pass lists, made" [{:binding 1 :visibility #{:compute} :buffer :uniform}
+                                                                        {:binding 2 :visibility #{:compute} :buffer :storage}
+                                                                        {:binding 3 :visibility #{:compute} :buffer :storage}
+                                                                        {:binding 4 :visibility #{:compute} :buffer :storage}
+                                                                        {:binding 5 :visibility #{:compute} :buffer :storage}])
+        listed-layout (gpu/pipeline-layout ctx "beams listed" [bgl list-bgl])
+        list-layout (gpu/pipeline-layout ctx "pass lists" [bgl list-compute-bgl])
         noise (noise-texture ctx)
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
         [lw lh] (or (low-size opts) [1 1])
@@ -165,7 +204,20 @@
                                                                     :layout layout :fragment entry
                                                                     :targets [{:format :rgba16float}]}))
         st {:ctx ctx :opts opts
-            :bgl bgl
+            :bgl bgl :list-bgl list-bgl :list-compute-bgl list-compute-bgl
+            :list-params (gpu/buffer ctx "pass lists' params" 16 #{:uniform :copy-dst})
+            :list-draws (gpu/buffer ctx "pass lists' draws" list-draws-octets #{:storage :indirect})
+            :list-pipelines (mapv #(gpu/compute-pipeline ctx {:label % :module module :layout list-layout :entry %})
+                                  ["cs_classify" "cs_scan" "cs_scatter"])
+            :pipeline-listed (gpu/render-pipeline ctx {:label "beams listed" :module module :layout listed-layout
+                                                       :vertex "vs_main_listed"
+                                                       :targets [{:format :rgba32float :blend :additive}]})
+            :pipeline-pieces-listed (gpu/render-pipeline ctx {:label "beams in pieces listed" :module module :layout listed-layout
+                                                              :vertex "vs_pieces_listed" :fragment "fs_pieces"
+                                                              :targets [{:format :rgba32float :blend :additive}]})
+            :pipeline-fans-listed (gpu/render-pipeline ctx {:label "beams fanning out listed" :module module :layout listed-layout
+                                                            :vertex "vs_fans_listed"
+                                                            :targets [{:format :rgba32float :blend :additive}]})
             :noise noise
             :noise-view (gpu/view ctx noise :dimension :3d)
             :noise-sampler (gpu/sampler ctx "noise")
@@ -227,13 +279,22 @@
    pass, full size and half, draws its sweeps in pieces and the ones
    fanning out per pixel, those at full size; as fast as the half size
    alone at 1080p, slower at 540p, closer to the per-pixel frame near the
-   lens (09-performance.md, Both approximations)."
+   lens (09-performance.md, Both approximations). :along-pieces-half K, the
+   half size's own count (the full size's being :along-pieces; 0 draws
+   that pass per pixel), with the pass lists only. :pass-lists? (true),
+   when either pass draws in pieces, has a compute pass sort the instances
+   into each draw's own, so a vertex shader runs only its own instead of
+   dropping the other's after working out its outline: the same image,
+   less vertex work (09-performance.md, Pass lists). Each of these three a
+   job's own overrides as well."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
                     (newThread [_ r] (doto (Thread. r "idn-mock-gpu") (.setDaemon true)))))
         r {:executor executor :width width :height height}
-        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0} opts)))
+        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0
+                                                     :pass-lists? true}
+                                                    opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
     (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
 
@@ -354,56 +415,115 @@
     [b n]))
 
 (defn- render! [{:keys [ctx pipeline pipeline-pieces pipeline-fans ^WGPUBuffer piece-indices hdr-view ldr ldr-view ldr-readback
+                        pipeline-listed pipeline-pieces-listed pipeline-fans-listed list-pipelines list-params ^WGPUBuffer list-draws
                         tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
                 {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
   (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
                                           :height (second (:resolution camera)) :into (:pack-buffer st)})
-        st (assoc st :pack-buffer data)
         n (long n)
+        ;; Grown before the draws below take its bind groups
+        st (assoc st :pack-buffer data)
+        st (if (> n (long (:capacity st)))
+             (do (apply gpu/release! (:steps-buffer st) (:group st) (:low-group st) (:list-group st) (:list-compute-group st)
+                        (:list-buffers st))
+                 (merge st (make-steps-buffer ctx st (* 2 n))))
+             st)
         low (low-size opts)
         wide-px (:lowres-sweep-px opts)
-        pieces (long (min (long max-pieces) (long (or (if (contains? job :along-pieces) (:along-pieces job) (:along-pieces opts)) 0))))
+        opt (fn [k] (if (contains? job k) (get job k) (get opts k)))
+        clamp-pieces (fn ^long [k] (min (long max-pieces) (long (or k 0))))
+        pieces (clamp-pieces (opt :along-pieces))
+        blocks (quot (+ n (dec (long list-group))) (long list-group))
+        ;; A dispatch's workgroups: 16M instances
+        listable? (and (opt :pass-lists?) (pos? n) (<= blocks 65535))
+        ;; The half size's own count needs the lists: without them each
+        ;; vertex shader sorts as the other pass's would
+        half-pieces (if (and listable? low (some? (opt :along-pieces-half)))
+                      (clamp-pieces (opt :along-pieces-half))
+                      pieces)
+        ;; Fanning sweeps stay at full size whenever pieces are drawn
+        fans-sharp? (or (pos? pieces) (and low (pos? half-pieces)))
+        ;; Per pixel the vertices are cheap, and the lists save nothing
+        ;; (09-performance.md); and vs_main_listed's sort, compiled apart
+        ;; from vs_main's, puts a sweep a thousandth of a pixel either side
+        ;; of :lowres-sweep-px in the other pass now and then
+        lists? (and listable? fans-sharp?)
+        index! (fn [^WGPURenderPassEncoder pass]
+                 (.setIndexBuffer pass piece-indices WGPUIndexFormat/Uint16 0 (int (* 12 (long max-pieces)))))
         ;; One pass's draws: with pieces, its sweeps in pieces and the ones
         ;; whose image fans out per pixel (beams.wgsl, FAN), all of those
-        ;; in the full size's; each vertex shader drops what belongs to the
-        ;; other pass
-        draw! (fn [^WGPURenderPassEncoder pass group]
+        ;; in the full size's. Unlisted, each vertex shader drops what
+        ;; belongs to the other pass; listed, each draw runs its own list
+        draw! (fn [^WGPURenderPassEncoder pass group low?]
                 (.setBindGroup pass 0 group)
-                (if (pos? pieces)
-                  (do (.setPipeline pass pipeline-pieces)
-                      (.setIndexBuffer pass piece-indices WGPUIndexFormat/Uint16 0 (int (* 12 (long max-pieces))))
-                      (.drawIndexed pass (int (* 6 pieces)) (int n) 0 0 0)
-                      (.setPipeline pass pipeline-fans)
-                      (.draw pass 6 (int n) 0 0))
-                  (do (.setPipeline pass pipeline)
-                      (.draw pass 6 (int n) 0 0))))
-        st (if (> n (long (:capacity st)))
-             (do (gpu/release! (:steps-buffer st) (:group st) (:low-group st))
-                 (merge st (make-steps-buffer ctx st (* 2 n))))
-             st)]
+                (let [k (long (if low? half-pieces pieces))]
+                  (cond
+                    (and lists? low?)
+                    (do (.setBindGroup pass 1 (:list-group st))
+                        (if (pos? k)
+                          (do (.setPipeline pass pipeline-pieces-listed) (index! pass)
+                              (.drawIndexedIndirect pass list-draws (int (list-draw 2 true))))
+                          (do (.setPipeline pass pipeline-listed)
+                              (.drawIndirect pass list-draws (int (list-draw 2 false))))))
+
+                    lists?
+                    (do (.setBindGroup pass 1 (:list-group st))
+                        (if (pos? k)
+                          (do (.setPipeline pass pipeline-pieces-listed) (index! pass)
+                              (.drawIndexedIndirect pass list-draws (int (list-draw 0 true))))
+                          (do (.setPipeline pass pipeline-listed)
+                              (.drawIndirect pass list-draws (int (list-draw 0 false)))))
+                        (when fans-sharp?
+                          (.setPipeline pass pipeline-fans-listed)
+                          (.drawIndirect pass list-draws (int (list-draw 1 false)))))
+
+                    (pos? k)
+                    (do (.setPipeline pass pipeline-pieces) (index! pass)
+                        (.drawIndexed pass (int (* 6 k)) (int n) 0 0 0)
+                        (.setPipeline pass pipeline-fans)
+                        (.draw pass 6 (int n) 0 0))
+
+                    :else
+                    (do (.setPipeline pass pipeline)
+                        (.draw pass 6 (int n) 0 0)))))]
     (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
                                                          {:wide-px wide-px :mode (if low -1 0) :pieces pieces}))
     (when low
       (gpu/write-buffer! ctx low-frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
-                                                               {:size low :wide-px wide-px :mode 1 :pieces pieces})))
+                                                               {:size low :wide-px wide-px :mode 1 :pieces half-pieces})))
+    (when lists?
+      (gpu/write-buffer! ctx list-params 0 (doto (gpu/direct-buffer 16)
+                                             (.putInt (int n))
+                                             (.putInt (int (bit-or (if low 1 0) (if fans-sharp? 2 0))))
+                                             (.putInt (int (* 6 pieces)))
+                                             (.putInt (int (* 6 (long half-pieces))))
+                                             (.flip))))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
     (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) (if low 1 0)]) (.flip)))
     (gpu/submit! ctx
                  (fn [encoder]
-                   (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
+                   (when lists?
+                     (gpu/compute-pass! encoder {:label "pass lists"}
+                                        (fn [^WGPUComputePassEncoder pass]
+                                          (.setBindGroup pass 0 (:group st))
+                                          (.setBindGroup pass 1 (:list-compute-group st))
+                                          (doseq [[p groups] (map vector list-pipelines [blocks 1 blocks])]
+                                            (.setPipeline pass p)
+                                            (.setDispatchWorkgroups pass (int groups) 1 1)))))
+                   (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0] :label "beams"}
                                      (fn [^WGPURenderPassEncoder pass]
                                        (when (pos? n)
-                                         (draw! pass (:group st)))))
-                   ;; Every instance again: the vertex shader keeps the wide
-                   ;; sweeps here and drops them from the pass above, which
-                   ;; costs a few hundred thousand vertices, not a sort on
-                   ;; the CPU by where each sweep lands on the image
+                                         (draw! pass (:group st) false))))
+                   ;; Unlisted, every instance again: the vertex shader keeps
+                   ;; the wide sweeps here and drops them from the pass
+                   ;; above, a few hundred thousand vertices; in pieces,
+                   ;; millions, which the lists save
                    (when low
-                     (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0]}
+                     (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0] :label "beams half size"}
                                        (fn [^WGPURenderPassEncoder pass]
                                          (when (pos? n)
-                                           (draw! pass (:low-group st))))))
+                                           (draw! pass (:low-group st) true)))))
                    ;; No bloom, no glow to make: the tone map adds none of it
                    (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
                      (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}

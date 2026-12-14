@@ -317,9 +317,10 @@
           (let [per-pixel (binding [*r* full] (render s smp (assoc extra :along-pieces 0)))
                 t (total per-pixel)]
             (is (pos? t))
-            (doseq [[size r] [["at full size" full] ["wide sweeps at half size" *r*]]]
+            (doseq [[size r k] [["at full size" full {}] ["wide sweeps at half size" *r* {}]
+                                ["at half size, 8 pieces there" *r* {:along-pieces-half 8 :pass-lists? true}]]]
               (testing size
-                (let [pieces (binding [*r* r] (render s smp (assoc extra :along-pieces 16)))
+                (let [pieces (binding [*r* r] (render s smp (merge (assoc extra :along-pieces 16) k)))
                       off (map #(Math/abs (- (double %1) (double %2))) (profile per-pixel) (profile pieces))]
                   (is (< (Math/abs (- 1.0 (/ (total pieces) t))) 0.05) (str "all of it: " (total pieces) " against " t))
                   (is (< (reduce + off) (* 0.1 t)) "along it")
@@ -338,3 +339,44 @@
                #'laser-colours-test #'rolling-shutter-test #'a-still-beam-merged-is-its-steps-test
                #'a-sweep-is-its-steps-test]]
       (t))))
+
+;; The pass lists
+
+(deftest the-pass-lists-draw-what-the-passes-would-test
+  ;; With :pass-lists? each draw runs only its own pass's instances, sorted
+  ;; on the GPU, in their order: the same image to the bit, at full size
+  ;; and with the half size, per pixel and in pieces. The lumpy forward
+  ;; haze of the pieces' test, steps, sweeps, a rolling shutter, a sweep
+  ;; across the lens (kept at full size), several projectors at once
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lumpy (-> base
+                  (assoc-in [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
+                  (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
+        from-behind (-> lumpy (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
+        three (update lumpy :projectors (fn [[p]] [p (assoc p :position [-30 6 -5]) (assoc p :position [30 1 -3] :rotation {:pan -90})]))
+        sweep {:n 2 :t (long-array [0 shutter-ns])
+               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+    (try
+      (doseq [[what s smp extra] [["a still beam" lumpy [(samples 0 0 0 2)]]
+                                  ["a sweep" lumpy [sweep]]
+                                  ["a sweep of steps, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
+                                  ["sweeping across the lens" from-behind [(samples -0.02 0.02 0.01 5)]]
+                                  ["three projectors" three [sweep (samples -0.1 0.1 -0.1 5) (samples 0 0 0.05 2)]]]
+              [size r] [["at full size" full] ["wide sweeps at half size" *r*]]
+              pieces [0 16]]
+        (testing (str what ", " size ", " pieces " pieces")
+          (let [off (binding [*r* r] (render s smp (assoc extra :along-pieces pieces :pass-lists? false)))
+                on (binding [*r* r] (render s smp (assoc extra :along-pieces pieces :pass-lists? true)))]
+            (is (pos? (total off)))
+            (is (same? off on)))))
+      (testing "more instances than the renderer had room for, the lists sorted across many workgroups"
+        ;; 70k steps of a slow sweep, each drawn on its own: the buffers
+        ;; grow, and the scan's one workgroup takes two of the others' each
+        (let [smp (samples -0.1 0.1 -0.1 70001)]
+          (doseq [pieces [0 16]]
+            (let [off (render lumpy [smp] {:merge? false :along-pieces pieces :pass-lists? false})
+                  on (render lumpy [smp] {:merge? false :along-pieces pieces :pass-lists? true})]
+              (is (pos? (total off)))
+              (is (same? off on) (str pieces " pieces"))))))
+      (finally (render/close! full)))))
