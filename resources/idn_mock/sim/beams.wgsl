@@ -818,18 +818,17 @@ struct StripStep {
 
 @group(0) @binding(5) var<storage, read> strips: array<StripStep>;
 
+// Packed four to a location: each location costs the M1 as much as a vec4
 struct StripVaryings {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) origin: vec3f,
-  @location(1) @interpolate(flat) dir0: vec3f,
-  @location(2) @interpolate(flat) dir1: vec3f,
-  @location(3) @interpolate(flat) light: vec3f,
-  @location(4) @interpolate(flat) beam: vec2f,
-  @location(5) @interpolate(flat) time: vec2f,
-  @location(6) @interpolate(flat) join: vec4f,
-  @location(7) @interpolate(flat) parts: vec4f,
+  @location(0) @interpolate(flat) origin: vec4f,  // w: the beam's diameter
+  @location(1) @interpolate(flat) dir0: vec4f,    // w: its divergence
+  @location(2) @interpolate(flat) dir1: vec4f,    // w: t
+  @location(3) @interpolate(flat) light: vec4f,   // w: duration
+  @location(4) @interpolate(flat) join: vec4f,
+  @location(5) @interpolate(flat) parts: vec4f,
   // The strip's first sweep's density and its last's, over this one's
-  @location(8) @interpolate(flat) ends: vec2f,
+  @location(6) @interpolate(flat) ends: vec2f,
 }
 
 fn ray_at(q: vec2f) -> vec3f {
@@ -943,12 +942,10 @@ fn vs_strips(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
 
   var v: StripVaryings;
   v.position = clip_of(q);
-  v.origin = o;
-  v.dir0 = s.dir;
-  v.dir1 = s.dir1;
-  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
-  v.beam = beam;
-  v.time = vec2f(s.t, s.duration);
+  v.origin = vec4f(o, beam.x);
+  v.dir0 = vec4f(s.dir, beam.y);
+  v.dir1 = vec4f(s.dir1, s.t);
+  v.light = vec4f(p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b, s.duration);
   v.join = s.join;
   v.parts = s.parts;
   v.ends = vec2f(s.last.w, s.end.x);
@@ -966,30 +963,50 @@ fn band(a: f32, b: f32, sigma: f32) -> f32 {
   return exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
 }
 
+// The standard normal's tail beyond |z| and exp(-z^2 / 2), from one exp
+// (upper_tail's)
+fn tail_of(z: f32) -> vec2f {
+  let ex = exp(-0.5 * z * z);
+  let t = 1.0 / (1.0 + 0.23164190 * abs(z));
+  return vec2f(0.5 * t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * ex, ex);
+}
+
+// P(lo < Z sigma < hi) from the tails beyond lo and hi: normal_between's
+// three cases
+fn between(lo: f32, hi: f32, tlo: f32, thi: f32) -> f32 {
+  if (lo >= 0.0) { return tlo - thi; }
+  if (hi <= 0.0) { return thi - tlo; }
+  return 1.0 - tlo - thi;
+}
+
 // Light l spread from a (the sweep's edge) to b (the strip's end), as
 // dense as near at a (the next sweep's) and far at b (the strip's end's),
 // a parabola between that holds l: so the tail of the next sweep is as it
 // was, whatever the strip does farther on. The sweeps of a cone slow down
 // towards its limbs, and a line (or one density) through the middle put
 // too much of their light where they're fastest; near the projector, where
-// a strip is a few pixels across, that's all of it
-fn part(a: f32, b: f32, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
+// a strip is a few pixels across, that's all of it. One path for all but
+// the thinnest: the pixels next to each other are in different sweeps of
+// a strip seen nearly edge on, and branches would run both ways
+fn part(a: f32, b: f32, ta: vec2f, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
   // Most of a strip's pixels are well inside a sweep, past the Gaussian's
   // reach of the rest: as fs_main, as cheap
   if (min(abs(a), abs(b)) > 4.0 * sigma && a * b > 0.0) { return 0.0; }
   let w = b - a;
   if (abs(w) <= 0.02 * sigma) { return l * band(a, b, sigma); }
+  let tb = tail_of(b / sigma);
   let lo = min(a, b);
   let hi = max(a, b);
-  let p = normal_between(lo / sigma, hi / sigma);
-  let k = -0.5 / (sigma * sigma);
+  let tl = select(tb, ta, a < b);
+  let th = select(ta, tb, a < b);
+  let p = between(lo, hi, tl.x, th.x);
   let s2 = sigma * sigma;
-  let glo = exp(k * lo * lo) * 0.39894228 / sigma;
-  let ghi = exp(k * hi * hi) * 0.39894228 / sigma;
+  let glo = tl.y * 0.39894228 / sigma;
+  let ghi = th.y * 0.39894228 / sigma;
   // The Gaussian's moments over the range, about a
   let m1 = s2 * (glo - ghi) - a * p;
   let m2 = s2 * p + s2 * (lo * glo - hi * ghi) - 2.0 * a * (m1 + a * p) + a * a * p;
-  // density near + c1 x + c2 x^2 at x = (e - a) / w, its mean l / |w|
+  // The density at x = (e - a) / w: near + c1 x + c2 x^2, its mean l / |w|
   let mean = l / abs(w);
   let c2 = 3.0 * (near + far) - 6.0 * mean;
   let c1 = far - near - c2;
@@ -1000,8 +1017,8 @@ fn part(a: f32, b: f32, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
 @fragment
 fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
   let row_open = in.position.y / frame.viewport.y * frame.shutter.y;
-  let t0 = in.time.x;
-  let duration = in.time.y;
+  let t0 = in.dir1.w;
+  let duration = in.light.w;
   let u_lo = clamp((row_open - t0) / duration, 0.0, 1.0);
   let u_hi = clamp((row_open + frame.shutter.x - t0) / duration, 0.0, 1.0);
   if (u_hi <= u_lo) { discard; }
@@ -1009,7 +1026,7 @@ fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
   let ndc = vec2f(in.position.x / frame.viewport.x * 2.0 - 1.0, 1.0 - in.position.y / frame.viewport.y * 2.0);
   let ray = normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
   let cam = frame.camera.xyz;
-  let w = cam - in.origin;
+  let w = cam - in.origin.xyz;
   let pa = frame.viewport.z;
 
   // The e's from the ray's offset from the projector's point, and de from
@@ -1018,35 +1035,45 @@ fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
   // fs_main doesn't mind (its range across is de's), the strip's does
   let wn = normalize(w);
   let off = ray - wn * dot(ray, wn);
-  let n0 = normalize(cross(w, in.dir0));
-  let n1 = normalize(cross(w, in.dir1));
+  let n0 = normalize(cross(w, in.dir0.xyz));
+  let n1 = normalize(cross(w, in.dir1.xyz));
   let e0 = dot(off, n0) / pa;
   let de = dot(off, n1 - n0) / pa;
   let e1 = e0 + de;
   let u = select(0.5, clamp(-e0 / de, u_lo, u_hi), abs(de) > 1e-6);
-  let dir = normalize(mix(in.dir0, in.dir1, u));
-  let span = box_span(in.origin, dir);
+  let dir = normalize(mix(in.dir0.xyz, in.dir1.xyz, u));
+  let span = box_span(in.origin.xyz, dir);
   if (span.y <= 0.0) { discard; }
 
   let b = dot(ray, dir);
   let sin2 = max(1.0 - b * b, 1e-8);
   let reach = (dot(dir, w) - b * dot(ray, w)) / sin2;
   let t = clamp(reach, span.x, span.y);
-  let point = in.origin + dir * t;
+  let point = in.origin.xyz + dir * t;
   let s = max(dot(point - cam, ray), 0.01);
   let sin_alpha = max(sqrt(sin2), 0.01);
 
-  let sigma = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), 0.6);
+  let sigma = max(0.5 * (in.origin.w + in.dir0.w * t) / (s * pa), 0.6);
   let past = abs(reach - t) * sin_alpha / (s * pa);
   let cap = exp(-0.5 * past * past / (sigma * sigma));
   // The sweep's own light over its range of e, the strip's before it over
-  // the rest of the way to the strip's start and after it to its end
-  var across = (u_hi - u_lo) * band(e0 + u_lo * de, e0 + u_hi * de, sigma);
+  // the rest of the way to the strip's start and after it to its end. A
+  // strip's sweeps are all inside the shutter (render.clj), their range
+  // e0 to e1, whose tails the three share
+  let t0s = tail_of(e0 / sigma);
+  let t1s = tail_of(e1 / sigma);
+  var across: f32;
+  if (abs(de) > 0.02 * sigma) {
+    across = (u_hi - u_lo) * select(between(e1, e0, t1s.x, t0s.x), between(e0, e1, t0s.x, t1s.x), de > 0.0) / abs(de);
+  } else {
+    let e = 0.5 * (e0 + e1);
+    across = (u_hi - u_lo) * exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
+  }
   // The sweeps next to it as dense as its own over de, times theirs over
   // its per radian of the planes' turn
   let own = 1.0 / max(abs(de), 1e-9);
-  if (in.join.x != 0.0) { across += part(e0, in.join.x * e0 - in.join.y * de, in.parts.x, in.parts.z * own, in.ends.x * own, sigma); }
-  if (in.join.z != 0.0) { across += part(e1, in.join.z * e0 + in.join.w * de, in.parts.y, in.parts.w * own, in.ends.y * own, sigma); }
+  if (in.join.x != 0.0) { across += part(e0, in.join.x * e0 - in.join.y * de, t0s, in.parts.x, in.parts.z * own, in.ends.x * own, sigma); }
+  if (in.join.z != 0.0) { across += part(e1, in.join.z * e0 + in.join.w * de, t1s, in.parts.y, in.parts.w * own, in.ends.y * own, sigma); }
   across *= cap;
 
   let to_cam = normalize(cam - point);
@@ -1054,5 +1081,5 @@ fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
   let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
   let along = scattering * transmittance / (s * sin_alpha);
 
-  return vec4f(in.light * (along * across * frame.viewport.w), 1.0);
+  return vec4f(in.light.rgb * (along * across * frame.viewport.w), 1.0);
 }
