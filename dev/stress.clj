@@ -8,7 +8,9 @@
                                [--modes phases,video,preview] [--frames 12] [--warmup 4]
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
-                               [--lowres-sweep-px P] [--along-pieces K]
+                               [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
+                               [--pass-lists on|off] [--runs-in-frame] [--support-sigmas K]
+                               [--method scatter|gather] [--strips]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -28,7 +30,15 @@
    nothing (the frame's fixed cost); --no-gpu times the CPU only; --profile
    needs clj-async-profiler on the classpath (and -Djdk.attach.allowAttachSelf).
    --along-pieces K works the haze out per vertex, K pieces a beam
-   (render/renderer's :along-pieces).
+   (render/renderer's :along-pieces), --along-pieces-half K the half size's
+   own count, --pass-lists on|off the renderer's :pass-lists?;
+   --runs-in-frame makes the steps' runs with the steps, on the producer's
+   side (film/frame-at's :runs?), not in the renderer. --support-sigmas K
+   draws beams with the compact kernel of support K sigmas
+   (render/renderer's). --method gather gathers the wide sweeps a pixel
+   at a time from each projector's angular map instead (render/renderer's
+   :method; 09-performance.md, An angular gather); --strips draws runs of
+   sweeps as strips (:strips?).
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
    --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
@@ -44,6 +54,7 @@
             [idn-mock.sim.film :as film]
             [idn-mock.sim.optics :as optics]
             [idn-mock.sim.render :as render]
+            [idn-mock.sim.runs :as runs]
             [idn-mock.sim.scene :as scene]
             [idn-mock.sim.track :as track]
             [idn-mock.sim.video :as video])
@@ -211,21 +222,26 @@
         opts (cond-> {:camera cam :box (get-in scene [:haze :box]) :project (optics/projector cam)}
                (:step-px scene) (assoc :step-px (:step-px scene))
                (:merge? scene) (assoc :merge? true))
+        shutter-s (/ (film/shutter-ns cam) 1e9) rolling-s (/ (film/rolling-ns cam) 1e9)
+        ;; As film/frame-at with :runs?: each projector's runs where its
+        ;; steps are made
+        runs? (:frame-runs? scene)
         a (System/nanoTime)
         windows (map-par parallel? #(track/window % t0 t1) tracks)
         track-ms (ms a)
         b (System/nanoTime)
         projectors (map-par parallel?
                             (fn [[[_ samples] p]]
-                              (assoc (cond (:sheets-gpu? scene) ((requiring-resolve 'idn-mock.sim.sheets/sheets) p samples t0 t1 opts)
-                                           (:reference-cpu? scene) (@reference-steps p samples t0 t1 opts)
-                                           :else (beams/steps p samples t0 t1 opts))
-                                     :beam (:beam p) :wavelength-nm (:wavelength-nm p)))
+                              (let [s (cond (:sheets-gpu? scene) ((requiring-resolve 'idn-mock.sim.sheets/sheets) p samples t0 t1 opts)
+                                            (:reference-cpu? scene) (@reference-steps p samples t0 t1 opts)
+                                            :else (beams/steps p samples t0 t1 opts))]
+                                (cond-> (assoc s :beam (:beam p) :wavelength-nm (:wavelength-nm p))
+                                  runs? (merge (runs/runs s rolling-s shutter-s (second (:resolution cam)))))))
                             (map vector windows (:projectors scene)))
         steps-ms (ms b)]
     [(assoc f :tracks (mapv first windows))
      {:camera cam :haze (:haze scene) :projectors projectors
-      :shutter-s (/ (film/shutter-ns cam) 1e9) :rolling-s (/ (film/rolling-ns cam) 1e9)
+      :shutter-s shutter-s :rolling-s rolling-s
       :time-s (/ (- (long t0) (long (:start-ns f))) 1e9) :frame-number k}
      {:track-ms track-ms :steps-ms steps-ms :windows windows
       :samples (reduce + (map (comp :n second) windows))}]))
@@ -445,6 +461,7 @@
   (let [s (cond-> (film/with-camera (rig n camera opts) {:resolution [width height]})
             step-px (assoc :step-px step-px)
             (:merge? opts) (assoc :merge? true)
+            (:frame-runs? opts) (assoc :frame-runs? true)
             (:reference-cpu? opts) (assoc :reference-cpu? true)
             (:sheets-gpu? opts) (assoc :sheets-gpu? true))
         start-ns 0]
@@ -584,7 +601,13 @@
       "--pipelined" (do (swap! renderer-opts assoc :timestamps? false) (recur (rest all) (assoc o :pipelined? true)))
       "--no-timestamps" (do (swap! renderer-opts assoc :timestamps? false) (recur (rest all) o))
       "--merge" (recur (rest all) (assoc o :merge? true))
+      "--runs-in-frame" (recur (rest all) (assoc o :frame-runs? true))
       "--along-pieces" (do (swap! renderer-opts assoc :along-pieces (parse-long b)) (recur more o))
+      "--along-pieces-half" (do (swap! renderer-opts assoc :along-pieces-half (parse-long b)) (recur more o))
+      "--pass-lists" (do (swap! renderer-opts assoc :pass-lists? (not= "off" b)) (recur more o))
+      "--support-sigmas" (do (swap! renderer-opts assoc :support-sigmas (parse-double b)) (recur more o))
+      "--method" (do (swap! renderer-opts assoc :method (keyword b)) (recur more o))
+      "--strips" (do (swap! renderer-opts assoc :strips? true) (recur (rest all) o))
       "--count" (do (swap! renderer-opts assoc :count-fragments? true) (recur (rest all) o))
       (throw (ex-info (str "Unknown option " a) {})))))
 

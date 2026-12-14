@@ -37,6 +37,9 @@ struct Frame {
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
   shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: a wide sweep's width
                       // (this pass's pixels); w: 0 draws all, 1 only wide sweeps, -1 all but them
+                      // (2: wide, as 1, but the gather's vs_rest leaves the fanning ones out)
+  kernel: vec4f,      // the compact kernel (COMPACT, bump): x: its support K, sigmas; y: sigma's
+                      // floor (this pass's pixels); z: 1 / its integral; w: endcap's beta
 }
 
 struct Step {
@@ -73,6 +76,13 @@ struct Varyings {
 }
 
 const PI: f32 = 3.14159265;
+
+// The compact kernel (bump) instead of the Gaussian: render.clj compiles a
+// second module with this true for :support-sigmas. A constant, not a
+// uniform: holding both kernels' code, the shader drew the compact
+// kernel's frames 10% slower (its full-size pass 48 ms against 42 at N =
+// 200), and each module's code is only its own kernel's
+const COMPACT: bool = false;
 
 // Where the ray enters and leaves the haze box, (0, 0) when it misses it.
 fn box_span(o: vec3f, d: vec3f) -> vec2f {
@@ -140,6 +150,50 @@ fn line_of(o: vec3f, d: vec3f, beam: vec2f) -> Line {
   return l;
 }
 
+// Line l's half-widths (xy) and how far the outline goes on past its ends
+// (zw), for the beam from o along d with the compact kernel (COMPACT): its
+// support exactly, as it's 0 past that, so no pad. Sigma's floor is
+// frame.kernel.y pixels times cos theta (fs_main): on the image at least
+// that many pixels, the floor being there for the pixels' sake (moire,
+// render.clj's ripple-bound), while the light across a column is sigma's
+// to keep whatever it is. Past an end, along the line, a unit of fs_main's
+// is 1 / (cos theta sqrt(1 - (u.q)^2 / (q.q + F^2))) pixels, q the end on
+// the image from its centre, u the line's way, F the focal length in
+// pixels; across it, 1 / (cos theta |m_xy|), m the normal of the plane
+// through the camera and the beam, m_xy its part on the image. Linear
+// between the ends, the half-widths cover the support all along: sigma
+// over cos theta is linear on the image (as line_of's), and the floor's
+// the same everywhere
+fn tightened(l: Line, o: vec3f, d: vec3f, beam: vec2f) -> vec4f {
+  let cam = frame.camera.xyz;
+  let m = cross(cam - o, d);
+  let mf = dot(m, frame.forward.xyz) * inverseSqrt(max(dot(m, m), 1e-18));
+  // At most 20: a plane nearly facing the camera is a line far off the image
+  let across = inverseSqrt(max(1.0 - mf * mf, 0.0025));
+  let axis = l.ends.zw - l.ends.xy;
+  let u = axis * inverseSqrt(max(dot(axis, axis), 1e-12));
+  let near = end_widths(o + d * l.r.x - cam, l.r.x, l.w.x, l.ends.xy, u, across, beam);
+  let far = end_widths(o + d * l.r.y - cam, l.r.y, l.w.y, l.ends.zw, u, across, beam);
+  return vec4f(near.x, far.x, near.y, far.y);
+}
+
+// tightened's half-width and reach past the end at one end: to is the end
+// from the camera, r how far along the beam, w its clip w, q on the image
+fn end_widths(to: vec3f, r: f32, w: f32, q: vec2f, u: vec2f, across: f32, beam: vec2f) -> vec2f {
+  let pa = frame.viewport.z;
+  let dist = max(length(to), 1e-6);
+  let sec = dist / max(w, 1e-6);
+  // In fs_main's units, then on the image across the line
+  let sigma = max(0.5 * (beam.x + beam.y * r) / (dist * pa), frame.kernel.y / sec);
+  let c = q - 0.5 * frame.viewport.xy;
+  let uc = dot(u, c);
+  // Seen end on (u is 0), the worst way: radially
+  let along = select(1.0 / sec, sqrt(max(1.0 - uc * uc / (dot(c, c) + 1.0 / (pa * pa)), 0.0)), dot(u, u) > 0.5);
+  let cap = 32.0 / frame.forward.w;
+  let k = frame.kernel.x;
+  return vec2f(min(k * sigma * sec * across, cap), min(k * sigma * sec / max(along, 1e-3), cap));
+}
+
 // What an instance covers on the image: the lines at the sweep's ends and
 // halfway (the haze box's corners can bend the far edge; a step's three are
 // the same), and a trapezoid in (along u, across n) over every line's near
@@ -158,6 +212,23 @@ struct Outline {
 fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   var ol: Outline;
   ol.lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(ol.lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(ol.lines[2], o, s.dir1, beam);
+    }
+    ol.lines[0].half = t0.xy;
+    ol.lines[1].half = t1.xy;
+    ol.lines[2].half = t2.xy;
+  }
   var axis = vec2f(0.0);
   ol.ok = false;
   for (var i = 0; i < 3; i++) {
@@ -169,6 +240,15 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   ol.n = vec2f(-ol.u.y, ol.u.x);
   ol.near = vec3f(1e9, 1e9, -1e9);
   ol.far = vec3f(-1e9, 1e9, -1e9);
+  if (COMPACT) {
+    var e = Ends(ol.near, ol.far);
+    e = widened(e, ol.lines[0], t0, ol.u, ol.n);
+    e = widened(e, ol.lines[1], t1, ol.u, ol.n);
+    e = widened(e, ol.lines[2], t2, ol.u, ol.n);
+    ol.near = e.near;
+    ol.far = e.far;
+    return ol;
+  }
   for (var i = 0; i < 3; i++) {
     let l = ol.lines[i];
     if (!l.ok) { continue; }
@@ -178,6 +258,24 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
     ol.far = vec3f(max(ol.far.x, a1 + l.half.y), min(ol.far.y, n1 - l.half.y), max(ol.far.z, n1 + l.half.y));
   }
   return ol;
+}
+
+// A trapezoid's near and far ends in (along u, across n): along, across
+// min, across max (outline_of)
+struct Ends {
+  near: vec3f,
+  far: vec3f,
+}
+
+// e grown over line l with the compact kernel's widths t (tightened): line
+// by line, not looping over an array of them, which cost the full-size
+// pass 3 ms of its 33 at N = 200
+fn widened(e: Ends, l: Line, t: vec4f, u: vec2f, n: vec2f) -> Ends {
+  if (!l.ok) { return e; }
+  let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+  let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+  return Ends(vec3f(min(e.near.x, a0 - t.z), min(e.near.y, n0 - t.x), max(e.near.z, n0 + t.x)),
+              vec3f(max(e.far.x, a1 + t.w), min(e.far.y, n1 - t.y), max(e.far.z, n1 + t.y)));
 }
 
 fn clip_of(q: vec2f) -> vec4f {
@@ -239,6 +337,21 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     if (wide != (frame.shutter.w > 0.0)) { return off_screen(); }
   }
 
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(lines[2], o, s.dir1, beam);
+    }
+  }
+
   let len = length(axis);
   let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
   let n = vec2f(-u.y, u.x);
@@ -248,13 +361,22 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   // widen all of its length
   var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
   var far = vec3f(-1e9, 1e9, -1e9);
-  for (var i = 0; i < 3; i++) {
-    let l = lines[i];
-    if (!l.ok) { continue; }
-    let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
-    let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
-    near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
-    far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+  if (COMPACT) {
+    var e = Ends(near, far);
+    e = widened(e, lines[0], t0, u, n);
+    e = widened(e, lines[1], t1, u, n);
+    e = widened(e, lines[2], t2, u, n);
+    near = e.near;
+    far = e.far;
+  } else {
+    for (var i = 0; i < 3; i++) {
+      let l = lines[i];
+      if (!l.ok) { continue; }
+      let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+      let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+      near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+      far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+    }
   }
 
   // Two triangles over it, from bit masks: no vertex buffer
@@ -273,13 +395,108 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   return v;
 }
 
-fn main_vertex(vi: u32, ii: u32, sharp: bool) -> Varyings {
+
+// The pass lists (render.clj, :pass-lists?): cs_classify, cs_scan and
+// cs_scatter sort the instances into three lists, each in the order they
+// came, so that each draw runs only its own and adds them up in the same
+// order as it would have drawn them from all of them: 0 at full size, 1
+// the fanning sweeps kept at full size (FAN, vs_fans), 2 the wide sweeps
+// at half size. A listed vertex shader's instance is the instance_index'th
+// of its list, already sorted
+@group(1) @binding(0) var<storage, read> lists: array<u32>;
+
+fn listed(list: u32, i: u32) -> u32 {
+  return lists[list * (arrayLength(&lists) / 3u) + i];
+}
+
+// This pass's own list: the half size's, or the full size's
+fn own_list() -> u32 {
+  return select(0u, 2u, frame.shutter.w > 0.0);
+}
+
+// vs_main's own copy, for the same reason it has one (above), but for the
+// sorting, which its list has done
+@vertex
+fn vs_main_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  let s = steps[listed(own_list(), ii)];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  let beam = vec2f(p.origin.w, p.beam.x);
+  // The lines at the sweep's ends and halfway (the haze box's corners can
+  // bend the far edge); a step's three are the same
+  var lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+  var axis = vec2f(0.0);
+  var any = false;
+  for (var i = 0; i < 3; i++) {
+    if (lines[i].ok) { axis += lines[i].ends.zw - lines[i].ends.xy; any = true; }
+  }
+  if (!any) { return off_screen(); }
+
+  // The compact kernel's half-widths, and how far past each line's ends
+  var t0 = vec4f(0.0);
+  var t1 = vec4f(0.0);
+  var t2 = vec4f(0.0);
+  if (COMPACT) {
+    t0 = tightened(lines[0], o, s.dir, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(lines[2], o, s.dir1, beam);
+    }
+  }
+
+  let len = length(axis);
+  let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
+  let n = vec2f(-u.y, u.x);
+
+  // A trapezoid in (along u, across n) over every line's near and far ends,
+  // each widened by its half-width: so a beam coming at the camera doesn't
+  // widen all of its length
+  var near = vec3f(1e9, 1e9, -1e9);  // along, across min, across max
+  var far = vec3f(-1e9, 1e9, -1e9);
+  if (COMPACT) {
+    var e = Ends(near, far);
+    e = widened(e, lines[0], t0, u, n);
+    e = widened(e, lines[1], t1, u, n);
+    e = widened(e, lines[2], t2, u, n);
+    near = e.near;
+    far = e.far;
+  } else {
+    for (var i = 0; i < 3; i++) {
+      let l = lines[i];
+      if (!l.ok) { continue; }
+      let a0 = dot(l.ends.xy, u); let n0 = dot(l.ends.xy, n);
+      let a1 = dot(l.ends.zw, u); let n1 = dot(l.ends.zw, n);
+      near = vec3f(min(near.x, a0 - l.half.x), min(near.y, n0 - l.half.x), max(near.z, n0 + l.half.x));
+      far = vec3f(max(far.x, a1 + l.half.y), min(far.y, n1 - l.half.y), max(far.z, n1 + l.half.y));
+    }
+  }
+
+  // Two triangles over it, from bit masks: no vertex buffer
+  let corner = vec2f(f32((0x32u >> vi) & 1u), f32((0x2cu >> vi) & 1u));
+  let end = mix(near, far, corner.x);
+  let q = u * end.x + n * mix(end.y, end.z, corner.y);
+
+  var v: Varyings;
+  v.position = vec4f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0, 0.5, 1.0);
+  v.origin = o;
+  v.dir0 = s.dir;
+  v.dir1 = s.dir1;
+  v.light = p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b;
+  v.beam = beam;
+  v.time = vec2f(s.t, s.duration);
+  return v;
+}
+
+fn main_vertex(vi: u32, ii: u32, sorted: bool) -> Varyings {
   let s = steps[ii];
   let p = projectors[u32(s.projector)];
   let o = p.origin.xyz;
   let beam = vec2f(p.origin.w, p.beam.x);
   let ol = outline_of(o, s, beam);
-  if (!ol.ok || !in_pass(s, ol, sharp)) { return off_screen(); }
+  if (!ol.ok || !(sorted || in_pass(s, ol, true))) { return off_screen(); }
 
   // Two triangles over it, from bit masks: no vertex buffer
   let corner = vec2f(f32((0x32u >> vi) & 1u), f32((0x2cu >> vi) & 1u));
@@ -347,6 +564,53 @@ fn normal_between(a: f32, b: f32) -> f32 {
   return 1.0 - upper_tail(-a) - upper_tail(b);
 }
 
+// The compact kernel (render.clj, :support-sigmas): across the beam, at x
+// sigmas, a Gaussian tapered to 0 at K sigmas, exp(-x^2 / 2) (1 - x^2 / K^2)^2.
+// Smooth at K, so a thin beam's column sums hardly depend on where between
+// pixel centres it passes (a cut Gaussian's do, by its value at the cut);
+// narrower than the Gaussian (its sd is 0.63 to 0.73 sigma for K = 2 to
+// 2.5), its integral (frame.kernel.z) keeps the light
+fn bump(x: f32) -> f32 {
+  let k = frame.kernel.x;
+  let q = max(1.0 - x * x / (k * k), 0.0);
+  return exp(-0.5 * x * x) * q * q;
+}
+
+// At x sigmas, the standard normal's upper tail beyond |x| (upper_tail)
+// and the part of the bump's integral that isn't the Gaussian's, sharing
+// their exp: an exp per end of a sweep's band, as normal_between has
+fn bump_parts(x: f32, k2: f32) -> vec2f {
+  let z = abs(x) * 0.70710678;
+  let t = 1.0 / (1.0 + 0.3275911 * z);
+  let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  let e = exp(-0.5 * x * x);
+  return vec2f(0.5 * poly * e, e * (2.0 * x * k2 - (x * x * x + 3.0 * x) * k2 * k2));
+}
+
+// The bump's integral from a to b (sigmas), a <= b: (1 - 2 / K^2 + 3 / K^4)
+// of the Gaussian's, as normal_between, and the rest in closed form
+fn bump_between(a: f32, b: f32) -> f32 {
+  let k = frame.kernel.x;
+  let lo = clamp(a, -k, k);
+  let hi = clamp(b, -k, k);
+  if (hi <= lo) { return 0.0; }
+  let k2 = 1.0 / (k * k);
+  let pa = bump_parts(lo, k2);
+  let pb = bump_parts(hi, k2);
+  var tails: f32;
+  if (lo >= 0.0) { tails = pa.x - pb.x; } else if (hi <= 0.0) { tails = pb.x - pa.x; } else { tails = 1.0 - pa.x - pb.x; }
+  return 2.5066283 * (1.0 - 2.0 * k2 + 3.0 * k2 * k2) * tails + pb.y - pa.y;
+}
+
+// Past a beam's end, x sigmas: 1 at the end, 0 at K, (1 - t^2)^2 (1 + beta
+// t^2) at t = x / K, beta such that it adds the Gaussian's sqrt(pi / 2)
+// sigmas of beam to each end: a short beam (one seen end on) keeps its light
+fn endcap(x: f32) -> f32 {
+  let t = min(x / frame.kernel.x, 1.0);
+  let q = 1.0 - t * t;
+  return q * q * (1.0 + frame.kernel.w * t * t);
+}
+
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4f {
   // A rolling shutter: each row's window opens a little later than the one
@@ -399,7 +663,30 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
   // Across the line: a Gaussian of the beam's width there, in pixels
   let sigma = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), 0.6);
   var across: f32;
-  if (duration > 0.0) {
+  if (COMPACT) {
+    // The compact kernel: the same, the bump for the Gaussian. A step's
+    // distance is across and past its end, as a sweep's, at right angles.
+    // Sigma's floor is in pixels (tightened), cos theta the ray's
+    let sk = max(0.5 * (in.beam.x + in.beam.y * t) / (s * pa), frame.kernel.y * dot(ray, frame.forward.xyz));
+    let past = abs(reach - t) * sin_alpha / (s * pa);
+    // Past the beam's ends only: nearly all its pixels aren't
+    var cap = 1.0;
+    if (past > 0.0) { cap = endcap(past / sk); }
+    if (duration > 0.0) {
+      let de = e1 - e0;
+      let ea = e0 + u_lo * de;
+      let eb = e0 + u_hi * de;
+      if (abs(eb - ea) > 0.02 * sk) {
+        across = cap * bump_between(min(ea, eb) / sk, max(ea, eb) / sk) * frame.kernel.z / abs(de);
+      } else {
+        across = cap * (u_hi - u_lo) * bump(0.5 * (ea + eb) / sk) * frame.kernel.z / sk;
+      }
+    } else {
+      var d = length(cam + ray * s - point) / (s * pa);
+      if (past > 0.0) { d = sqrt(max(d * d - past * past, 0.0)); }
+      across = cap * bump(d / sk) * frame.kernel.z / sk;
+    }
+  } else if (duration > 0.0) {
     // Swept from e(u_lo) to e(u_hi); past the beam's ends it falls off as a
     // step's does, from the end
     let de = e1 - e0;
@@ -494,7 +781,12 @@ fn vs_fans(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   // sweep across the lens came out 76 times as bright at half size as at
   // full, the same as drawn at half the resolution (render-test, "sweeping
   // across the lens"). A percent of the instances
-  return main_vertex(vi, ii, true);
+  return main_vertex(vi, ii, false);
+}
+
+@vertex
+fn vs_fans_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
+  return main_vertex(vi, listed(1u, ii), true);
 }
 
 // How far past the image (the image's px) a beam's line still counts as on
@@ -686,19 +978,18 @@ fn along_of(o: vec3f, d: vec3f, l: Line, u: vec2f, a: f32, beam: vec2f) -> vec2f
   let clamped = max(lens, 0.01 * s);
   let scattering = frame.haze.x * density_at(point) * phase(dot(d, to_cam / s));
   let transmittance = exp(-frame.haze.y * (t + s));
-  let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), 0.6);
+  let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), select(0.6, -frame.kernel.y * dot(to_cam, frame.forward.xyz) / s, COMPACT));
   return vec2f(scattering * transmittance * lens / clamped, sigma);
 }
 
-@vertex
-fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+fn pieces_vertex(vi: u32, ii: u32, sort: bool) -> PieceVaryings {
   let s = steps[ii];
   let p = projectors[u32(s.projector)];
   let o = p.origin.xyz;
   let beam = vec2f(p.origin.w, p.beam.x);
-  if (fans(s, o)) { return off_pieces(); }
+  if (sort && fans(s, o)) { return off_pieces(); }
   let ol = outline_of(o, s, beam);
-  if (!ol.ok || !in_pass(s, ol, false)) { return off_pieces(); }
+  if (!ol.ok || (sort && !in_pass(s, ol, false))) { return off_pieces(); }
 
   // Corner vi % 2 (across) of knot vi / 2 of the trapezoid's pieces: the
   // renderer's index buffer makes each piece two triangles of its knots'
@@ -731,6 +1022,16 @@ fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
   return v;
 }
 
+@vertex
+fn vs_pieces(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+  return pieces_vertex(vi, ii, true);
+}
+
+@vertex
+fn vs_pieces_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PieceVaryings {
+  return pieces_vertex(vi, listed(own_list(), ii), false);
+}
+
 @fragment
 fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
   // fs_main's shutter
@@ -759,16 +1060,479 @@ fn fs_pieces(in: PieceVaryings) -> @location(0) vec4f {
     let ea = e0 + u_lo * de;
     let eb = e0 + u_hi * de;
     var across: f32;
-    if (abs(eb - ea) > 0.02 * sigma) {
+    if (COMPACT) {
+      if (abs(eb - ea) > 0.02 * sigma) {
+        across = bump_between(min(ea, eb) / sigma, max(ea, eb) / sigma) * frame.kernel.z / abs(de);
+      } else {
+        across = (u_hi - u_lo) * bump(0.5 * (ea + eb) / sigma) * frame.kernel.z / sigma;
+      }
+    } else if (abs(eb - ea) > 0.02 * sigma) {
       across = normal_between(min(ea, eb) / sigma, max(ea, eb) / sigma) / abs(de);
     } else {
       let e = 0.5 * (ea + eb);
       across = (u_hi - u_lo) * exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
     }
     light = mix(in.along.x, in.along.y, u) / max(mix(in.lens.x, in.lens.y, u), 1e-4) * across;
+  } else if (COMPACT) {
+    let sigma = in.sigma.x;
+    light = in.along.x / max(in.lens.x, 1e-4) * bump(e0 / sigma) * frame.kernel.z / sigma;
   } else {
     let sigma = in.sigma.x;
     light = in.along.x / max(in.lens.x, 1e-4) * exp(-0.5 * e0 * e0 / (sigma * sigma)) / (2.5066283 * sigma);
   }
   return vec4f(in.light * (light * frame.viewport.w), 1.0);
+}
+
+// The pass lists, made on the GPU before the beams' passes. Sorting each
+// instance on the CPU would need the vertex shaders' float maths to the
+// bit, or a sweep on the edge of :lowres-sweep-px could be drawn twice or
+// not at all; here it's the same line_of, and each instance lands in
+// exactly one list. A prefix sum, not atomics, keeps each list in the
+// instances' order, and so the blending's.
+struct ListParams {
+  n: u32,            // instances
+  flags: u32,        // 1: wide sweeps to the half size; 2: fanning sweeps kept at full size;
+                     // 4: the strips' lists, not the steps' (strip_list_of)
+  full_indices: u32, // a full-size piece draw's indices (6 K), 0 per pixel
+  half_indices: u32, // the half size's
+}
+
+@group(1) @binding(1) var<uniform> list_params: ListParams;
+@group(1) @binding(2) var<storage, read_write> list_out: array<u32>;
+// An instance's list (bits 30, 31) and how many of its workgroup's before
+// it are in each list (10 bits each)
+@group(1) @binding(3) var<storage, read_write> list_local: array<u32>;
+// A workgroup's count in each list; then where its first goes in each
+@group(1) @binding(4) var<storage, read_write> list_blocks: array<vec4u>;
+// The beams' passes' indirect draws (render.clj, list-draw): an indexed
+// and a plain one for lists 0 and 2, a plain one for list 1
+@group(1) @binding(5) var<storage, read_write> list_draws: array<u32>;
+
+const LIST_GROUP: u32 = 256u;
+var<workgroup> list_scan: array<vec4u, 256>;
+
+// Which list instance i goes in: in_pass's and fans' tests, at full size
+// (the half size's pixels are exactly half of them, and the test squared)
+fn list_of(i: u32) -> u32 {
+  if ((list_params.flags & 4u) != 0u) { return strip_list_of(i); }
+  let s = steps[i];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  if ((list_params.flags & 2u) != 0u && fans(s, o)) { return 1u; }
+  if ((list_params.flags & 1u) != 0u && s.duration > 0.0) {
+    let beam = vec2f(p.origin.w, p.beam.x);
+    var lines = array<Line, 3>(line_of(o, s.dir, beam), line_of(o, normalize(s.dir + s.dir1), beam), line_of(o, s.dir1, beam));
+    if (lines[0].ok && lines[2].ok) {
+      let a = lines[0].ends - lines[2].ends;
+      if (max(dot(a.xy, a.xy), dot(a.zw, a.zw)) > frame.shutter.z * frame.shutter.z) { return 2u; }
+    }
+  }
+  return 0u;
+}
+
+// Hillis and Steele's inclusive scan of list_scan across the workgroup
+fn scan_workgroup(l: u32) -> vec4u {
+  for (var d = 1u; d < LIST_GROUP; d = d << 1u) {
+    var v = vec4u(0u);
+    if (l >= d) { v = list_scan[l - d]; }
+    workgroupBarrier();
+    list_scan[l] += v;
+    workgroupBarrier();
+  }
+  return list_scan[l];
+}
+
+@compute @workgroup_size(256)
+fn cs_classify(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_id) l: vec3u,
+               @builtin(workgroup_id) wg: vec3u) {
+  let i = g.x;
+  var c = 3u;
+  if (i < list_params.n) { c = list_of(i); }
+  // One counter per list, packed: a workgroup's counts fit in 10 bits
+  let one = select(0u, 1u << (10u * c), c < 3u);
+  list_scan[l.x] = vec4u(one, 0u, 0u, 0u);
+  workgroupBarrier();
+  let total = scan_workgroup(l.x).x;
+  if (i < list_params.n) { list_local[i] = (c << 30u) | (total - one); }
+  if (l.x == LIST_GROUP - 1u) {
+    list_blocks[wg.x] = vec4u(total & 1023u, (total >> 10u) & 1023u, (total >> 20u) & 1023u, 0u);
+  }
+}
+
+// One workgroup: each thread a run of the workgroups' counts
+@compute @workgroup_size(256)
+fn cs_scan(@builtin(local_invocation_id) l: vec3u) {
+  let blocks = (list_params.n + LIST_GROUP - 1u) / LIST_GROUP;
+  let per = (blocks + LIST_GROUP - 1u) / LIST_GROUP;
+  let first = min(l.x * per, blocks);
+  let last = min(first + per, blocks);
+  var sum = vec4u(0u);
+  for (var b = first; b < last; b++) { sum += list_blocks[b]; }
+  list_scan[l.x] = sum;
+  workgroupBarrier();
+  let total = scan_workgroup(l.x);
+  var at = total - sum;
+  for (var b = first; b < last; b++) {
+    let c = list_blocks[b];
+    list_blocks[b] = at;
+    at += c;
+  }
+  if (l.x == LIST_GROUP - 1u) {
+    // drawIndexedIndirect: indices, instances, first index, base vertex,
+    // first instance; drawIndirect: vertices, instances, first vertex,
+    // first instance
+    var k = array<u32, 3>(list_params.full_indices, 0u, list_params.half_indices);
+    for (var c = 0u; c < 3u; c++) {
+      let o = c * 12u;
+      list_draws[o] = k[c];
+      list_draws[o + 1u] = total[c];
+      list_draws[o + 2u] = 0u;
+      list_draws[o + 3u] = 0u;
+      list_draws[o + 4u] = 0u;
+      list_draws[o + 8u] = 6u;
+      list_draws[o + 9u] = total[c];
+      list_draws[o + 10u] = 0u;
+      list_draws[o + 11u] = 0u;
+    }
+  }
+}
+
+@compute @workgroup_size(256)
+fn cs_scatter(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) wg: vec3u) {
+  let i = g.x;
+  if (i >= list_params.n) { return; }
+  let v = list_local[i];
+  let c = v >> 30u;
+  let at = list_blocks[wg.x][c] + ((v >> (10u * c)) & 1023u);
+  list_out[c * (arrayLength(&list_out) / 3u) + at] = i;
+}
+
+// Runs of sweeps as strips (the renderer's :strips?). Consecutive sweeps of
+// a projector that continue each other each drew their own margins, two
+// and a half sigmas and half a pixel each side, over their neighbours: at
+// the far end a sweep is a dozen pixels across and its margins four or
+// five, and near the projector, where it's under a pixel, every sweep's
+// margin covers the same few pixels. A strip's sweeps share their edges
+// instead (render.clj gives them the same direction where they meet), so
+// a pixel between them is shaded by one, and that one integrates the
+// Gaussian across the whole strip, not just its own part of it.
+//
+// The strip in closed form: a pixel's signed distance from the plane
+// through the camera and a beam (fs_main's e) is a sine of where that
+// plane is as it turns about the camera's line to the projector, so given
+// the sweep's own e0 and e1 the strip's ends' are sums of the two, the
+// sines worked out on the CPU (render.clj, strip-runs). The light across is the sweep's own per
+// pixel of e times the Gaussian's share between them: the light of the
+// sweeps the pixel is in the tails of is taken to be its own, which the
+// CPU sees to (about the same light per radian of turn, the same way).
+// Only the ends of a strip, and its near and far ends, have margins.
+
+struct StripStep {
+  dir: vec3f,
+  t: f32,
+  light: vec3f,
+  projector: f32,
+  dir1: vec3f,
+  duration: f32,
+  // The strip's start's e is x e0 - y de (x 0: the sweep starts the
+  // strip), its end's z e0 + w de (z 0: it ends it)
+  join: vec4f,
+  // xyz: the strip's first direction; w: the sign of e0 inside the sweep
+  first: vec4f,
+  // xyz: its last; w: the light per radian of the planes' turn of the
+  // strip's first sweep over this one's
+  last: vec4f,
+  // x, y: the strip's light before the sweep and after it, over the
+  // sweep's; z, w: the light per radian of the planes' turn of the sweeps
+  // just before and after it, over its own
+  parts: vec4f,
+  // x: the light per radian of the strip's last sweep, over this one's
+  end: vec4f,
+}
+
+@group(0) @binding(5) var<storage, read> strips: array<StripStep>;
+
+// Packed four to a location: each location costs the M1 as much as a vec4
+struct StripVaryings {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) origin: vec4f,  // w: the beam's diameter
+  @location(1) @interpolate(flat) dir0: vec4f,    // w: its divergence
+  @location(2) @interpolate(flat) dir1: vec4f,    // w: t
+  @location(3) @interpolate(flat) light: vec4f,   // w: duration
+  @location(4) @interpolate(flat) join: vec4f,
+  @location(5) @interpolate(flat) parts: vec4f,
+  // The strip's first sweep's density and its last's, over this one's
+  @location(6) @interpolate(flat) ends: vec2f,
+}
+
+fn ray_at(q: vec2f) -> vec3f {
+  let ndc = vec2f(q.x / frame.viewport.x * 2.0 - 1.0, 1.0 - q.y / frame.viewport.y * 2.0);
+  return normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
+}
+
+fn image_dir(l: Line) -> vec2f {
+  let d = l.ends.zw - l.ends.xy;
+  let len = length(d);
+  return select(vec2f(1.0, 0.0), d / len, len > 1e-4);
+}
+
+// The normal to line l (along u, the beam along d) on the side where a
+// pixel's distance from the beam's plane has the sign outside: away from
+// the sweep. A pixel off the line's middle says which, even for a sweep
+// seen edge on, whose two lines are one
+fn outward(l: Line, u: vec2f, w: vec3f, d: vec3f, outside: f32) -> vec2f {
+  let n = vec2f(-u.y, u.x);
+  let e = dot(ray_at(0.5 * (l.ends.xy + l.ends.zw) + n), cross(w, d));
+  return select(-n, n, e * outside > 0.0);
+}
+
+fn off_strips() -> StripVaryings {
+  var v: StripVaryings;
+  v.position = vec4f(2.0, 2.0, 2.0, 1.0);
+  return v;
+}
+
+// A strip's sweep's outline: its two lines from their starts (less half a
+// beam's width there) to their ends (plus half), and the middle line's end
+// to bend round a corner of the box. A side the strip goes on past has no
+// margin; a side that ends it, the margin outward. The vertices of a side
+// come from its line alone, so two sweeps meeting there share the edge
+// exactly and the raster covers each pixel once. When the lines start at
+// the projector (in the haze, in front of the camera) they all cross
+// there: each sweep is the wedge ahead of that point, a fan about it, and
+// the strip's first sweep adds what's behind it, out to the strip's last
+// line, so the light around the point is drawn once, not by every sweep.
+// Else the fan is about the outline's first corner. vs_strips' 9
+// vertices: the hub, then the ring 1..8 (render.clj's strip-indices fan
+// them).
+// A strip is wide or not as a whole, by its ends' lines, as in_pass sorts
+// a sweep by its own: all its sweeps in one pass
+fn strip_wide(s: StripStep, o: vec3f, beam: vec2f) -> bool {
+  let first = line_of(o, s.first.xyz, beam);
+  let last = line_of(o, s.last.xyz, beam);
+  if (first.ok && last.ok) {
+    let d = first.ends - last.ends;
+    return max(dot(d.xy, d.xy), dot(d.zw, d.zw)) > frame.shutter.z * frame.shutter.z;
+  }
+  return false;
+}
+
+// cs_classify's list for strip i: the half size's when it's wide
+fn strip_list_of(i: u32) -> u32 {
+  let s = strips[i];
+  let p = projectors[u32(s.projector)];
+  if ((list_params.flags & 1u) != 0u && strip_wide(s, p.origin.xyz, vec2f(p.origin.w, p.beam.x))) { return 2u; }
+  return 0u;
+}
+
+@vertex
+fn vs_strips(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> StripVaryings {
+  return strip_vertex(vi, ii, false);
+}
+
+@vertex
+fn vs_strips_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> StripVaryings {
+  return strip_vertex(vi, listed(own_list(), ii), true);
+}
+
+fn strip_vertex(vi: u32, ii: u32, sorted: bool) -> StripVaryings {
+  let s = strips[ii];
+  let p = projectors[u32(s.projector)];
+  let o = p.origin.xyz;
+  let beam = vec2f(p.origin.w, p.beam.x);
+  if (!sorted && frame.shutter.w != 0.0 && strip_wide(s, o, beam) != (frame.shutter.w > 0.0)) { return off_strips(); }
+  let last = line_of(o, s.last.xyz, beam);
+  let l0 = line_of(o, s.dir, beam);
+  let l2 = line_of(o, s.dir1, beam);
+  if (!l0.ok || !l2.ok) { return off_strips(); }
+  let l1 = line_of(o, normalize(s.dir + s.dir1), beam);
+  let u0 = image_dir(l0);
+  let u2 = image_dir(l2);
+  let w = frame.camera.xyz - o;
+  let sense = s.first.w;
+  var m0 = vec2f(0.0);
+  var m2 = vec2f(0.0);
+  if (s.join.x == 0.0) { m0 = outward(l0, u0, w, s.dir, -sense); }
+  if (s.join.z == 0.0) { m2 = outward(l2, u2, w, s.dir1, sense); }
+  let b0 = l0.ends.zw + (m0 + u0) * l0.half.y;
+  let b2 = l2.ends.zw + (m2 + u2) * l2.half.y;
+  var b1 = 0.5 * (b0 + b2);
+  if (l1.ok) { b1 = l1.ends.zw + image_dir(l1) * l1.half.y; }
+  let hub = l0.r.x == 0.0 && l2.r.x == 0.0 && all(l0.ends.xy == l2.ends.xy);
+
+  var q: vec2f;
+  if (hub) {
+    let c = l0.ends.xy;
+    // Behind the point, from the first sweep only
+    var back = array<vec2f, 3>(c, c, c);
+    if (s.join.x == 0.0 && last.ok) {
+      let ue = image_dir(last);
+      let me = outward(last, ue, w, s.last.xyz, sense);
+      back = array<vec2f, 3>(c + me * last.half.x, c + (me - ue) * last.half.x, c + (m0 - u0) * l0.half.x);
+    }
+    switch vi {
+      case 0u: { q = c; }
+      case 1u: { q = c + m0 * l0.half.x; }
+      case 2u: { q = b0; }
+      case 3u: { q = b1; }
+      case 4u: { q = b2; }
+      case 5u: { q = c + m2 * l2.half.x; }
+      case 6u: { q = back[0]; }
+      case 7u: { q = back[1]; }
+      default: { q = back[2]; }
+    }
+  } else {
+    let a0 = l0.ends.xy + (m0 - u0) * l0.half.x;
+    let a2 = l2.ends.xy + (m2 - u2) * l2.half.x;
+    switch vi {
+      case 2u: { q = b0; }
+      case 3u: { q = b1; }
+      case 4u: { q = b2; }
+      case 5u: { q = a2; }
+      default: { q = a0; }
+    }
+  }
+
+  var v: StripVaryings;
+  v.position = clip_of(q);
+  v.origin = vec4f(o, beam.x);
+  v.dir0 = vec4f(s.dir, beam.y);
+  v.dir1 = vec4f(s.dir1, s.t);
+  v.light = vec4f(p.red.rgb * s.light.r + p.green.rgb * s.light.g + p.blue.rgb * s.light.b, s.duration);
+  v.join = s.join;
+  v.parts = s.parts;
+  v.ends = vec2f(s.last.w, s.end.x);
+  return v;
+}
+
+// The Gaussian's mean over e from a to b: light spread evenly over that
+// range, at a pixel. fs_main's two cases, the narrow one for a range seen
+// end on or near the projector's point, where it's f32's rounding
+fn band(a: f32, b: f32, sigma: f32) -> f32 {
+  if (abs(b - a) > 0.02 * sigma) {
+    return normal_between(min(a, b) / sigma, max(a, b) / sigma) / abs(b - a);
+  }
+  let e = 0.5 * (a + b);
+  return exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
+}
+
+// The standard normal's tail beyond |z| and exp(-z^2 / 2), from one exp
+// (upper_tail's)
+fn tail_of(z: f32) -> vec2f {
+  let ex = exp(-0.5 * z * z);
+  let t = 1.0 / (1.0 + 0.23164190 * abs(z));
+  return vec2f(0.5 * t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * ex, ex);
+}
+
+// P(lo < Z sigma < hi) from the tails beyond lo and hi: normal_between's
+// three cases
+fn between(lo: f32, hi: f32, tlo: f32, thi: f32) -> f32 {
+  if (lo >= 0.0) { return tlo - thi; }
+  if (hi <= 0.0) { return thi - tlo; }
+  return 1.0 - tlo - thi;
+}
+
+// Light l spread from a (the sweep's edge) to b (the strip's end), as
+// dense as near at a (the next sweep's) and far at b (the strip's end's),
+// a parabola between that holds l: so the tail of the next sweep is as it
+// was, whatever the strip does farther on. The sweeps of a cone slow down
+// towards its limbs, and a line (or one density) through the middle put
+// too much of their light where they're fastest; near the projector, where
+// a strip is a few pixels across, that's all of it. One path for all but
+// the thinnest: the pixels next to each other are in different sweeps of
+// a strip seen nearly edge on, and branches would run both ways
+fn part(a: f32, b: f32, ta: vec2f, l: f32, near: f32, far: f32, sigma: f32) -> f32 {
+  // Most of a strip's pixels are well inside a sweep, past the Gaussian's
+  // reach of the rest: as fs_main, as cheap
+  if (min(abs(a), abs(b)) > 4.0 * sigma && a * b > 0.0) { return 0.0; }
+  let w = b - a;
+  if (abs(w) <= 0.02 * sigma) { return l * band(a, b, sigma); }
+  let tb = tail_of(b / sigma);
+  let lo = min(a, b);
+  let hi = max(a, b);
+  let tl = select(tb, ta, a < b);
+  let th = select(ta, tb, a < b);
+  let p = between(lo, hi, tl.x, th.x);
+  let s2 = sigma * sigma;
+  let glo = tl.y * 0.39894228 / sigma;
+  let ghi = th.y * 0.39894228 / sigma;
+  // The Gaussian's moments over the range, about a
+  let m1 = s2 * (glo - ghi) - a * p;
+  let m2 = s2 * p + s2 * (lo * glo - hi * ghi) - 2.0 * a * (m1 + a * p) + a * a * p;
+  // The density at x = (e - a) / w: near + c1 x + c2 x^2, its mean l / |w|
+  let mean = l / abs(w);
+  let c2 = 3.0 * (near + far) - 6.0 * mean;
+  let c1 = far - near - c2;
+  return max(near * p + c1 / w * m1 + c2 / (w * w) * m2, 0.0);
+}
+
+// fs_main's sweep, and the strip's light on either side of it
+@fragment
+fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
+  let row_open = in.position.y / frame.viewport.y * frame.shutter.y;
+  let t0 = in.dir1.w;
+  let duration = in.light.w;
+  let u_lo = clamp((row_open - t0) / duration, 0.0, 1.0);
+  let u_hi = clamp((row_open + frame.shutter.x - t0) / duration, 0.0, 1.0);
+  if (u_hi <= u_lo) { discard; }
+
+  let ndc = vec2f(in.position.x / frame.viewport.x * 2.0 - 1.0, 1.0 - in.position.y / frame.viewport.y * 2.0);
+  let ray = normalize(frame.forward.xyz + ndc.x * frame.right.w * frame.right.xyz + ndc.y * frame.up.w * frame.up.xyz);
+  let cam = frame.camera.xyz;
+  let w = cam - in.origin.xyz;
+  let pa = frame.viewport.z;
+
+  // The e's from the ray's offset from the projector's point, and de from
+  // the planes' difference: near the point a sweep is a hundredth of a
+  // pixel across, and e1 - e0 of the rays themselves is f32's rounding.
+  // fs_main doesn't mind (its range across is de's), the strip's does
+  let wn = normalize(w);
+  let off = ray - wn * dot(ray, wn);
+  let n0 = normalize(cross(w, in.dir0.xyz));
+  let n1 = normalize(cross(w, in.dir1.xyz));
+  let e0 = dot(off, n0) / pa;
+  let de = dot(off, n1 - n0) / pa;
+  let e1 = e0 + de;
+  let u = select(0.5, clamp(-e0 / de, u_lo, u_hi), abs(de) > 1e-6);
+  let dir = normalize(mix(in.dir0.xyz, in.dir1.xyz, u));
+  let span = box_span(in.origin.xyz, dir);
+  if (span.y <= 0.0) { discard; }
+
+  let b = dot(ray, dir);
+  let sin2 = max(1.0 - b * b, 1e-8);
+  let reach = (dot(dir, w) - b * dot(ray, w)) / sin2;
+  let t = clamp(reach, span.x, span.y);
+  let point = in.origin.xyz + dir * t;
+  let s = max(dot(point - cam, ray), 0.01);
+  let sin_alpha = max(sqrt(sin2), 0.01);
+
+  let sigma = max(0.5 * (in.origin.w + in.dir0.w * t) / (s * pa), 0.6);
+  let past = abs(reach - t) * sin_alpha / (s * pa);
+  let cap = exp(-0.5 * past * past / (sigma * sigma));
+  // The sweep's own light over its range of e, the strip's before it over
+  // the rest of the way to the strip's start and after it to its end. A
+  // strip's sweeps are all inside the shutter (render.clj), their range
+  // e0 to e1, whose tails the three share
+  let t0s = tail_of(e0 / sigma);
+  let t1s = tail_of(e1 / sigma);
+  var across: f32;
+  if (abs(de) > 0.02 * sigma) {
+    across = (u_hi - u_lo) * select(between(e1, e0, t1s.x, t0s.x), between(e0, e1, t0s.x, t1s.x), de > 0.0) / abs(de);
+  } else {
+    let e = 0.5 * (e0 + e1);
+    across = (u_hi - u_lo) * exp(-0.5 * e * e / (sigma * sigma)) / (2.5066283 * sigma);
+  }
+  // The sweeps next to it as dense as its own over de, times theirs over
+  // its per radian of the planes' turn
+  let own = 1.0 / max(abs(de), 1e-9);
+  if (in.join.x != 0.0) { across += part(e0, in.join.x * e0 - in.join.y * de, t0s, in.parts.x, in.parts.z * own, in.ends.x * own, sigma); }
+  if (in.join.z != 0.0) { across += part(e1, in.join.z * e0 + in.join.w * de, t1s, in.parts.y, in.parts.w * own, in.ends.y * own, sigma); }
+  across *= cap;
+
+  let to_cam = normalize(cam - point);
+  let scattering = frame.haze.x * density_at(point) * phase(dot(dir, to_cam));
+  let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
+  let along = scattering * transmittance / (s * sin_alpha);
+
+  return vec4f(in.light.rgb * (along * across * frame.viewport.w), 1.0);
 }
