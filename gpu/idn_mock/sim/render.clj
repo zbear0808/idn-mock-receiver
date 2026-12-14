@@ -599,6 +599,7 @@
               (do (aset st 0 lj) (aset st 1 lo) (aset st 2 hi) (aset st 3 dlo) (aset st 4 dhi)
                   (aset lens i (* 0.5 (+ la lj))) (aset lens (inc i) (* 0.5 (+ lj lb)))
                   (aset turns i adi) (aset turns (inc i) adj)
+                  (System/arraycopy mj 0 ^doubles (aget cx 17) (* 3 i) 3)
                   (aset out (+ oi 8) (aget j3 0)) (aset out (+ oi 9) (aget j3 1)) (aset out (+ oi 10) (aget j3 2))
                   (aset out oj (aget j3 0)) (aset out (+ oj 1) (aget j3 1)) (aset out (+ oj 2) (aget j3 2))
                   total)
@@ -638,7 +639,11 @@
           (System/arraycopy ma 0 ms 0 3)
           (plane! w out (+ (* b sw) 8) me))
       (System/arraycopy mb 0 ma 0 3))
-    (plane! w out (+ oi 8) mb)
+    ;; Its end: where it meets the next, whose plane join-turn kept, or
+    ;; the run's
+    (if (< i b)
+      (System/arraycopy ^doubles (aget cx 17) (* 3 i) mb 0 3)
+      (System/arraycopy me 0 mb 0 3))
     (let [sd (turn-sin ma mb w)]
       ;; e at the strip's start is x e0 - y e1, at its end z e1 - w e0
       ;; (beams.wgsl): as (x - y) e0 - y de and (z - w) e0 + z de, so that
@@ -661,6 +666,12 @@
       (aset strips (+ o 27) (float (if (< i b) (density-ratio cx (inc i) i) 1.0)))
       (aset strips (+ o 28) (float (density-ratio cx b i))))
     (aset st 10 (+ done own))))
+
+(def ^:private strip-pool
+  ;; strip-runs' own threads: in sim render the next frame's frame-at keeps
+  ;; the common pool busy while this one is packed, and the chunks queued
+  ;; behind it (on 4 cores the video went at half the frames a second)
+  (delay (java.util.concurrent.ForkJoinPool. (.availableProcessors (Runtime/getRuntime)))))
 
 (defn- strip-runs
   "Runs of out's n sweeps (sweep-floats each, counts[i] steps in sweep i)
@@ -706,14 +717,14 @@
         ;; Each joined sweep's planes' turn (sine), for its light's density,
         ;; and its line's distance from the camera, over the projector's
         shared (object-array [out counts ws scs nil nil nil nil nil (double-array (max 1 n)) (double-array (max 1 n)) joined
-                              nil nil nil nil (double-array (max 1 n))])
+                              nil nil nil nil (double-array (max 1 n)) (double-array (* 3 (max 1 n)))])
         ;; Chunks of whole projectors, a few per core: runs never cross
         ;; from one projector to the next. Small frames in one: a few
         ;; thousand sweeps take a millisecond
-        bounds (let [target (if (< n 4096) n (max 1024 (quot n 32)))]
+        bounds (let [target (long (if (< n 4096) n (max 1024 (quot n 32))))]
                  (loop [i 1 start 0 acc [0]]
                    (cond (>= i n) (conj acc n)
-                         (and (>= (- i start) target) (not= (aget out (+ (* i sw) 7)) (aget out (+ (* (dec i) sw) 7))))
+                         (and (>= (- i start) target) (not (== (aget out (+ (* i sw) 7)) (aget out (+ (* (dec i) sw) 7)))))
                          (recur (inc i) i (conj acc i))
                          :else (recur (inc i) start acc))))
         chunks (mapv vector bounds (rest bounds))
@@ -732,7 +743,7 @@
                       (if (== 1 (count chunks))
                         [(apply f (first chunks))]
                         (mapv #(.get ^java.util.concurrent.Future %)
-                              (.invokeAll (java.util.concurrent.ForkJoinPool/commonPool)
+                              (.invokeAll ^java.util.concurrent.ExecutorService @strip-pool
                                           ^java.util.Collection (mapv (fn [ch] ^Callable (fn [] (apply f ch))) chunks)))))
         member? (fn [^long i] (or (aget joined i) (and (pos? i) (aget joined (dec i)))))
         ;; Each chunk's joins, and how many of its sweeps are in strips

@@ -43,7 +43,9 @@ clj -M:<platform>:sim render [options]
   --along-pieces K     the haze along each beam worked out at K pieces of it,
                        not every pixel (default 16; 0 every pixel)
   --strips on|off      runs of a projector's sweeps drawn as strips, without
-                       the margins between them (default off)")
+                       the margins between them (default on: 1.3 to 4 times
+                       the frames for big rigs; off can be quicker for a few
+                       projectors on a fast GPU with a slow CPU)")
 
 (defn- fail! [& msg]
   (binding [*out* *err*] (apply println msg) (println usage))
@@ -103,7 +105,8 @@ clj -M:<platform>:sim render [options]
         ;; Pieces as well as the half size: at 1080p as fast as the half
         ;; size alone, and closer to the per-pixel frame where beams pass
         ;; the lens (09-performance.md, "Both approximations")
-        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16}
+        ;; And strips: 09-performance.md, "Strips"
+        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
                                   (select-keys opts [:lowres-sweep-px :along-pieces :strips?])))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
