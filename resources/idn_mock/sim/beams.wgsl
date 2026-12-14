@@ -217,8 +217,13 @@ fn outline_of(o: vec3f, s: Step, beam: vec2f) -> Outline {
   var t2 = vec4f(0.0);
   if (COMPACT) {
     t0 = tightened(ol.lines[0], o, s.dir, beam);
-    t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
-    t2 = tightened(ol.lines[2], o, s.dir1, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(ol.lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(ol.lines[2], o, s.dir1, beam);
+    }
     ol.lines[0].half = t0.xy;
     ol.lines[1].half = t1.xy;
     ol.lines[2].half = t2.xy;
@@ -337,8 +342,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   var t2 = vec4f(0.0);
   if (COMPACT) {
     t0 = tightened(lines[0], o, s.dir, beam);
-    t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
-    t2 = tightened(lines[2], o, s.dir1, beam);
+    // A step's three lines are one
+    t1 = t0;
+    t2 = t0;
+    if (s.duration > 0.0) {
+      t1 = tightened(lines[1], o, normalize(s.dir + s.dir1), beam);
+      t2 = tightened(lines[2], o, s.dir1, beam);
+    }
   }
 
   let len = length(axis);
