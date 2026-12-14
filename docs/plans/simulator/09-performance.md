@@ -358,6 +358,101 @@ fragments, not maths.
   rays starting to show.
 
 
+## Half-resolution sweeps
+
+The branch `exp/halfres-sweeps`. Sweeps wider than `:lowres-sweep-px`
+(a renderer option, 6 by default; nil or 0 is off) where their two end
+lines are farthest apart are drawn into a second `rgba32float` target at
+half the width and height; still beams, steps and narrower sweeps stay at
+full size. The vertex shader sorts them: both passes draw every instance
+and each drops the others', a few hundred thousand vertices. The half-size
+pass has its own Frame uniform: its width, height and radians per pixel,
+so the pixel rays, the 0.6 px sigma floor (in its own pixels) and the
+rolling shutter's rows come out right, and its exposure halved: the light
+across a beam adds up to one pixel's worth, so a half-size pixel holds
+twice it and covers four. The tone map and bloom's downsample add it back,
+bilinear (`textureLoad`, as the glow); `read-hdr` adds it the same way on
+the CPU, so `:float?` read-backs are what the tone map sees, and
+`frame-pipelined!` is unchanged. Off, the frames are byte for byte those
+of `main` (the PNGs below).
+
+Light: `render-test/wide-sweeps-at-half-size-test` renders three sweeps
+in even and lumpy haze, with and without a rolling shutter, on and off:
+the totals agree within 0.2% (the test allows 2%), and a still beam's
+image is identical. A whole frame of the stress rig at 1080p has 0.1 to
+1.7% more light on (N = 8, 32, 64, both cameras; one channel at N = 64
+from the side 0.7% less). Part of it was the 32 px cap on a quad's half
+width, which the half-size pass had in its own pixels (1.9% before it
+was made the image's pixels in both).
+
+The threshold hardly matters: at N = 64, 1080p, `render/frame!` takes
+69, 68, 72, 75 and 77 ms at 3, 4, 6, 10 and 16 px, and the PNGs differ
+from `main` by the same to a tenth of a percent at 6, 12 and 24 px. A
+sweep's end lines are farther apart than that near the camera, or at the
+far end, nearly always: so in this rig it amounts to "every sweep at half
+size".
+
+### Frames a second, on (6 px) and off (0)
+
+`--frames 6 --warmup 3 --parallel`, the video with `--pipelined`, best of
+two runs each (the preview at N = 8, 32 of five), load averages 2 to 3.4
+with another agent's JVM and a browser running. The off numbers are under
+the previous section's for small N; the machine was busier.
+
+| N | camera | 1080p video | 1080p preview | 540p video | 540p preview |
+|---|---|---|---|---|---|
+| 8 | audience | 110 (80) | 51 (47) | 109 (95) | 77 (75) |
+| 32 | audience | 33.6 (15.5) | 22.3 (13.6) | 68 (42) | 40 (31) |
+| 64 | audience | 18.2 (8.3) | 14.4 (8.0) | 38 (23) | 23 (17) |
+| 128 | audience | 9.5 (4.2) | 7.3 (3.9) | 20 (11.6) | 12.2 (8.7) |
+| 8 | side | 29 (15.9) | 24.7 (15.0) | 47 (35) | 34 (28) |
+| 64 | side | 5.8 (2.9) | 5.2 (2.9) | 10.0 (6.8) | 8.3 (6.1) |
+
+`render/frame!` at N = 64 (phases): 68 ms against 123 at 1080p, 38
+against 54 at 540p; from the side 189 against 334 and 112 against 154.
+The video at 1080p is 2.2x for N = 32 to 128 from the audience, 2x from
+the side, which meets the exit criterion of N = 64 at 10 fps. At 540p and
+small N less is the beams' and the gain is smaller; at N = 8, 540p,
+there's none to speak of (the fixed cost and the CPU).
+
+### Quality
+
+N = 32, 1920x1080, `--modes phases --frames 1 --warmup 2 --parallel`,
+against `main`'s PNGs, 8-bit:
+
+| camera | mean abs difference /255 (R, G, B) | pixels > 4/255 | > 16/255 | max |
+|---|---|---|---|---|
+| audience | 0.87, 0.86, 0.95 | 7.4% | 1.45% | 215 |
+| side | 0.22, 0.25, 0.19 | 1.6% | 0.43% | 203 |
+
+(The noise texture, for scale: 9% and 0.03%.) What changes is edges: the
+softer edge of a sheet where its light stops (its first or last sweep, a
+turn-back, a cone's limb seen from the side, where the beam moves along
+the view), and the bright point at a projector where its sweeps meet,
+both now about 1.2 px of blur where they were 0.6. The seams between
+adjacent sweeps that show as faint stripes in a sheet at full size blur
+away, which looks better if anything. A rolling shutter rounds the rows'
+windows to pairs of rows for the wide sweeps.
+
+### Tried with it
+
+- **Only the middles of runs at half size** (a sweep joined at both ends,
+  in time and within 30 degrees of the way it turned, to the sweeps before
+  and after it; the ends of a run, where its light starts or stops, at
+  full size): 4 ms more at N = 64, 1080p, and 7.8% / 1.41% of pixels over
+  4 and 16 instead of 8.6% / 1.65% (both before the cap above was fixed).
+  Most of the difference isn't at the ends of runs.
+- **Splitting each sweep by its width at each pixel** (full size where its
+  end lines are within a few pixels of each other, near the projector
+  and along a limb; half size past that, crossfaded from 1x to 2x the
+  threshold, the quads cut to match): slower (96 to 124 ms at N = 64 against 123
+  off, as nearly all fragments are where sweeps are narrow) and, as
+  prototyped, losing light. Not kept.
+
+So the default is on: twice the frames for big rigs at 1080p, the cost a
+softer edge on sheets and projector points. Off is `:lowres-sweep-px 0`
+(stress: `--lowres-sweep-px 0`).
+
 ## Recommended order
 
 1. The encoder's preset (veryfast, or videotoolbox on macOS, slow as an

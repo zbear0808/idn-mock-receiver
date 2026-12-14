@@ -10,6 +10,14 @@
    found rgba16float losing light where beams stack (docs/plans/simulator/
    02-gpu-spike.md). A GPU without that feature is refused for now.
 
+   Wide sweeps at half size (:lowres-sweep-px): nearly all of a big rig's
+   fragments are sweeps', overlapping a hundred deep (09-performance.md).
+   Adjacent sweeps add up to a wash of light that a quarter of the pixels
+   draw nearly as well, into a second target the tone map and the bloom add
+   back, bilinear: twice the frames a second for a softer edge where a
+   sweep's light starts or stops. Still beams, steps and sweeps narrow from
+   end to end stay at full size, sharp.
+
    Exposure: the light of a step is in joules. A beam's pixel value is
    scaled by exposure-per-watt / shutter seconds, so a camera's :exposure
    1.0 shows a still 1 W beam near full brightness at ten-odd metres in the
@@ -47,15 +55,18 @@
   (slurp (or (io/resource (str "idn_mock/sim/" file))
              (throw (ex-info (str "no shader " file " on the classpath") {:file file})))))
 
-(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer projector-buffer noise-view noise-sampler]} capacity]
-  (let [b (gpu/buffer ctx "steps" (* (long capacity) step-octets) #{:storage :copy-dst})]
+(defn- make-steps-buffer [ctx {:keys [bgl frame-buffer low-frame-buffer projector-buffer noise-view noise-sampler]} capacity]
+  (let [b (gpu/buffer ctx "steps" (* (long capacity) step-octets) #{:storage :copy-dst})
+        group (fn [label frame] (gpu/bind-group ctx label bgl [{:binding 0 :buffer frame}
+                                                               {:binding 1 :buffer b}
+                                                               {:binding 2 :buffer projector-buffer}
+                                                               {:binding 3 :view noise-view}
+                                                               {:binding 4 :sampler noise-sampler}]))]
     {:steps-buffer b
      :capacity capacity
-     :group (gpu/bind-group ctx "beams" bgl [{:binding 0 :buffer frame-buffer}
-                                             {:binding 1 :buffer b}
-                                             {:binding 2 :buffer projector-buffer}
-                                             {:binding 3 :view noise-view}
-                                             {:binding 4 :sampler noise-sampler}])}))
+     :group (group "beams" frame-buffer)
+     ;; The same steps seen by the half-size pass, with its own Frame
+     :low-group (group "beams half size" low-frame-buffer)}))
 
 (def ^:private noise-size
   ;; Texels each way of noise.wgsl's texture (its SIZE)
@@ -86,6 +97,15 @@
     (gpu/release! group pipeline bgl module)
     t))
 
+(defn- low-size
+  "The half-size target's width and height, or nil when it's off. Rounded
+   up: an odd size's half pixels are a little off square (by 1 in the
+   width), and a sweep on the edge of :lowres-sweep-px might land in both
+   passes or neither, as the two no longer differ by exactly 2x."
+  [{:keys [width height lowres-sweep-px]}]
+  (when (and lowres-sweep-px (pos? (double lowres-sweep-px)))
+    [(quot (inc (long width)) 2) (quot (inc (long height)) 2)]))
+
 (defn- setup [{:keys [width height max-projectors format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
@@ -100,11 +120,17 @@
                                                 {:binding 4 :visibility #{:fragment} :sampler :filtering}])
         noise (noise-texture ctx)
         hdr (gpu/texture ctx "light" width height :rgba32float #{:render-attachment :texture-binding :copy-src})
+        [lw lh] (or (low-size opts) [1 1])
+        ;; Off, it's a texel the passes that add it find dark (WebGPU zeroes
+        ;; new textures): one binding layout either way
+        low (gpu/texture ctx "light, half size" lw lh :rgba32float #{:render-attachment :texture-binding :copy-src})
+        low-view (gpu/view ctx low)
         ldr (gpu/texture ctx "frame" width height format #{:render-attachment :copy-src})
         tone-module (gpu/shader ctx "tonemap.wgsl" (shader-source "tonemap.wgsl"))
         tone-bgl (gpu/bind-group-layout ctx "tonemap" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}
                                                        {:binding 1 :visibility #{:fragment} :buffer :uniform}
-                                                       {:binding 2 :visibility #{:fragment} :texture :unfilterable-float}])
+                                                       {:binding 2 :visibility #{:fragment} :texture :unfilterable-float}
+                                                       {:binding 3 :visibility #{:fragment} :texture :unfilterable-float}])
         tone-params (gpu/buffer ctx "tonemap params" 16 #{:uniform :copy-dst})
         hdr-view (gpu/view ctx hdr)
         ;; Bloom: a quarter of the size, blurred one way into b, back into a
@@ -116,15 +142,20 @@
         bloom-module (gpu/shader ctx "bloom.wgsl" (shader-source "bloom.wgsl"))
         bloom-bgl (gpu/bind-group-layout ctx "bloom" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}])
         bloom-layout (gpu/pipeline-layout ctx "bloom" [bloom-bgl])
-        bloom-pipeline (fn [entry] (gpu/render-pipeline ctx {:label (str "bloom " entry) :module bloom-module
-                                                             :layout bloom-layout :fragment entry
-                                                             :targets [{:format :rgba16float}]}))
+        ;; The first pass reads the half-size light too
+        down-bgl (gpu/bind-group-layout ctx "bloom down" [{:binding 0 :visibility #{:fragment} :texture :unfilterable-float}
+                                                          {:binding 1 :visibility #{:fragment} :texture :unfilterable-float}])
+        bloom-pipeline (fn [entry layout] (gpu/render-pipeline ctx {:label (str "bloom " entry) :module bloom-module
+                                                                    :layout layout :fragment entry
+                                                                    :targets [{:format :rgba16float}]}))
         st {:ctx ctx :opts opts
             :bgl bgl
             :noise noise
             :noise-view (gpu/view ctx noise :dimension :3d)
             :noise-sampler (gpu/sampler ctx "noise")
             :frame-buffer (gpu/buffer ctx "frame" frame-octets #{:uniform :copy-dst})
+            :low-frame-buffer (gpu/buffer ctx "frame, half size" frame-octets #{:uniform :copy-dst})
+            :low low :low-view low-view
             :projector-buffer (gpu/buffer ctx "projectors" (* (long max-projectors) projector-octets) #{:storage :copy-dst})
             :pipeline (gpu/render-pipeline ctx {:label "beams" :module module
                                                 :layout (gpu/pipeline-layout ctx "beams" [bgl])
@@ -133,18 +164,17 @@
             :ldr ldr :ldr-view (gpu/view ctx ldr)
             :tone-params tone-params
             :tone-group (gpu/bind-group ctx "tonemap" tone-bgl [{:binding 0 :view hdr-view} {:binding 1 :buffer tone-params}
-                                                                {:binding 2 :view glow-a-view}])
-            :bloom [{:pipeline (bloom-pipeline "fs_down") :target glow-a-view
-                     :group (gpu/bind-group ctx "bloom down" bloom-bgl [{:binding 0 :view hdr-view}])}
-                    {:pipeline (bloom-pipeline "fs_blur_h") :target glow-b-view
+                                                                {:binding 2 :view glow-a-view} {:binding 3 :view low-view}])
+            :bloom [{:pipeline (bloom-pipeline "fs_down" (gpu/pipeline-layout ctx "bloom down" [down-bgl])) :target glow-a-view
+                     :group (gpu/bind-group ctx "bloom down" down-bgl [{:binding 0 :view hdr-view} {:binding 1 :view low-view}])}
+                    {:pipeline (bloom-pipeline "fs_blur_h" bloom-layout) :target glow-b-view
                      :group (gpu/bind-group ctx "bloom h" bloom-bgl [{:binding 0 :view glow-a-view}])}
-                    {:pipeline (bloom-pipeline "fs_blur_v") :target glow-a-view
+                    {:pipeline (bloom-pipeline "fs_blur_v" bloom-layout) :target glow-a-view
                      :group (gpu/bind-group ctx "bloom v" bloom-bgl [{:binding 0 :view glow-b-view}])}]
             :tone-pipeline (gpu/render-pipeline ctx {:label "tonemap" :module tone-module
                                                      :layout (gpu/pipeline-layout ctx "tonemap" [tone-bgl])
                                                      :targets [{:format format}]})
-            :ldr-row (gpu/padded-row (* (long width) 4))
-            :hdr-row (gpu/padded-row (* (long width) 16))}
+            :ldr-row (gpu/padded-row (* (long width) 4))}
         st (assoc st
                   :ldr-readback (gpu/buffer ctx "frame read-back" (* (long (:ldr-row st)) (long height)) #{:map-read :copy-dst})
                   ;; frame-pipelined!'s second, for the frame in flight
@@ -157,13 +187,15 @@
    :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
    JavaFX's images take), :timeout-ms how long a frame may take on the GPU
    before it's given up (10 s: live, a frame that slow is a hang; offline,
-   a big rig's 1080p frame can take longer)."
+   a big rig's 1080p frame can take longer), :lowres-sweep-px the width
+   (pixels, where its end lines are farthest apart) past which a sweep is
+   drawn at half size (6; nil or 0 draws everything at full size)."
   [{:keys [width height] :as opts}]
   (let [executor (Executors/newSingleThreadExecutor
                   (reify ThreadFactory
                     (newThread [_ r] (doto (Thread. r "idn-mock-gpu") (.setDaemon true)))))
         r {:executor executor :width width :height height}
-        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000} opts)))
+        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0} opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
     (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
 
@@ -179,9 +211,20 @@
 
 (defn- frame-uniform
   "The Frame struct of beams.wgsl for camera, haze, a shutter of shutter-s
-   seconds (its rolling sweep rolling-s), time-s into the film."
-  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s]
+   seconds (its rolling sweep rolling-s), time-s into the film, drawn into
+   a target of size [vw vh] (the camera's resolution, or the half size),
+   with sweeps wider than wide-px (full-size pixels) drawn when mode is 1,
+   the rest when -1, all when 0."
+  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s
+               {[vw vh] :size :keys [wide-px mode]}]
   (let [[w h] resolution
+        [vw vh] (if vw [vw vh] [w h])
+        ;; Full-size pixels per pass pixel, upright. The light scales by its
+        ;; inverse: beams.wgsl spreads a beam's light across it so that it
+        ;; adds up to one pixel's worth, so at half size a pixel holds twice
+        ;; the light, and covers four of the image's (light per pixel along
+        ;; the line being the same): a half to put the total back
+        scale (/ (double h) (double vh))
         b (gpu/direct-buffer frame-octets)
         vp (let [v (optics/view camera) p (optics/projection camera)
                  m (double-array 16)]
@@ -204,9 +247,9 @@
     (put-floats! b (concat position [0]))
     (put-floats! b (conj right (* tan-half aspect)))
     (put-floats! b (conj up tan-half))
-    (put-floats! b (conj f 0))
+    (put-floats! b (conj f scale))
     (put-floats! b [x0 y0 z0 0 x1 y1 z1 0])
-    (put-floats! b [w h (/ (* 2.0 tan-half) (double h)) (/ (* exposure-per-watt (double exposure)) (double shutter-s))])
+    (put-floats! b [vw vh (/ (* 2.0 tan-half) (double vh)) (/ (* exposure-per-watt (double exposure)) (double shutter-s) scale)])
     (put-floats! b [density (/ density (double (:albedo haze))) (:anisotropy haze) (:back-scatter haze)])
     (let [{:keys [amount scale-m seed drift-m-s]} (:noise haze)]
       ;; The seed moves the noise along a diagonal: another haze, the same
@@ -214,7 +257,7 @@
       ;; the shader's coordinates stay small
       (put-floats! b [amount (/ 1.0 (double scale-m)) (mod (* 101.37 (double (mod (long seed) 1000))) 16.0) time-s])
       (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
-    (put-floats! b [shutter-s rolling-s 0 0])
+    (put-floats! b [shutter-s rolling-s (/ (double (or wide-px 0.0)) scale) (or mode 0)])
     (.flip b)))
 
 (defn- projectors-uniform ^ByteBuffer [projectors]
@@ -362,19 +405,25 @@
     [b n]))
 
 (defn- render! [{:keys [ctx pipeline hdr-view ldr ldr-view ldr-readback tone-pipeline tone-group tone-params
-                        frame-buffer projector-buffer bloom opts] :as st}
+                        frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
                 {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?]}]
   (let [[data n] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
                                           :height (second (:resolution camera))})
         n (long n)
+        low (low-size opts)
+        wide-px (:lowres-sweep-px opts)
         st (if (> n (long (:capacity st)))
-             (do (gpu/release! (:steps-buffer st) (:group st))
+             (do (gpu/release! (:steps-buffer st) (:group st) (:low-group st))
                  (merge st (make-steps-buffer ctx st (* 2 n))))
              st)]
-    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)))
+    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
+                                                         {:wide-px wide-px :mode (if low -1 0)}))
+    (when low
+      (gpu/write-buffer! ctx low-frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
+                                                               {:size low :wide-px wide-px :mode 1})))
     (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
-    (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) 0]) (.flip)))
+    (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) (if low 1 0)]) (.flip)))
     (gpu/submit! ctx
                  (fn [encoder]
                    (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
@@ -383,6 +432,17 @@
                                          (.setPipeline pass pipeline)
                                          (.setBindGroup pass 0 (:group st))
                                          (.draw pass 6 (int n) 0 0))))
+                   ;; Every instance again: the vertex shader keeps the wide
+                   ;; sweeps here and drops them from the pass above, which
+                   ;; costs a few hundred thousand vertices, not a sort on
+                   ;; the CPU by where each sweep lands on the image
+                   (when low
+                     (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0]}
+                                       (fn [^WGPURenderPassEncoder pass]
+                                         (when (pos? n)
+                                           (.setPipeline pass pipeline)
+                                           (.setBindGroup pass 0 (:low-group st))
+                                           (.draw pass 6 (int n) 0 0)))))
                    ;; No bloom, no glow to make: the tone map adds none of it
                    (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
                      (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}
@@ -407,22 +467,50 @@
     (gpu/unpad (gpu/read-buffer! ctx ldr-readback (* (long ldr-row) (long height)) ldr-out (:timeout-ms opts))
                ldr-row (* 4 (long width)) height)))
 
-(defn- read-hdr
-  "The float image, as float[] of RGBA a pixel, rows top to bottom."
-  ^floats [{:keys [ctx hdr hdr-row opts]}]
-  (let [{:keys [width height]} opts
-        size (* (long hdr-row) (long height))
+(defn- read-float-texture
+  "A width x height rgba32float texture, as float[] of RGBA a pixel."
+  ^floats [{:keys [ctx opts]} texture width height]
+  (let [row (gpu/padded-row (* (long width) 16))
+        size (* row (long height))
         b (gpu/buffer ctx "light read-back" size #{:map-read :copy-dst})]
     (try
-      (gpu/submit! ctx #(gpu/copy-texture-to-buffer! % hdr b width height 16))
+      (gpu/submit! ctx #(gpu/copy-texture-to-buffer! % texture b width height 16))
       (let [raw (gpu/read-buffer! ctx b size nil (:timeout-ms opts))
             out (float-array (* 4 (long width) (long height)))
             fb (.asFloatBuffer raw)]
         (dotimes [y height]
-          (.position fb (int (quot (* y (long hdr-row)) 4)))
+          (.position fb (int (quot (* y row) 4)))
           (.get fb out (int (* 4 y (long width))) (int (* 4 (long width)))))
         out)
       (finally (gpu/release! b)))))
+
+(defn- add-upsampled!
+  "Adds the half-size image lo (lw x lh) into img (w x h), bilinear, as
+   tonemap.wgsl's upsample does."
+  [^floats img w h ^floats lo lw lh]
+  (let [w (long w) h (long h) lw (long lw) lh (long lh)
+        at (fn ^double [^long x ^long y ^long c]
+             (aget lo (+ c (* 4 (+ (Math/max 0 (Math/min (dec lw) x)) (* lw (Math/max 0 (Math/min (dec lh) y))))))))]
+    (dotimes [y h]
+      (let [qy (- (/ (* (+ y 0.5) lh) h) 0.5) iy (long (Math/floor qy)) fy (- qy iy)]
+        (dotimes [x w]
+          (let [qx (- (/ (* (+ x 0.5) lw) w) 0.5) ix (long (Math/floor qx)) fx (- qx ix)
+                o (* 4 (+ x (* y w)))]
+            (dotimes [c 3]
+              (let [top (+ (* (- 1.0 fx) (at ix iy c)) (* fx (at (inc ix) iy c)))
+                    bottom (+ (* (- 1.0 fx) (at ix (inc iy) c)) (* fx (at (inc ix) (inc iy) c)))]
+                (aset img (+ o c) (float (+ (aget img (+ o c)) (* (- 1.0 fy) top) (* fy bottom))))))))))
+    img))
+
+(defn- read-hdr
+  "The float image, as float[] of RGBA a pixel, rows top to bottom: what
+   the tone map sees, the half-size light added."
+  ^floats [{:keys [hdr low opts] :as st}]
+  (let [{:keys [width height]} opts
+        img (read-float-texture st hdr width height)]
+    (if-let [[lw lh] (low-size opts)]
+      (add-upsampled! img width height (read-float-texture st low lw lh) lw lh)
+      img)))
 
 (defn frame!
   "Render a frame: {:camera :haze (the scene's) :shutter-s :rolling-s

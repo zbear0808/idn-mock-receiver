@@ -8,6 +8,7 @@
                                [--modes phases,video,preview] [--frames 12] [--warmup 4]
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
                                [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
+                               [--lowres-sweep-px P]
                                [--no-gpu] [--profile cpu|alloc]
 
    phases: one frame after another, each part timed on its own: feeding the
@@ -21,7 +22,8 @@
    thrown away.
    preview: sim preview's loop, uncapped: feed, frame-at, frame!, BGRA.
 
-   --parallel expands the projectors across the cores; --sheets estimates
+   --lowres-sweep-px is the renderer's option (0 draws every sweep at full
+   size); --parallel expands the projectors across the cores; --sheets estimates
    the fragments if each moving segment were one sheet; --empty feeds
    nothing (the frame's fixed cost); --no-gpu times the CPU only; --profile
    needs clj-async-profiler on the classpath (and -Djdk.attach.allowAttachSelf).
@@ -570,6 +572,7 @@
       "--png" (recur more (assoc o :png b))
       "--shader" (do (swap! renderer-opts assoc :shader b) (recur more o))
       "--noise-texture" (do (swap! renderer-opts assoc :noise-texture? true :shader "experiments/beams-tex.wgsl") (recur (rest all) o))
+      "--lowres-sweep-px" (do (swap! renderer-opts assoc :lowres-sweep-px (parse-double b)) (recur more o))
       "--hdr" (do (swap! renderer-opts assoc :hdr-format (keyword b)) (recur more o))
       "--raw" (recur more (assoc o :raw b))
       "--reference-cpu" (recur (rest all) (assoc o :reference-cpu? true))

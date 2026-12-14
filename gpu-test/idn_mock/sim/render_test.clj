@@ -235,3 +235,33 @@
     (is (nil? (first behind)) "nothing the first time")
     (is (= plain (subvec behind 1)) "then each frame, one behind")
     (is (nil? (render/frame-pipelined! *r* nil)) "and nothing left after the flush")))
+
+(deftest wide-sweeps-at-half-size-test
+  ;; The fixture's renderer draws sweeps wider than 6 px at half size (the
+  ;; default); one with :lowres-sweep-px 0 draws all of them at full size
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
+        lit (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 1.0 :drift-m-s [0 0 0] :seed 3})
+        both (fn [s smp & [extra]]
+               [(render s [smp] extra) (binding [*r* full] (render s [smp] extra))])]
+    (try
+      (testing "a wide sweep: the same light, within 2%"
+        (doseq [[what s] [["even haze" base] ["lumpy haze" lit]]
+                smp [{:n 2 :t (long-array [0 shutter-ns])
+                      :x (double-array [0 0]) :y (double-array [-0.125 0.125])
+                      :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
+                     (samples -0.1 0.1 -0.1 5)]]
+          (testing what
+            (let [[half whole] (both s smp)]
+              (is (not (same? half whole)) "it was drawn at half size")
+              (is (pos? (total whole)))
+              (is (< (Math/abs (- 1.0 (/ (total half) (total whole)))) 0.02)
+                  (str "half size " (total half) ", full " (total whole)))
+              (is (close-images? half whole 0.02))))))
+      (testing "with a rolling shutter too"
+        (let [[half whole] (both base (samples -0.1 0.1 -0.1 5) {:rolling-s (/ shutter-ns 1e9)})]
+          (is (< (Math/abs (- 1.0 (/ (total half) (total whole)))) 0.02))))
+      (testing "a thin still beam is drawn at full size, as it was"
+        (let [[half whole] (both base (samples 0 0 0 2))]
+          (is (pos? (total whole)))
+          (is (same? half whole))))
+      (finally (render/close! full)))))

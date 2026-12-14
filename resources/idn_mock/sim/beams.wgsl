@@ -28,14 +28,15 @@ struct Frame {
   camera: vec4f,      // xyz: position
   right: vec4f,       // xyz: the camera's right; w: tan(fov/2) * aspect
   up: vec4f,          // xyz: its up; w: tan(fov/2)
-  forward: vec4f,     // xyz: where it looks
+  forward: vec4f,     // xyz: where it looks; w: the image's pixels a pixel of this pass's, across
   box_min: vec4f,
   box_max: vec4f,
-  viewport: vec4f,    // width, height, radians per pixel, exposure (per joule)
+  viewport: vec4f,    // width, height, radians per pixel, exposure (per joule): of this pass's target
   haze: vec4f,        // density (scattering per metre), extinction per metre, g, back-scatter
   noise: vec4f,       // amount, 1 / scale (per metre), seed offset, time (s)
   drift: vec4f,       // xyz: metres a second; w: the falloff at the box's faces (m)
-  shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s)
+  shutter: vec4f,     // x: open (s); y: the rolling shutter's sweep (s); z: a wide sweep's width
+                      // (this pass's pixels); w: 0 draws all, 1 only wide sweeps, -1 all but them
 }
 
 struct Step {
@@ -126,8 +127,10 @@ fn line_of(o: vec3f, d: vec3f, beam: vec2f) -> Line {
   let pa = frame.viewport.z;
   l.ends = vec4f(to_screen(c0), to_screen(c1));
   // sigma is half the beam's width, at least 0.6 px (fs_main)
-  l.half = vec2f(clamp(1.25 * (beam.x + beam.y * r0) / (c0.w * pa), 1.5, 32.0) + 0.5,
-                 clamp(1.25 * (beam.x + beam.y * r1) / (c1.w * pa), 1.5, 32.0) + 0.5);
+  // The cap is in the image's pixels, so both passes cut the same beams
+  let cap = 32.0 / frame.forward.w;
+  l.half = vec2f(clamp(1.25 * (beam.x + beam.y * r0) / (c0.w * pa), 1.5, cap) + 0.5,
+                 clamp(1.25 * (beam.x + beam.y * r1) / (c1.w * pa), 1.5, cap) + 0.5);
   l.ok = true;
   return l;
 }
@@ -147,6 +150,21 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     if (lines[i].ok) { axis += lines[i].ends.zw - lines[i].ends.xy; any = true; }
   }
   if (!any) { return off_screen(); }
+
+  // Wide sweeps go to the half-size target, the rest to the full one
+  // (render.clj, :lowres-sweep-px). Wide: the end lines farther apart than
+  // that at either end, which in a big rig is nearly every sweep, near the
+  // camera if nowhere else. Squared, so that the two passes, whose pixels
+  // differ by exactly 2x, put each sweep in just one of them
+  if (frame.shutter.w != 0.0) {
+    var wide = false;
+    if (s.duration > 0.0 && lines[0].ok && lines[2].ok) {
+      let a = lines[0].ends - lines[2].ends;
+      wide = max(dot(a.xy, a.xy), dot(a.zw, a.zw)) > frame.shutter.z * frame.shutter.z;
+    }
+    if (wide != (frame.shutter.w > 0.0)) { return off_screen(); }
+  }
+
   let len = length(axis);
   let u = select(vec2f(1.0, 0.0), axis / len, len > 1e-4);
   let n = vec2f(-u.y, u.x);

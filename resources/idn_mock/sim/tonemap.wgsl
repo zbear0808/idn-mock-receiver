@@ -1,4 +1,5 @@
 // The float image of light to the 8-bit frame:
+//  - the wide sweeps' light, drawn at half size, added back;
 //  - the bloom (a share of the blurred image) added;
 //  - out-of-gamut colours brought in by adding white until no component is
 //    negative: laser lines are monochromatic, outside sRGB;
@@ -13,11 +14,13 @@ struct Params {
   frame: f32,   // the video frame's number, so the grain and dither move
   bloom: f32,   // its share
   grain: f32,   // its size, in display values
-  pad: f32,
+  low: f32,     // 1 when there's half-size light to add
 }
 
 @group(0) @binding(1) var<uniform> params: Params;
 @group(0) @binding(2) var glow: texture_2d<f32>;
+// The wide sweeps, at half size (1x1 and dark when render.clj draws none)
+@group(0) @binding(3) var low: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
@@ -42,22 +45,25 @@ fn hash(p: vec3u) -> f32 {
   return f32(h & 0xffffu) / 65535.0;
 }
 
-// The quarter-size glow, bilinear
-fn glow_at(position: vec2f) -> vec3f {
-  let size = vec2i(textureDimensions(glow));
-  let q = position / 4.0 - 0.5;
+// A smaller texture t at full-size pixel position, bilinear: texel
+// centres sit at (i + 0.5) * full / small
+fn upsample(t: texture_2d<f32>, position: vec2f, full: vec2f) -> vec3f {
+  let size = vec2i(textureDimensions(t));
+  let q = position * vec2f(size) / full - 0.5;
   let i = vec2i(floor(q));
   let f = fract(q);
-  let a = textureLoad(glow, clamp(i, vec2i(0), size - 1), 0).rgb;
-  let b = textureLoad(glow, clamp(i + vec2i(1, 0), vec2i(0), size - 1), 0).rgb;
-  let c = textureLoad(glow, clamp(i + vec2i(0, 1), vec2i(0), size - 1), 0).rgb;
-  let d = textureLoad(glow, clamp(i + vec2i(1, 1), vec2i(0), size - 1), 0).rgb;
+  let a = textureLoad(t, clamp(i, vec2i(0), size - 1), 0).rgb;
+  let b = textureLoad(t, clamp(i + vec2i(1, 0), vec2i(0), size - 1), 0).rgb;
+  let c = textureLoad(t, clamp(i + vec2i(0, 1), vec2i(0), size - 1), 0).rgb;
+  let d = textureLoad(t, clamp(i + vec2i(1, 1), vec2i(0), size - 1), 0).rgb;
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  var light = textureLoad(hdr, vec2i(position.xy), 0).rgb + params.bloom * glow_at(position.xy);
+  let full = vec2f(textureDimensions(hdr));
+  var light = textureLoad(hdr, vec2i(position.xy), 0).rgb + params.bloom * upsample(glow, position.xy, full);
+  if (params.low > 0.0) { light += upsample(low, position.xy, full); }
   light = light - min(min(min(light.r, light.g), light.b), 0.0);
   let mapped = encode_srgb(aces(light));
   let p = vec3u(vec2u(position.xy), u32(params.frame));
