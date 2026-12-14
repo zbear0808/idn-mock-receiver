@@ -168,10 +168,19 @@
 ;; ---------------------------------------------------------------------------
 ;; Instance, adapter, device
 
+(defn- power-preference
+  "Which GPU to ask for when there are two (a laptop's integrated and
+   discrete ones): the discrete one, unless the idn-mock.gpu.power property
+   is low (clojure -J-Didn-mock.gpu.power=low ...)."
+  ^WGPUPowerPreference []
+  (if (= "low" (System/getProperty "idn-mock.gpu.power"))
+    WGPUPowerPreference/LowPower
+    WGPUPowerPreference/HighPerformance))
+
 (defn- request-adapter ^WGPUAdapter [^WGPUInstance instance backend]
   (let [answer (promise)
         options (doto (WGPURequestAdapterOptions.)
-                  (.setPowerPreference WGPUPowerPreference/HighPerformance))
+                  (.setPowerPreference (power-preference)))
         callback (proxy [WGPURequestAdapterCallback] []
                    (onCallback [status adapter message] (deliver answer [status adapter message])))]
     (when backend (.setBackendType options ^WGPUBackendType (backends backend)))
