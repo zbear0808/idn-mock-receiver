@@ -70,7 +70,9 @@
     (.writeInt out (alength bytes))
     (.write out bytes)))
 
-(defn- unit-info [r]
+(defn unit-entry
+  "What the header keeps of started unit r, for its replay."
+  [r]
   (cond-> (merge {:kind (or (:kind r) :idn)}
                  (select-keys (:unit r) [:name :services])
                  (select-keys r [:host :port]))
@@ -81,7 +83,7 @@
    numbers) and start writing what the hooks queue. Returns rec."
   [{:keys [path ^LinkedBlockingQueue queue started-ns started-at written thread] :as rec} rxs]
   (let [out (DataOutputStream. (BufferedOutputStream. (io/output-stream (io/file path)) 65536))
-        ^bytes header (.getBytes (pr-str {:units (mapv unit-info rxs)
+        ^bytes header (.getBytes (pr-str {:units (mapv unit-entry rxs)
                                           :started-ns started-ns
                                           :started-at started-at})
                                  StandardCharsets/UTF_8)]

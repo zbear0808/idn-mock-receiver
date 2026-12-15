@@ -25,21 +25,51 @@
 
 (defn ids [] (set (keys @registry)))
 
+(defn- kind-label [k]
+  (if (and (map? k) (:id k)) (:id k) (pr-str k)))
+
+(defn register-all!
+  "Add every kind in ks, or none, with ::addon the add-on they came from and
+   ::loader its classloader (nil for the app's). Throws ex-info with
+   :problems when one isn't a kind, or its id is taken or appears twice.
+   Returns their ids."
+  ([ks addon] (register-all! ks addon nil))
+  ([ks addon loader]
+   (when-let [bad (seq (for [k ks :let [p (api/kind-problems k)] :when (seq p)] [k p]))]
+     (let [[k p] (first bad)]
+       (throw (ex-info (str "Kind " (kind-label k) ": " (str/join ", " p)) {:problems p}))))
+   (when-let [[id] (first (filter #(< 1 (long (val %))) (frequencies (map :id ks))))]
+     (throw (ex-info (str "Kind id " id " appears twice in this add-on") {:problems [:twice]})))
+   (swap! registry (fn [r]
+                     (doseq [k ks]
+                       (when-let [taken (get r (:id k))]
+                         (throw (ex-info (str "Kind id " (:id k) " is already taken"
+                                              (if-let [a (::addon taken)] (str " by " a) " by a built-in kind"))
+                                         {:problems [:taken]}))))
+                     (reduce (fn [r k] (assoc r (:id k) (assoc k ::addon addon ::loader loader))) r ks)))
+   (mapv :id ks)))
+
 (defn register!
-  "Add kind k, with ::addon the add-on it came from. Throws ex-info with
-   :problems when k isn't a kind or its id is taken."
+  "Add kind k (see register-all!)."
   [k addon]
-  (let [problems (api/kind-problems k)]
-    (when (seq problems)
-      (throw (ex-info (str "Kind " (if (map? k) (:id k) k) ": " (str/join ", " problems))
-                      {:problems problems})))
-    (swap! registry (fn [r]
-                      (if-let [taken (get r (:id k))]
-                        (throw (ex-info (str "Kind id " (:id k) " is already taken"
-                                             (if-let [a (::addon taken)] (str " by " a) " by a built-in kind"))
-                                        {:problems [:taken]}))
-                        (assoc r (:id k) (assoc k ::addon addon)))))
-    (:id k)))
+  (first (register-all! [k] addon)))
+
+(defn loader
+  "The classloader of kind k's add-on, or nil."
+  [k]
+  (::loader k))
+
+(defn call-in
+  "(f) with the thread's context classloader that of kind k's add-on, so
+   that threads the add-on starts, and the resources it looks up, see its
+   jar."
+  [k f]
+  (if-let [^ClassLoader cl (::loader k)]
+    (let [t (Thread/currentThread)
+          before (.getContextClassLoader t)]
+      (.setContextClassLoader t cl)
+      (try (f) (finally (.setContextClassLoader t before))))
+    (f)))
 
 (defn unregister! [id]
   (when-not (= :idn id)

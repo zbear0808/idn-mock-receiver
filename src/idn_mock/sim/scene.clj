@@ -169,10 +169,7 @@
        (problem [:projectors] "unit %s is given ports %s" (pr-str u) (pr-str (mapv second ports))))
      (for [[u kinds] (group-by first (distinct (map #(vector (get-in % [:unit :name]) (get-in % [:unit :kind] :idn)) (filter #(map? (:unit %)) ps))))
            :when (< 1 (count kinds))]
-       (problem [:projectors] "unit %s is given kinds %s" (pr-str u) (pr-str (mapv second kinds))))
-     (for [[port units] (group-by second (distinct (keep #(when (get-in % [:unit :port]) [(get-in % [:unit :name]) (get-in % [:unit :port])]) ps)))
-           :when (< 1 (count units))]
-       (problem [:projectors] "units %s share port %s" (pr-str (mapv first units)) port)))))
+       (problem [:projectors] "unit %s is given kinds %s" (pr-str u) (pr-str (mapv second kinds)))))))
 
 (defn problems
   "What's wrong with scene (after its defaults), [] when nothing."

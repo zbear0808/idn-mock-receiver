@@ -111,7 +111,9 @@
                                           (str "Could not load " ns-sym ": " (root-message e))))]
                       (reduced {:error error})
                       (if-let [v (find-var sym)]
-                        (update acc :kinds conj [sym @v])
+                        (if (map? @v)
+                          (update acc :kinds conj [sym @v])
+                          (reduced {:error (str "Kind var " sym " holds " (pr-str @v) ", not a kind map")}))
                         (reduced {:error (str "Kind var " sym " is not defined")})))))
                 {:kinds []}
                 syms))
@@ -119,16 +121,9 @@
 
 (defn- register-all!
   "Register every kind, or none: {:ids [...]} or {:error e}."
-  [ks addon]
-  (loop [[[_ k] & more] ks done []]
-    (if (nil? k)
-      {:ids done}
-      (let [error (try (kinds/register! k addon) nil
-                       (catch clojure.lang.ExceptionInfo e (ex-message e)))]
-        (if error
-          (do (run! kinds/unregister! done)
-              {:error error})
-          (recur more (conj done (:id k))))))))
+  [ks addon loader]
+  (try {:ids (kinds/register-all! (mapv second ks) addon loader)}
+       (catch clojure.lang.ExceptionInfo e {:error (ex-message e)})))
 
 (defn- descriptor-keys [d]
   (select-keys d [:id :name :version]))
@@ -155,9 +150,9 @@
                               loader)
             {:keys [kinds error]} (try (resolve-kinds (:kinds descriptor) cl)
                                        (catch Throwable e {:error (str "Could not load " source ": " (root-message e))}))
-            result (if error {:error error} (register-all! kinds (:id descriptor)))]
+            result (if error {:error error} (register-all! kinds (:id descriptor) cl))]
         (if-let [e (:error result)]
-          (do (when (instance? URLClassLoader cl) (.close ^URLClassLoader cl))
+          (do (when file (.close ^URLClassLoader cl))
               (status :failed e))
           (assoc (status :loaded nil) :kinds (:ids result)))))))
 

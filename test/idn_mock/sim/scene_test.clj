@@ -60,9 +60,11 @@
       (is (some #(str/includes? (:detail %) "is given ports")
                 (problems-of (two "{:unit {:name \"L\" :port 7255} :position [0 0 0]}"
                                   "{:unit {:name \"L\" :port 7256 :service 2} :position [0 0 0]}"))))
-      (is (some #(str/includes? (:detail %) "share port")
-                (problems-of (two "{:unit {:name \"L\" :port 7255} :position [0 0 0]}"
-                                  "{:unit {:name \"R\" :port 7255} :position [0 0 0]}"))))))
+      (testing "two units on one port: the rig's planner says so, as it knows what each kind binds"
+        (let [s (scene/parse (two "{:unit {:name \"L\" :port 7255} :position [0 0 0]}"
+                                  "{:unit {:name \"R\" :port 7255} :position [0 0 0]}"))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"same address and port"
+                                (units/plan (scene/unit-specs s) {})))))))
   (testing "not EDN, or not a map"
     (is (= [[]] (map :path (problems-of "{:projectors"))))
     (is (= [[]] (map :path (problems-of "[1 2]"))))))

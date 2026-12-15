@@ -171,7 +171,7 @@ clj -M:<platform>:sim render [options]
   [scene-file host record]
   (let [s (scene/read-scene scene-file)
         specs (scene/unit-specs s)
-        feed (live/feed (map #(merge {:kind :idn} (select-keys % [:kind :name :services])) specs))
+        feed (live/feed)
         rec (when record (record/recorder record))
         u (units/start! (map-indexed (fn [i spec]
                                        (let [to-feed (live/hook feed i)
@@ -179,7 +179,7 @@ clj -M:<platform>:sim render [options]
                                          (assoc spec :on-record (if to-file (fn [d] (to-feed d) (to-file d)) to-feed))))
                                      specs)
                         {:host host})]
-    (live/start! feed)
+    (live/start! feed (map record/unit-entry (:units u)))
     (when rec (record/start! rec (:units u)))
     {:units u :feed feed :recorder rec}))
 

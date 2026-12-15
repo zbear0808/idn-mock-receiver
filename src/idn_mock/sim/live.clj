@@ -12,13 +12,12 @@
   (:import [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (defn feed
-  "A live feed for units (their header entries: {:kind :name :services}, in
-   the order of the hooks' numbers). Start it with start!."
-  [units]
-  {:units (vec units)
-   :replays (mapv playback/replay-of units)
-   :queue (LinkedBlockingQueue.)
+  "A live feed. Its hooks queue from the start; start! names the units, so
+   their header entries are the started units' own, as a recording's are."
+  []
+  {:queue (LinkedBlockingQueue.)
    :events (atom [])
+   :errors (atom [])
    :thread (promise)})
 
 (defn hook
@@ -27,41 +26,60 @@
   (let [i (long i)]
     (fn [d] (.put queue [i d]))))
 
+(defn- run-unit
+  "[states events] after (f state) for unit i, f returning [state events].
+   A unit whose kind throws stops being decoded, and says so once: the
+   others go on."
+  [[states evs] i f errors unit]
+  (if (= ::failed (get states i))
+    [states evs]
+    (try
+      (let [[u e] (f (get states i {}))]
+        [(assoc states i u) (into evs e)])
+      (catch Throwable t
+        (let [msg (str "Live replay stops for unit \"" (:name unit) "\": its kind " (:kind unit) " threw " t)]
+          (swap! errors conj msg)
+          (binding [*out* *err*] (println msg)))
+        [(assoc states i ::failed) evs]))))
+
 (defn start!
-  "Decode what the hooks queue, until stop!."
-  [{:keys [units replays ^LinkedBlockingQueue queue events thread] :as f}]
-  (deliver thread
-           (doto (Thread.
-                  (fn []
-                    ;; Links time out by the clock, not by the next datagram:
-                    ;; every 100 ms, whatever arrives, the silent ones go
-                    (let [expire (fn [states]
-                                   (let [now (System/nanoTime)
-                                         [states evs] (reduce (fn [[sts evs] [i u]]
-                                                                (let [[u e] ((:idle (get replays i)) u now)]
-                                                                  [(assoc sts i u) (into evs e)]))
-                                                              [states []] states)]
-                                     (when (seq evs) (swap! events into evs))
-                                     states))]
-                      (loop [states {} checked (System/nanoTime)]
-                        (let [item (.poll queue 100 TimeUnit/MILLISECONDS)
-                              states (if (= ::stop item)
-                                       states
-                                       (if-let [[i d] item]
-                                         (if-let [{:keys [step]} (get replays i)]
-                                           (let [[u evs] (step (get states i {}) (nth units i) d)]
-                                             (when (seq evs) (swap! events into evs))
-                                             (assoc states i u))
-                                           states)
-                                         states))
-                              now (System/nanoTime)]
-                          (when-not (= ::stop item)
-                            (if (> (- now (long checked)) 100000000)
-                              (recur (expire states) now)
-                              (recur states checked)))))))
-                  "idn-mock-live")
-             (.setDaemon true)
-             (.start)))
+  "Decode what the hooks queue, until stop!. units are the started units'
+   header entries (idn-mock.record/unit-entry), in the order of the hooks'
+   numbers."
+  [{:keys [^LinkedBlockingQueue queue events errors thread] :as f} units]
+  (let [units (vec units)
+        replays (mapv playback/replay-of units)]
+    (deliver thread
+             (doto (Thread.
+                    (fn []
+                      ;; Links time out by the clock, not by the next datagram:
+                      ;; every 100 ms, whatever arrives, the silent ones go
+                      (let [expire (fn [states]
+                                     (let [now (System/nanoTime)
+                                           [states evs] (reduce (fn [acc i]
+                                                                  (run-unit acc i #((:idle (get replays i)) % now) errors (nth units i)))
+                                                                [states []] (keys states))]
+                                       (when (seq evs) (swap! events into evs))
+                                       states))]
+                        (loop [states {} checked (System/nanoTime)]
+                          (let [item (.poll queue 100 TimeUnit/MILLISECONDS)
+                                states (if (= ::stop item)
+                                         states
+                                         (if-let [[i d] item]
+                                           (if-let [{:keys [step]} (get replays i)]
+                                             (let [[states evs] (run-unit [states []] i #(step % (nth units i) d) errors (nth units i))]
+                                               (when (seq evs) (swap! events into evs))
+                                               states)
+                                             states)
+                                           states))
+                                now (System/nanoTime)]
+                            (when-not (= ::stop item)
+                              (if (> (- now (long checked)) 100000000)
+                                (recur (expire states) now)
+                                (recur states checked)))))))
+                    "idn-mock-live")
+               (.setDaemon true)
+               (.start))))
   f)
 
 (defn stop! [{:keys [^LinkedBlockingQueue queue thread]}]

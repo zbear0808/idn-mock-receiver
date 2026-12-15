@@ -156,3 +156,48 @@
                     (str/replace ":toy/points" ":acme/thing")
                     (str/replace "idn-mock-toy-rx" "acme-thing-rx"))]
     (is (= renamed block) "docs/ADDONS.md §7 is test/idn_mock/toy_kind.clj, renamed: change both")))
+
+(deftest a-kinds-threads-see-its-jar-test
+  (let [dir (temp-dir)
+        src "(ns acme.res.unit (:require [clojure.java.io :as io]))
+(def kind {:id :acme/res :name \"Res\" :ports (fn [_] []) :stop! (fn [_]) :status (fn [_] \"\")
+           :start! (fn [o] (let [p (promise)]
+                             (doto (Thread. #(deliver p (some-> (io/resource \"acme/res.txt\") slurp))) (.setDaemon true) (.start))
+                             {:unit (select-keys o [:name :services]) :host \"127.0.0.1\" :port 0 :streams (atom {}) :found p}))})"
+        f (jar! dir "res.jar" {"idn-mock-addon.edn" "{:id :acme/res-addon :kinds [acme.res.unit/kind]}"
+                              "acme/res/unit.clj" src
+                              "acme/res.txt" "here"})]
+    (try
+      (is (= :loaded (:state (only (addons/load-all! {:files [f] :dir (temp-dir) :classpath? false})))))
+      (let [u (units/start! [{:name "R" :kind :acme/res}])]
+        (try
+          (is (= "here" (deref (:found (first (:units u))) 2000 nil))
+              "a thread its :start! starts finds the jar's resources")
+          (finally (units/stop! u))))
+      (finally (kinds/unregister! :acme/res)))))
+
+(deftest a-var-that-isnt-a-kind-test
+  (let [dir (temp-dir)
+        s (only (addons/load-all! {:files [(jar! dir "nilvar.jar" {"idn-mock-addon.edn" (pr-str {:id :a/nilvar :kinds '[acme.nilvar-good.unit/kind acme.nilvar/kind]})
+                                                                    (path-of "acme.nilvar-good.unit") (toy-source "acme.nilvar-good.unit" :acme/nilvar-good)
+                                                                    "acme/nilvar.clj" "(ns acme.nilvar) (def kind nil)"})]
+                                   :dir (temp-dir) :classpath? false}))]
+    (is (= "Kind var acme.nilvar/kind holds nil, not a kind map" (:error s)))
+    (is (not (contains? (kinds/ids) :acme/nilvar-good)) "nothing registered")))
+
+(deftest a-failed-classpath-addon-leaves-the-loader-open-test
+  (let [dir (temp-dir)
+        _ (spit (io/file dir "idn-mock-addon.edn") (pr-str {:id :acme/cp-fail :kinds '[acme.cpfail.unit/kind]}))
+        _ (io/make-parents (io/file dir (path-of "acme.cpfail.unit")))
+        ;; :idn is taken: the add-on fails
+        _ (spit (io/file dir (path-of "acme.cpfail.unit")) (toy-source "acme.cpfail.unit" :idn))
+        _ (spit (io/file dir "keep.txt") "still here")
+        loader (java.net.URLClassLoader. (into-array java.net.URL [(.toURL (.toURI dir))])
+                                         (.getContextClassLoader (Thread/currentThread)))
+        thread (Thread/currentThread)
+        before (.getContextClassLoader thread)]
+    (.setContextClassLoader thread loader)
+    (try
+      (is (= :failed (:state (first (filter #(= :acme/cp-fail (:id %)) (addons/load-all! {:dir (temp-dir)}))))))
+      (is (some? (.getResource loader "keep.txt")) "the classpath's loader isn't the add-on's to close")
+      (finally (.setContextClassLoader thread before)))))

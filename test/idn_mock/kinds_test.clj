@@ -10,6 +10,7 @@
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
             [idn-mock.sim.playback :as playback]
+            [idn-mock.sim.live :as live]
             [idn-mock.sim.replay :as replay]
             [idn-mock.toy-kind :as toy]
             [idn-mock.unit.api :as api]
@@ -138,3 +139,37 @@
         (testing "each unit's status line is its kind's"
           (is (rx/wait-for! #(some (fn [t] (str/starts-with? t "Toy on 127.0.0.1:")) (ui/unit-status-texts)) 3000)))
         (finally (.close s))))))
+
+(deftest add-problems-keeps-the-last-20-test
+  (is (= (range 15 35) (map :n (:problems (api/add-problems {:problems (mapv #(hash-map :n %) (range 20))}
+                                                             (mapv #(hash-map :n %) (range 20 35))))))))
+
+(deftest live-replay-test
+  (let [throwing (assoc toy/kind :id :toy/throws
+                        :replay (assoc (:replay toy/kind) :step (fn [_ _ _] (throw (ex-info "broken decoder" {})))))
+        seen (promise)
+        noting (assoc toy/kind :id :toy/notes
+                      :replay (assoc (:replay toy/kind) :step (fn [u header r] (deliver seen header) ((:step (:replay toy/kind)) u header r))))]
+    (kinds/register! throwing :test)
+    (kinds/register! noting :test)
+    (try
+      (let [f (live/feed)
+            hooks [(live/hook f 0) (live/hook f 1)]
+            d {:tag 0 :address "127.0.0.1" :port 5 :ns 1 :bytes (toy/datagram square)}]
+        ;; Queued before the feed starts, as a unit's first datagrams can be
+        ((first hooks) d)
+        ((second hooks) d)
+        (live/start! f [{:kind :toy/throws :name "Broken"}
+                        {:kind :toy/notes :name "Fine" :options {:serial 7} :port 4000}])
+        (try
+          ((second hooks) (assoc d :ns 2))
+          (testing "the units' header entries are the ones start! was given, :options too"
+            (is (= {:serial 7} (:options (deref seen 2000 nil)))))
+          (testing "a kind that throws stops its own unit only"
+            (is (api/wait-for! #(= 2 (count (filter (fn [e] (= ["Fine" 1] (:fixture e))) @(:events f)))) 2000))
+            (is (= 1 (count @(:errors f))))
+            (is (str/includes? (first @(:errors f)) "\"Broken\"")))
+          (finally (live/stop! f))))
+      (finally
+        (kinds/unregister! :toy/throws)
+        (kinds/unregister! :toy/notes)))))

@@ -107,7 +107,7 @@ use more of the mock (§6).
 | `:start!` | yes | Binds the unit's sockets, starts its threads and returns the unit (below). It throws if it can't, for example when a port is taken. The rig then stops the units it has already started and reports `Unit "Bench" didn't start on port 4000: …` |
 | `:stop!` | yes | Closes the unit's sockets and joins its threads, with bounded joins |
 | `:ports` | yes | Every `[:udp n]` or `[:tcp n]` the unit will bind, worked out from its options. The rig checks the whole plan for clashes before anything binds. Port 0 means a free port, which can't clash |
-| `:status` | yes | The unit's line in the window and in `--headless`, read once a second. Keep it cheap |
+| `:status` | yes | The unit's line in the window and in `--headless`. The window calls it on every frame it draws (about 60 times a second), `--headless` once a second: keep it cheap, reading atoms, not decoding |
 | `:defaults` | no | The options a unit has when its spec doesn't give them. Give each default once, here |
 | `:stream-label` | no | The first line of a stream's caption. The default is `(pr-str key)` |
 | `:brief` | no | A shorter status, shown in the simulator preview's line. The default is `:status` |
@@ -209,7 +209,11 @@ none of them is registered.
   would clash. The JDK is fine.
 
 Each jar gets a classloader of its own, whose parent is the mock's. So the
-mock's Clojure and `idn-mock.unit.api` are always the ones used.
+mock's Clojure and `idn-mock.unit.api` are always the ones used. The mock
+calls your `:start!` and `:stop!` with that classloader as the thread's
+context classloader, so threads your `:start!` starts inherit it, and
+`(clojure.java.io/resource "acme/mock/table.bin")` finds your jar's
+resources there.
 
 ## 4. Recording and replay
 
@@ -228,6 +232,9 @@ replay needs to decode the unit's traffic again:
   reframes them.
 - Call the hook before you decode. Then a packet that breaks your decoder
   is still in the file. The hook only queues, so it never blocks.
+- `:bytes` is queued as it is, not copied: give it an array of its own, of
+  the exact length, that you never write again (`Arrays/copyOf` of the
+  receive buffer, as §7 does).
 - Take `:ns` from `System/nanoTime`. Every unit uses that clock, so the
   arrivals at different units line up.
 
@@ -247,6 +254,9 @@ turn records into the simulator's events:
 | `(step ustate unit-header record)` → `[ustate events]` | One record. `ustate` starts as `{}`. `unit-header` is the header's entry for the unit, `{:kind :name :host :port :services :options}`, `:options` being the unit's `:record-options`. `record` is `{:tag :address :port :ns :bytes}` |
 | `(idle ustate now-ns)` → `[ustate events]` | Nothing has arrived by `now-ns`. The live preview calls it every 100 ms, so that an output that times out goes dark on time |
 | `(finish ustate)` → `events` | The recording has ended: anything still lit goes dark when its timeout would have passed |
+
+If `:step` or `:idle` throws in the live preview, that unit's replay stops
+(the preview prints why) and the other units go on.
 
 Replay needs the kind registered. The mock's command line and the
 simulator load add-ons themselves; anywhere else, load them first:
@@ -341,6 +351,8 @@ units that would bind one port stop it before anything binds:
 | `Add-on :a/b is already loaded from …` | Two jars have one `:id`. Remove one of them |
 | `Could not load acme.mock.unit: …` | The namespace threw while it loaded; the message is the exception's |
 | `Kind var acme.mock.unit/kind is not defined` | The descriptor names a var that isn't there |
+| `Kind var acme.mock.unit/kind holds nil, not a kind map` | The var is there, but isn't a kind |
+| `Kind id :acme/thing appears twice in this add-on` | Two of `:kinds` have one `:id` |
 | `Kind :acme/thing: missing :start!, …` | The map breaks §2's contract (`api/kind-problems`) |
 | `Kind id :acme/thing is already taken by :other/addon` | Another add-on, or the built-in kind, has that id |
 | `No add-on file …` | An `--addon` path that isn't a file |

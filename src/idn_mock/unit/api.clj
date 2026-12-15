@@ -12,7 +12,9 @@
      :stop!        (fn [unit]): closes, joins its threads (bounded)
      :ports        (fn [opts] [[:udp n] [:tcp n] ...]): what start! binds,
                    for the rig's clash check; port 0 is a free one
-     :status       (fn [unit] string): its line in the window, --headless
+     :status       (fn [unit] string): its line in the window (called on
+                   every frame of the window) and in --headless (once a
+                   second); keep it cheap
      optional:
      :defaults     options a unit has when its spec doesn't give them
      :stream-label (fn [key state] string): a canvas caption's first line
@@ -41,7 +43,9 @@
    none when nothing changed.
 
    The recording hook takes {:tag :address :port :ns :bytes}: :tag 0-255 is
-   the kind's own (a socket, a direction). It only queues. A unit's
+   the kind's own (a socket, a direction). It only queues, keeping :bytes
+   as given: pass an array of its own, exact length, never written again
+   (Arrays/copyOf the receive buffer). A unit's
    :record-options, an EDN map, goes in the recording's header entry for it
    as :options, for its replay.
 
@@ -84,7 +88,7 @@
   "A stream state's :problems with problems added, the last 20 kept."
   [state problems]
   (if (seq problems)
-    (assoc state :problems (into (vec (take-last 20 (:problems state))) (take-last 20 problems)))
+    (assoc state :problems (vec (take-last 20 (concat (:problems state) problems))))
     state))
 
 (defn fps-ema

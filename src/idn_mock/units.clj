@@ -68,7 +68,8 @@
     opts))
 
 (defn- stop-unit! [u]
-  ((:stop! (kinds/of u)) u))
+  (let [k (kinds/of u)]
+    (kinds/call-in k #((:stop! k) u))))
 
 (defn start!
   "Start a unit for each spec (see plan). Returns {:units [unit ...]} in the
@@ -81,7 +82,7 @@
      (if (nil? o)
        {:units started}
        (let [k (kinds/of o)
-             r (try (assoc ((:start! k) o) :kind (:id k))
+             r (try (assoc (kinds/call-in k #((:start! k) o)) :kind (:id k))
                     (catch Exception e
                       (run! stop-unit! started)
                       (throw (ex-info (str "Unit \"" (:name o) "\" didn't start on port " (:port o) ": " (.getMessage e))
