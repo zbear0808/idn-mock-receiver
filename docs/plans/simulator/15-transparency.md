@@ -47,6 +47,13 @@ light pass. The usage text and the README say so.
 With `--alpha` and no `--encoder`, the extension picks one: `.mov` is
 prores4444, `.webm` is vp9-alpha, a directory is PNGs (straight), and
 `.mp4` is an error that suggests `.mov` or `.webm` (H.264 has no alpha).
+An explicit `--encoder` wins over the extension.
+
+**Off is the default, and a render without `--alpha` doesn't change**: the
+same encoder, the same `-pix_fmt yuv420p`, the same RGB pixels, the same
+file. Transparency is asked for, never inferred from the extension or the
+container — `--out show.mov` is still x264, and `--out frames/` is still
+opaque RGB PNGs.
 
 ## `idn-mock.sim.render` and `tonemap.wgsl`
 
@@ -76,9 +83,9 @@ prores4444, `.webm` is vp9-alpha, a directory is PNGs (straight), and
   there, three of them used.
 - An alpha encoder with `:alpha` off, or `--alpha` with an encoder that
   can't (`:x264`, `:videotoolbox`), is an error naming the ones that can.
-- The PNG path writes `TYPE_INT_ARGB` instead of `TYPE_INT_RGB`, so the
-  fallback is transparent too, and its printed ffmpeg command carries the
-  alpha arguments.
+- The PNG path writes `TYPE_INT_ARGB` instead of `TYPE_INT_RGB` **only with
+  `:alpha`**; without it the files are exactly what they are today. With
+  it, the printed ffmpeg command carries the alpha arguments.
 - Which encoders this ffmpeg has is read once from `ffmpeg -hide_banner
   -encoders` (the same place `ffmpeg-available?` looks), so a build
   without `prores_ks` says so instead of failing in the middle of a render.
@@ -110,6 +117,9 @@ when an encoder isn't in this ffmpeg):
 - **VP9.** `ffprobe` reports the alpha mode for `.webm`, when libvpx has it.
 - **The guards.** `--alpha` with `:x264` throws and names `:prores4444`;
   `--out x.mp4 --alpha` with no `--encoder` throws and suggests `.mov`.
+- **Off changes nothing.** With no `:alpha`, `ffmpeg-args` is the
+  argument list it is today (`yuv420p`, no alpha encoder), and the PNGs
+  have no alpha channel (`getColorModel().hasAlpha` is false).
 - `video/ffmpeg-args` for each encoder, with no GPU needed, in `gpu-test/`
   beside the existing video tests.
 
@@ -121,4 +131,5 @@ Not started.
 
 A minute of a recording of two units renders to a ProRes 4444 `.mov` that
 Resolve opens with the show over a test image and the haze's faint light
-still there, `ffprobe` says `yuva444p10le`, and the tests pass.
+still there, `ffprobe` says `yuva444p10le`, a render without `--alpha` is
+the same as before, and the tests pass.
