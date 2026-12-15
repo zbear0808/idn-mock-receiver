@@ -43,8 +43,9 @@
   (cond
     (not (map? d)) "it isn't a map"
     (not (qualified-keyword? (:id d))) ":id must be a qualified keyword"
-    (not (and (vector? (:kinds d)) (seq (:kinds d)) (every? qualified-symbol? (:kinds d))))
+    (not (and (vector? (:kinds d)) (every? qualified-symbol? (:kinds d))))
     ":kinds must be a vector of qualified symbols"
+    (empty? (:kinds d)) ":kinds is empty: name at least one kind's var"
     (and (some? (:name d)) (not (string? (:name d)))) ":name must be a string"
     (and (some? (:version d)) (not (string? (:version d)))) ":version must be a string"))
 

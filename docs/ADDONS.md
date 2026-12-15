@@ -48,6 +48,12 @@ itself at run time:
           :ns-default build}}}
 ```
 
+`:dev` puts the mock on the classpath, for running the add-on from its
+sources and for its tests. `:local/root` can be a checkout of
+idn-mock-receiver, as here, or the mock's standalone jar
+(`{:local/root "path/to/idn-mock-receiver-1.0.0-standalone.jar"}`, from the
+releases). Building the add-on's jar needs only `:build`.
+
 `build.clj` copies the sources into a jar. It doesn't compile them, and it
 doesn't build an uberjar:
 
@@ -66,9 +72,9 @@ doesn't build an uberjar:
 ```bash
 # The mock with the add-on straight from its sources, no jar: the mock
 # finds the descriptor on the classpath
-clj -M:dev:mac-arm -m idn-mock.main --unit acme/thing:Bench --unit Left
+clj -M:dev:mac-arm -m idn-mock.main --unit acme/thing:Bench@4000 --unit Left
 
-clj -M:dev:mac-arm:test              # the add-on's tests
+clj -M:dev:mac-arm:test              # the add-on's tests (§6)
 clj -T:build jar                     # target/acme-mock-addon-0.1.0.jar
 ```
 
@@ -237,14 +243,29 @@ turn records into the simulator's events:
 | `(idle ustate now-ns)` → `[ustate events]` | Nothing has arrived by `now-ns`. The live preview calls it every 100 ms, so that an output that times out goes dark on time |
 | `(finish ustate)` → `events` | The recording has ended: anything still lit goes dark when its timeout would have passed |
 
+Replay needs the kind registered. The mock's command line and the
+simulator load add-ons themselves; anywhere else, load them first:
+
+```clojure
+(require '[idn-mock.addons :as addons] '[idn-mock.sim.playback :as playback])
+(run! (comp println addons/describe) (addons/load-all! {:files ["acme-mock-addon-0.1.0.jar"]}))
+(playback/events "show.idnrec")      ; [{:type :frame :fixture ["Bench" 1] …} … {:type :dark …}]
+```
+
+A unit whose kind isn't loaded replays nothing. `playback/events` prints
+`Replay skips unit "Bench": its kind :acme/thing isn't loaded` on stderr,
+and replays the other units.
+
+Stop a recording mock with Ctrl-C. The file needs no ending: one cut short
+(the process killed) reads up to its last whole record.
+
 A fixture is the projector a scene places: `[unit-name service-id]`.
 `:duration-us` is how long the frame takes to draw at the device's point
 rate, and the simulator's scanner plays it at that rate. `:once?` is true
 for a frame drawn once and not repeated.
 
 Make the replay functions pure, over the same decoder the live unit uses.
-Then the window, the recording and the render agree. A recording made with
-an add-on still opens without it: replay skips that unit's records.
+Then the window, the recording and the render agree.
 
 ## 5. Installing and running
 
@@ -258,13 +279,22 @@ ending in `.jar` (in any case) loads, in file-name order. Dot files, such
 as macOS's `._x.jar`, are skipped. You can also pass
 `-Didn-mock.addons-dir=PATH` to use another folder, or
 `--addon FILE.jar` (repeated) for jars outside it. The simulator (`sim
-preview`, `sim render`) loads add-ons the same way.
+preview`, `sim render`, run from a mock checkout: `clj -M:<platform>:sim …`)
+loads add-ons the same way.
 
-Start units of your kind with `--unit KIND:NAME[@PORT][=A,B]`:
+Start units of your kind with `--unit KIND:NAME[@PORT][=A,B]`. KIND is
+your kind's id without its colon (`acme/thing`); `idn` is the built-in:
 
 ```bash
-clj -M:mac-arm:run --unit acme/thing:Bench@4000 --unit Left     # an Acme Thing and an IDN unit
+# The packaged mock (the app takes the same options)
+java -jar idn-mock-receiver-1.0.0-standalone.jar --addon acme-mock-addon-0.1.0.jar \
+     --unit acme/thing:Bench@4000 --unit Left
+# From a mock checkout
+clj -M:mac-arm:run --addon acme-mock-addon-0.1.0.jar --unit acme/thing:Bench@4000 --unit Left
 ```
+
+The JVM property goes before `-jar`:
+`java -Didn-mock.addons-dir=addons -jar idn-mock-receiver-1.0.0-standalone.jar …`.
 
 or name the kind in a scene's `:unit`:
 
@@ -280,18 +310,24 @@ At start, the mock prints a line for each add-on it tried:
 
 ```
 Add-on Acme mock units 0.1.0 loaded from /Users/me/IdnMock/addons/acme.jar: kinds :acme/thing
-Add-on :acme/broken from /Users/me/IdnMock/addons/broken.jar failed: Kind :acme/broken: missing :start!
+Add-on Broken units from /Users/me/IdnMock/addons/broken.jar failed: Kind :acme/broken: missing :start!
+Add-on from /Users/me/IdnMock/addons/odd.jar failed: No idn-mock-addon.edn in odd.jar
 ```
+
+A failure names the add-on by its `:name`, or its `:id` when it has no
+`:name`, or not at all when the descriptor couldn't be read.
 
 A failed add-on registers nothing, and the mock still starts. A unit of a
 kind that didn't load stops it with `Unknown unit kind :acme/thing
-(known: :idn)`.
+(known: :idn)`, and so does a mistyped kind (`--unit thing:Bench`). Two
+units that would bind one port stop it before anything binds:
+`Units on the same address and port: [["0.0.0.0" :udp 4000]]`.
 
 | Failure | What to do |
 |---|---|
 | `No idn-mock-addon.edn in x.jar` | Put the descriptor at the jar's root (`resources/`) |
 | `Can't read idn-mock-addon.edn in x.jar: …` | Fix the EDN |
-| `Bad idn-mock-addon.edn in x.jar: …` | Fix its shape: `:id must be a qualified keyword`, `:kinds must be a vector of qualified symbols`, `it is empty` |
+| `Bad idn-mock-addon.edn in x.jar: …` | Fix its shape: `:id must be a qualified keyword`, `:kinds must be a vector of qualified symbols`, `:kinds is empty: …`, `it isn't a map`, `it is empty` |
 | `x.jar bundles Clojure; …` | Make Clojure a provided dependency (§1) |
 | `x.jar has files under idn_mock/: …` | Use a namespace root of your own, and leave the mock out of `:deps` |
 | `Add-on :a/b is already loaded from …` | Two jars have one `:id`. Remove one of them |
@@ -303,16 +339,56 @@ kind that didn't load stops it with `Unknown unit kind :acme/thing
 
 ## 6. Testing an add-on
 
-- Start your units through `idn-mock.units/start!`, so the rig's planning
-  and port checks run as well. Use loopback and free ports (port 0).
-- Wait with deadlines (`api/wait-for!`), never fixed sleeps.
-- Check the window on JavaFX's headless platform, as the mock's own tests
-  do: `-Dglass.platform=headless -Dprism.order=sw` (`idn-mock.fx` in the
-  mock's tests reads the canvases' pixels). Each stream should get a
-  canvas under its unit's status line.
-- Check replay: record a session (`idn-mock.record/recorder`, `hook`,
-  `start!`, `close!`), replay it (`idn-mock.sim.playback/events`), and
-  compare the frames with the ones the live unit showed.
+In tests nothing loads add-ons for you: register your kind in a fixture.
+Then start your units through `idn-mock.units/start!`, so that the rig's
+planning and port checks run too:
+
+```clojure
+(ns acme.mock.unit-test
+  (:require [clojure.test :refer [deftest is use-fixtures]]
+            [acme.mock.unit :as unit]
+            [idn-mock.kinds :as kinds]
+            [idn-mock.record :as record]
+            [idn-mock.sim.playback :as playback]
+            [idn-mock.unit.api :as api]
+            [idn-mock.units :as units])
+  (:import [java.io File]))
+
+(use-fixtures :each (fn [t]
+                      (kinds/register! unit/kind nil)
+                      (try (t) (finally (kinds/unregister! (:id unit/kind))))))
+
+(deftest draws-and-replays-test
+  (let [file (File/createTempFile "acme" ".idnrec")
+        rec (record/recorder file)
+        ;; specs as --unit gives them; port 0 is a free port
+        u (units/start! [{:name "Bench" :kind :acme/thing :host "127.0.0.1" :port 0
+                          :on-record (record/hook rec 0)}])   ; 0: the unit's place in u
+        bench (first (:units u))]
+    (record/start! rec (:units u))
+    (try
+      ;; send bench a frame on (:port bench) here
+      (is (api/wait-for! #(some-> @(:streams bench) first val :points seq) 3000))
+      (finally (units/stop! u) (record/close! rec)))
+    (is (= [:frame :dark] (map :type (playback/events file))))))
+```
+
+| Function | What |
+|---|---|
+| `(units/start! specs)` | Starts `{:units [unit …]}` from specs: maps of `:name :kind :host :port :services`, plus your kind's own options. `(units/start! specs defaults)` takes the IDN units' defaults too |
+| `(units/stop! u)` | Stops them all |
+| `(record/recorder path)`, `(record/hook rec i)` | A recording, and the `:on-record` hook for the unit at index `i` of the units passed to `record/start!` |
+| `(record/start! rec units)`, `(record/close! rec)` | Write the header and start writing; write what's queued and close |
+| `(playback/events path)` | The recording's events, in order (§4) |
+| `(api/wait-for! pred ms)` | `pred`'s value, once truthy, or nil after `ms` |
+
+- Use loopback and free ports, and wait with deadlines (`api/wait-for!`),
+  never fixed sleeps.
+- Read what the window would draw from `:streams`. To check the window
+  itself, run on JavaFX's headless platform (`-Dglass.platform=headless
+  -Dprism.order=sw`) and open it with `idn-mock.viewer/show!`. The mock's
+  own UI tests read its canvases' pixels with `idn-mock.fx`, which is in
+  the mock checkout's `test/`, not in the jar.
 - Keep bytes that came from the device's own software or hardware in
   `test-resources/`, with a README naming their source. A failing test
   changes the add-on, never those bytes.
@@ -422,7 +498,7 @@ To try it: put this in `src/acme/mock/unit.clj`, with the descriptor from
 
 ```bash
 clj -T:build jar
-clj -M:mac-arm:run --addon target/acme-mock-addon-0.1.0.jar --unit acme/thing:Bench@4000
+java -jar idn-mock-receiver-1.0.0-standalone.jar --addon target/acme-mock-addon-0.1.0.jar --unit acme/thing:Bench@4000
 ```
 
 Then send it a frame:

@@ -44,7 +44,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
   (System/exit 2))
 
 (defn- parse-unit [s]
-  (if-let [[_ kind unit-name port svcs] (re-matches #"(?:(idn|[\w.-]+/[\w.-]+):)?([^@=]+)(?:@(\d+))?(?:=(.+))?" s)]
+  (if-let [[_ kind unit-name port svcs] (re-matches #"(?:([\w.-]+(?:/[\w.-]+)?):)?([^@=]+)(?:@(\d+))?(?:=(.+))?" s)]
     (cond-> {:name unit-name}
       (and kind (not= "idn" kind)) (assoc :kind (keyword kind))
       port (assoc :port (parse-long port))

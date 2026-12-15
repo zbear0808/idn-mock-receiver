@@ -100,6 +100,8 @@
              (fail-of (jar! dir "shape.jar" {"idn-mock-addon.edn" "{:id :toy :kinds [a/b]}"}))))
       (is (= "Bad idn-mock-addon.edn in kinds.jar: :kinds must be a vector of qualified symbols"
              (fail-of (jar! dir "kinds.jar" {"idn-mock-addon.edn" "{:id :a/b :kinds [b]}"}))))
+      (is (= "Bad idn-mock-addon.edn in none.jar: :kinds is empty: name at least one kind's var"
+             (fail-of (jar! dir "none.jar" {"idn-mock-addon.edn" "{:id :a/b :kinds []}"}))))
       (is (= "Bad idn-mock-addon.edn in nil.jar: it is empty"
              (fail-of (jar! dir "nil.jar" {"idn-mock-addon.edn" ""})))))
     (testing "Clojure or the mock bundled"

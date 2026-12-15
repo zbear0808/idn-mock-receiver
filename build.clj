@@ -29,7 +29,10 @@
              :uber-file uber-file
              :basis basis
              :main 'idn-mock.main
-             :manifest {"Implementation-Title" (name lib)
+             ;; java -jar then calls JavaFX's and jWebGPU's natives without the
+             ;; JDK's restricted-method warning, as --enable-native-access does
+             :manifest {"Enable-Native-Access" "ALL-UNNAMED"
+                        "Implementation-Title" (name lib)
                         "Implementation-Version" version}
              :conflict-handlers {"META-INF/.*\\.SF$" :ignore
                                  "META-INF/.*\\.DSA$" :ignore

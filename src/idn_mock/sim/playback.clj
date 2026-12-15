@@ -2,7 +2,8 @@
   "A recording (idn-mock.record) back into what each projector was sent:
    each unit's records through its kind's :replay (idn-mock.unit.api), in
    the order they were written. A unit whose kind has no :replay, or isn't
-   loaded, gives no events."
+   loaded, gives no events, and events says so on *err*: register the kind
+   first (idn-mock.addons/load-all!, idn-mock.kinds/register!)."
   (:require [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]))
 
@@ -18,6 +19,12 @@
   [path]
   (let [{:keys [units]} (record/header path)
         replays (mapv replay-of units)
+        _ (doseq [[u r] (map vector units replays) :when (nil? r)]
+            (binding [*out* *err*]
+              (println (str "Replay skips unit \"" (:name u) "\": its kind " (:kind u)
+                            (if (try (kinds/of u) (catch clojure.lang.ExceptionInfo _ nil))
+                              " has no :replay"
+                              " isn't loaded")))))
         [states evs] (reduce (fn [[states evs] {:keys [unit] :as r}]
                                (if-let [{:keys [step]} (get replays unit)]
                                  (let [[u e] (step (get states unit {}) (nth units unit) (dissoc r :unit))]
