@@ -70,8 +70,8 @@ the same machine), or add an IDN projector at its address and port 7255.
 
 ## What it does
 
-Following [IDN-Hello](docs/IDN-Hello-2022-03-27-draft.pdf) (draft 2022-03-27)
-and [IDN-Stream](docs/ILDA-IDN-Stream-rev002.pdf) (revision 002):
+Following [IDN-Hello](docs/IDN-Hello-2022-03-27-draft.md) (draft 2022-03-27)
+and [IDN-Stream](docs/ILDA-IDN-Stream-rev002.md) (revision 002; the PDFs sit beside them):
 
 - **Discovery and management:** answers ping, client group (get; set isn't
   supported), scan and service map requests from the port they came to
