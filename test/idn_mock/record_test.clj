@@ -4,6 +4,7 @@
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
+            [idn-mock.sim.playback :as playback]
             [idn-mock.sim.replay :as replay]
             [idn-mock.units :as units])
   (:import [java.io File RandomAccessFile]
@@ -22,7 +23,7 @@
   "Start units from specs, recording to file; returns [units recorder]."
   [specs file]
   (let [rec (record/recorder file)
-        u (units/start! (map-indexed (fn [i s] (assoc s :on-datagram (record/hook rec i))) specs))]
+        u (units/start! (map-indexed (fn [i s] (assoc s :on-record (record/hook rec i))) specs))]
     (record/start! rec (:units u))
     [u rec]))
 
@@ -108,7 +109,7 @@
       (send! s r (p/packet 0x40 3 (p/message {:channel 1 :ts 20 :config {:service 1} :data (p/frame-samples (map p/raw (dot 0.4)))})))
       (is (rx/wait-for! #(= [4 3] (map (fn [x] @(:arrived x)) [l r])) 2000))
       (finally (.close s) (stop! session)))
-    (let [by (replay/by-fixture (replay/events file))
+    (let [by (replay/by-fixture (playback/events file))
           xs (fn [f] (map #(some-> % :points second first (* 10) Math/round) (filter #(= :frame (:type %)) (get by f))))]
       (testing "a fixture is a unit's service, routed by each channel's configuration"
         (is (= [1 1 1] (xs ["Left" 1])))

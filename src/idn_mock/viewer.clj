@@ -1,21 +1,25 @@
 (ns idn-mock.viewer
-  "A window with one square canvas per channel the receiver sees, each
-   redrawn on the FX pulse from the receiver's :streams atom, never through
+  "A window with one square canvas per channel (stream) a unit sees, each
+   redrawn on the FX pulse from the unit's :streams atom, never through
    cljfx state: the receiver thread swaps the newest frame in, and a canvas
    draws it when it is a new one (the pattern of laser-show's clock-view).
    The status line updates itself on the pulse the same way. cljfx state
    holds only which channels there are.
 
    It shows one receiver, or several units (idn-mock.units), each under its
-   own status line.
+   own status line. A unit's kind (idn-mock.kinds) gives its status line
+   and its captions' first line.
 
    For tests: the status label has the id status, each unit's status line
    (with several) the style class unit-status, and each channel's canvas
-   the style class stream with its [address port channel] as user data (nil
+   the style class stream with its stream key ([address port channel] for
+   IDN) as user data (nil
    for the placeholder shown before any); with several units, [unit-name
    key]."
   (:require [cljfx.api :as fx]
             [clojure.string :as str]
+            [idn-mock.idn :as idn]
+            [idn-mock.kinds :as kinds]
             [idn-mock.render :as render]
             [idn-mock.units :as units])
   (:import [javafx.animation AnimationTimer]
@@ -36,9 +40,11 @@
       (into [(subs s 0 cut)] (wrap-line (str "  " (str/triml (subs s cut))))))))
 
 (defn caption
-  "The lines drawn on channel k's canvas for its state."
-  [[address port channel] {:keys [points fps frames service-id depths closed? fragmented? problems]}]
-  (->> (cond-> [(str address ":" port "  channel " channel (when service-id (str "  service " service-id)))
+  "The lines drawn on stream k's canvas for its state; label gives the
+   first line (an IDN channel's by default)."
+  ([k s] (caption idn/stream-label k s))
+  ([label k {:keys [points fps frames depths closed? fragmented? problems] :as s}]
+   (->> (cond-> [(label k s)
                 (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " (or frames 0) " frames"
                      (when fragmented? "  (fragmented)"))]
          depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
@@ -47,7 +53,7 @@
          (seq problems) (conj (str (count problems) (if (= 1 (count problems)) " problem" " problems")
                                    ", last: " (:detail (peek problems)))))
        (mapcat wrap-line)
-       vec))
+       vec)))
 
 (defn- on-pulse!
   "Start an AnimationTimer on node that calls (draw!) on each pulse, kept in
@@ -62,41 +68,36 @@
   (when-let [^AnimationTimer t (.remove (.getProperties node) ::timer)]
     (.stop t)))
 
-(defn- start-canvas! [^Canvas canvas streams k]
-  (let [last-drawn (volatile! ::never)]
+(defn- start-canvas! [^Canvas canvas streams k kind]
+  (let [last-drawn (volatile! ::never)
+        label (or (:stream-label kind) (fn [k _] (pr-str k)))
+        waiting (or (:waiting kind) "Waiting for frames")]
     (on-pulse! canvas
                (fn []
                  (let [s (get @streams k)]
                    (when-not (identical? s @last-drawn)
                      (vreset! last-drawn s)
-                     (render/draw-frame canvas (:points s) (cond (nil? k) "Waiting for IDN frames"
+                     (render/draw-frame canvas (:points s) (cond (nil? k) waiting
                                                                  (:closed? s) "Dark"
                                                                  :else "No frame yet"))
-                     (when k (render/draw-caption canvas (caption k s)))))))))
+                     (when k (render/draw-caption canvas (caption label k s)))))))))
 
-(defn- stream-canvas [streams k unit-name]
+(defn- stream-canvas [streams k unit-name kind]
   {:fx/type fx/ext-on-instance-lifecycle
    :fx/key (or k ::none)
-   :on-created #(start-canvas! % streams k)
+   :on-created #(start-canvas! % streams k kind)
    :on-deleted stop-pulse!
    :desc {:fx/type :canvas :width side :height side
           :style-class ["stream"]
           :user-data (if unit-name [unit-name k] k)}})
 
-(defn status
-  "The status line for receiver rx."
-  [rx]
-  (let [{:keys [host port unit]} rx]
-    (str "Listening on " host ":" port " as \"" (:name unit) "\"   "
-         (count @(:hellos rx)) " Hello requests answered   "
-         @(:arrived rx) " stream datagrams")))
-
 (defn units-status
-  "The status line over several units: their count and their totals."
+  "The status line over several units: their count and each kind's totals."
   [rxs]
-  (str (count rxs) " units   "
-       (reduce + (map #(count @(:hellos %)) rxs)) " Hello requests answered   "
-       (reduce + (map #(deref (:arrived %)) rxs)) " stream datagrams"))
+  (str/join "   " (cons (str (count rxs) " units")
+                        (for [[k us] (group-by kinds/of rxs)
+                              :when (:totals k)]
+                          ((:totals k) us)))))
 
 (defn- start-status! [^Label label text-fn]
   (on-pulse! label (fn []
@@ -121,7 +122,7 @@
    :hgap 8 :vgap 8
    :padding 8
    :style "-fx-background-color: #121212;"
-   :children (mapv #(stream-canvas (:streams rx) % unit-name)
+   :children (mapv #(stream-canvas (:streams rx) % unit-name (kinds/of rx))
                    (or (seq stream-keys) [nil]))})
 
 (defn- root [{:keys [title rxs stream-keys on-close showing]}]
@@ -139,7 +140,7 @@
                     :style "-fx-background-color: #121212;"
                     :top (status-label :status (if several?
                                                  #(units-status rxs)
-                                                 #(status (first rxs))))
+                                                 #(units/status (first rxs))))
                     :center {:fx/type :scroll-pane
                              :fit-to-width true
                              :style "-fx-background: #121212; -fx-background-color: #121212;"
@@ -147,7 +148,7 @@
                                         {:fx/type :v-box
                                          :style "-fx-background-color: #121212;"
                                          :children (vec (mapcat (fn [rx keys]
-                                                                  [(status-label :unit-status #(status rx))
+                                                                  [(status-label :unit-status #(units/status rx))
                                                                    (canvases rx (get-in rx [:unit :name]) keys)])
                                                                 rxs stream-keys))}
                                         (canvases (first rxs) nil (first stream-keys)))}}}}))

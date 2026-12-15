@@ -8,6 +8,7 @@
    frame to the next, as the real ones do."
   (:require [idn-mock.record :as record]
             [idn-mock.sim.beams :as beams]
+            [idn-mock.sim.playback :as playback]
             [idn-mock.sim.replay :as replay]
             [idn-mock.sim.runs :as runs]
             [idn-mock.sim.scene :as scene]
@@ -39,7 +40,7 @@
                (merge {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))} track-opts)))
 
 (defn film
-  "A film of scene from events (replay/events, every fixture's), its time 0
+  "A film of scene from events (playback/events, every fixture's), its time 0
    at start-ns. Projectors no event feeds stay dark. track-opts go to each
    projector's track (track/track)."
   ([scene events start-ns] (film scene events start-ns {}))
@@ -73,7 +74,7 @@
    start. Also returns its length: [film seconds]."
   [scene path]
   (let [{:keys [started-ns]} (record/header path)
-        events (replay/events path)
+        events (playback/events path)
         last-ns (reduce max (long started-ns) (map :ns events))]
     [(film scene events started-ns) (/ (- last-ns (long started-ns)) 1e9)]))
 

@@ -1,72 +1,89 @@
 (ns idn-mock.units
   "Several mock units in one process, as a rig has a DAC per projector: each
-   is a receiver of its own (socket, thread, Hello replies, decoder state,
-   :streams), with its own name, unit ID and services.
+   is a unit of its own (sockets, threads, replies, decoder state,
+   :streams), with its own name and outputs. A unit is of a kind
+   (idn-mock.kinds): an IDN receiver, :idn, unless its spec says otherwise.
 
-   They go on consecutive ports of one address. Hello §7.1 has servers on
-   7255 so that scan broadcasts find them, and lets hosts run them on other
-   ports; several units on one machine can't all have 7255 on one address,
-   and a socket bound to an address alias doesn't see broadcasts. So a
-   broadcast scan finds the unit on 7255 only, and a sender reaches the
+   IDN units go on consecutive ports of one address. Hello §7.1 has servers
+   on 7255 so that scan broadcasts find them, and lets hosts run them on
+   other ports; several units on one machine can't all have 7255 on one
+   address, and a socket bound to an address alias doesn't see broadcasts.
+   So a broadcast scan finds the unit on 7255 only, and a sender reaches the
    others by address and port.
 
-   Every unit stamps its datagrams with the same System/nanoTime, so what
+   Every unit stamps what arrives with the same System/nanoTime, so what
    arrives at different units can be lined up."
-  (:require [idn-mock.receiver :as rx])
+  (:require [idn-mock.kinds :as kinds])
   (:import [java.net InetAddress]))
 
-(defn- bind-key
-  "The address and port a unit binds, nil for a free port (they can't
-   clash)."
-  [{:keys [host port]}]
-  (when (and port (pos? (long port)))
-    [(.getHostAddress (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))) port]))
+(defn- bind-keys
+  "The [address protocol port]s a unit binds, leaving out port 0 (a free
+   port can't clash)."
+  [kind {:keys [host] :as opts}]
+  (let [address (.getHostAddress (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress)))]
+    (for [[proto port] ((:ports kind) opts)
+          :when (and port (pos? (long port)))]
+      [address proto port])))
 
 (defn- duplicates [xs]
-  (->> (frequencies (remove nil? xs)) (filter #(< 1 (long (val %)))) (map key) sort vec))
+  (->> (frequencies (remove nil? xs)) (filter #(< 1 (long (val %)))) (map key) (sort-by str) vec))
 
 (defn plan
-  "The receiver/start! options of each unit in specs, in order: defaults
-   (receiver/start!'s options) under each spec. A unit without a :port takes
-   the one after the unit before it, the first defaults's :port; port 0
-   stays 0, a free one each. A unit without a :name is named after the
-   default name and its number, or the default name alone when it is the
-   only unit. Throws ex-info, before anything is bound, when two units have
-   the same name or the same address and port."
+  "The start options of each unit in specs, in order. A spec's :kind picks
+   its kind (default :idn). An IDN unit has defaults (idn-mock.receiver/start!'s
+   options) under its spec; a unit of another kind has the kind's :defaults,
+   and only defaults' :host. A unit without a :port takes the one after the
+   unit of its kind before it: for IDN the first is defaults' :port, for
+   another kind its :defaults' :port; port 0 stays 0, a free one each. A
+   unit without a :name is named after the default name (the kind's :name
+   for another kind) and its number among its kind, or the default name
+   alone when it is the only one. Throws ex-info, before anything is bound,
+   for an unknown kind, or when two units have the same name or would bind
+   the same address and port."
   [specs defaults]
   (let [specs (vec specs)
-        base-name (:name defaults "IDN Mock")
-        opts (loop [[s & more] specs
-                    i 0
-                    next-port (:port defaults 0)
+        _ (when (empty? specs)
+            (throw (ex-info "No units to start" {})))
+        kinds-of (mapv kinds/of specs)
+        counts (frequencies (map :id kinds-of))
+        opts (loop [[[s k] & more] (map vector specs kinds-of)
+                    seen {}
+                    next-port {}
                     out []]
                (if (nil? s)
                  out
-                 (let [port (long (or (:port s) next-port))
-                       o (cond-> (merge defaults s {:port port})
-                           (nil? (:name s)) (assoc :name (if (= 1 (count specs)) base-name (str base-name " " (inc i)))))]
-                   (recur more (inc i) (if (zero? port) 0 (inc port)) (conj out o)))))]
-    (when (empty? specs)
-      (throw (ex-info "No units to start" {})))
+                 (let [id (:id k)
+                       idn? (= :idn id)
+                       base (if idn? defaults (merge (:defaults k) (select-keys defaults [:host])))
+                       i (long (get seen id 0))
+                       port (long (or (:port s) (get next-port id) (:port base) 0))
+                       base-name (if idn? (:name defaults "IDN Mock") (:name k))
+                       o (cond-> (merge base s {:port port :kind id})
+                           (nil? (:name s)) (assoc :name (if (= 1 (get counts id)) base-name (str base-name " " (inc i)))))]
+                   (recur more (assoc seen id (inc i)) (assoc next-port id (if (zero? port) 0 (inc port))) (conj out o)))))]
     (when-let [d (seq (duplicates (map :name opts)))]
       (throw (ex-info (str "Units with the same name: " (pr-str (vec d))) {:names (vec d)})))
-    (when-let [d (seq (duplicates (map bind-key opts)))]
+    (when-let [d (seq (duplicates (mapcat bind-keys kinds-of opts)))]
       (throw (ex-info (str "Units on the same address and port: " (pr-str (vec d))) {:bound (vec d)})))
     opts))
 
+(defn- stop-unit! [u]
+  ((:stop! (kinds/of u)) u))
+
 (defn start!
-  "Start a receiver for each unit spec (see plan). Returns {:units [rx ...]}
-   in the order given. If one fails to start, the ones already started are
-   stopped before the exception goes on."
+  "Start a unit for each spec (see plan). Returns {:units [unit ...]} in the
+   order given. If one fails to start, the ones already started are stopped
+   before the exception goes on."
   ([specs] (start! specs {}))
   ([specs defaults]
    (loop [[o & more] (plan specs defaults)
           started []]
      (if (nil? o)
        {:units started}
-       (let [r (try (rx/start! o)
+       (let [k (kinds/of o)
+             r (try (assoc ((:start! k) o) :kind (:id k))
                     (catch Exception e
-                      (run! rx/stop! started)
+                      (run! stop-unit! started)
                       (throw (ex-info (str "Unit \"" (:name o) "\" didn't start on port " (:port o) ": " (.getMessage e))
                                       {:unit (:name o) :port (:port o)} e))))]
          (recur more (conj started r)))))))
@@ -74,7 +91,7 @@
 (defn stop!
   "Stop every unit."
   [{:keys [units]}]
-  (run! rx/stop! units))
+  (run! stop-unit! units))
 
 (defn receivers
   "The receivers of x, a units map or a single receiver."
@@ -83,6 +100,16 @@
 
 (defn unit-name [r]
   (get-in r [:unit :name]))
+
+(defn status
+  "Unit r's status line, as its kind gives it."
+  [r]
+  ((:status (kinds/of r)) r))
+
+(defn brief
+  "Unit r's short status: its kind's :brief, or its status line."
+  [r]
+  ((or (:brief (kinds/of r)) (:status (kinds/of r))) r))
 
 (defn unit
   "The unit named name, or nil."

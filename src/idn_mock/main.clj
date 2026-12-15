@@ -3,6 +3,7 @@
    discovers and streams to, with a window showing what it receives."
   (:require [clojure.string :as str]
             [idn-mock.hello :as hello]
+            [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]
             [idn-mock.sim.scene :as scene]
             [idn-mock.units :as units])
@@ -16,10 +17,11 @@
   --services A,B   one laser service per name (default one, \"Laser\")
   --units N        N units on consecutive ports from --port, named
                    \"<name> 1\" ... \"<name> N\", each with --services
-  --unit NAME[@PORT][=A,B]
-                   a unit of its own: its name, port (default: the one
-                   after the unit before) and laser services; repeat it
-                   for each unit
+  --unit [KIND:]NAME[@PORT][=A,B]
+                   a unit of its own: its kind (default idn; an add-on's,
+                   such as acme/thing), name, port (default: the one after
+                   the unit of its kind before) and laser services; repeat
+                   it for each unit
   --scene FILE     the units a simulator scene's projectors name
   --record FILE    record every unit's stream datagrams to FILE, to replay
                    and render later
@@ -38,11 +40,12 @@ finds the one on 7255, and a sender reaches the others by their port.")
   (System/exit 2))
 
 (defn- parse-unit [s]
-  (if-let [[_ unit-name port svcs] (re-matches #"([^@=]+)(?:@(\d+))?(?:=(.+))?" s)]
+  (if-let [[_ kind unit-name port svcs] (re-matches #"(?:(idn|[\w.-]+/[\w.-]+):)?([^@=]+)(?:@(\d+))?(?:=(.+))?" s)]
     (cond-> {:name unit-name}
+      (and kind (not= "idn" kind)) (assoc :kind (keyword kind))
       port (assoc :port (parse-long port))
       svcs (assoc :services (services svcs)))
-    (fail! "Not a unit (NAME[@PORT][=A,B]):" s)))
+    (fail! "Not a unit ([KIND:]NAME[@PORT][=A,B]):" s)))
 
 (defn- parse-args [args]
   (loop [[a b & more] args
@@ -79,11 +82,11 @@ finds the one on 7255, and a sender reaches the others by their port.")
     :else [{}]))
 
 (defn- print-status [r]
-  (println (format "%s: %d datagrams, %d Hello requests answered"
-                   (units/unit-name r) @(:arrived r) (count @(:hellos r))))
-  (doseq [[[address port channel] {:keys [points fps closed? problems]}] (sort-by (comp str key) @(:streams r))]
-    (println (format "  %s:%d ch %d: %d points, %.1f fps%s%s"
-                     address port channel (count points) (double (or fps 0.0))
+  (println (str (units/unit-name r) ": " (units/status r)))
+  (doseq [[k {:keys [points fps closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
+    (println (format "  %s: %d points, %.1f fps%s%s"
+                     (if-let [label (:stream-label (kinds/of r))] (label k s) (pr-str k))
+                     (count points) (double (or fps 0.0))
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
                      (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))))
 
@@ -91,14 +94,14 @@ finds the one on 7255, and a sender reaches the others by their port.")
   (let [opts (parse-args args)
         rec (when-let [path (:record opts)] (record/recorder path))
         u (try (units/start! (cond->> (unit-specs opts)
-                               rec (map-indexed (fn [i spec] (assoc spec :on-datagram (record/hook rec i)))))
+                               rec (map-indexed (fn [i spec] (assoc spec :on-record (record/hook rec i)))))
                              (select-keys opts [:host :port :name :services]))
                (catch Exception e
                  (println (.getMessage e))
                  (System/exit 1)))
         done (promise)]
     (doseq [r (:units u)]
-      (println (str "IDN mock \"" (units/unit-name r) "\" listening on " (:host r) ":" (:port r))))
+      (println (str (:name (kinds/of r)) " mock \"" (units/unit-name r) "\" listening on " (:host r) ":" (:port r))))
     (when rec
       (record/start! rec (:units u))
       (println "Recording to" (:path rec)))

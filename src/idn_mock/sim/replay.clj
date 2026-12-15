@@ -1,7 +1,9 @@
 (ns idn-mock.sim.replay
-  "A recording (idn-mock.record) back into what each projector was sent:
-   frame events per fixture, a fixture being [unit-name service-id], the
-   service a laser on a unit is.
+  "An IDN unit's recorded datagrams (idn-mock.record) back into what each
+   projector was sent: frame events per fixture, a fixture being
+   [unit-name service-id], the service a laser on a unit is. The :idn
+   kind's :replay; idn-mock.sim.playback runs a whole recording through
+   each unit's kind.
 
    Each unit's datagrams go through wire/decode-step in order, as the
    receiver does, and a channel goes to the service its configuration routed
@@ -14,8 +16,7 @@
      {:type :dark :fixture f :ns when}
    :dark when the channel closes, or its link times out a second after the
    last packet (Hello §6.2.2, §7.2)."
-  (:require [idn-mock.record :as record]
-            [idn-mock.wire :as wire]))
+  (:require [idn-mock.wire :as wire]))
 
 (def ^:private ^:const link-timeout-ns
   ;; Hello §7.2: a link times out after 1 second
@@ -102,18 +103,6 @@
   (if-let [last-ns (seq (vals (:last-ns ustate)))]
     (second (expire ustate [] (+ (long (apply max last-ns)) link-timeout-ns 1)))
     []))
-
-(defn events
-  "Every event of the recording at path, in the order its records were
-   written (each fixture's in time order)."
-  [path]
-  (let [{:keys [units]} (record/header path)
-        [states evs] (reduce (fn [[states evs] {:keys [unit] :as r}]
-                               (let [[u e] (step (get states unit {}) (nth units unit) (dissoc r :unit))]
-                                 [(assoc states unit u) (into evs e)]))
-                             [{} []]
-                             (record/records path))]
-    (into evs (mapcat finish (vals states)))))
 
 (defn by-fixture
   "events grouped by fixture, each fixture's in order."

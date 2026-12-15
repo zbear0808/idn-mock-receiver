@@ -1,0 +1,28 @@
+(ns idn-mock.sim.playback
+  "A recording (idn-mock.record) back into what each projector was sent:
+   each unit's records through its kind's :replay (idn-mock.unit.api), in
+   the order they were written. A unit whose kind has no :replay, or isn't
+   loaded, gives no events."
+  (:require [idn-mock.kinds :as kinds]
+            [idn-mock.record :as record]))
+
+(defn replay-of
+  "The :replay of a recording header's unit entry, or nil."
+  [unit]
+  (try (:replay (kinds/of unit))
+       (catch clojure.lang.ExceptionInfo _ nil)))
+
+(defn events
+  "Every event of the recording at path, in the order its records were
+   written (each fixture's in time order)."
+  [path]
+  (let [{:keys [units]} (record/header path)
+        replays (mapv replay-of units)
+        [states evs] (reduce (fn [[states evs] {:keys [unit] :as r}]
+                               (if-let [{:keys [step]} (get replays unit)]
+                                 (let [[u e] (step (get states unit {}) (nth units unit) (dissoc r :unit))]
+                                   [(assoc states unit u) (into evs e)])
+                                 [states evs]))
+                             [{} []]
+                             (record/records path))]
+    (into evs (mapcat (fn [[i u]] ((:finish (get replays i)) u)) states))))

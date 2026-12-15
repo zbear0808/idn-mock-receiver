@@ -1,0 +1,122 @@
+(ns idn-mock.unit.api
+  "What an add-on may use of the mock: the unit kind contract and a few
+   helpers. The only idn-mock namespace an add-on requires; everything else
+   can change. docs/ADDONS.md is the guide.
+
+   A kind is a map:
+
+     :id           qualified keyword, unique (:idn is the built-in)
+     :name         shown in the window and in errors
+     :start!       (fn [opts] unit): binds, starts its threads; throws when
+                   it can't (a port taken)
+     :stop!        (fn [unit]): closes, joins its threads (bounded)
+     :ports        (fn [opts] [[:udp n] [:tcp n] ...]): what start! binds,
+                   for the rig's clash check; port 0 is a free one
+     :status       (fn [unit] string): its line in the window, --headless
+     optional:
+     :defaults     options a unit has when its spec doesn't give them
+     :stream-label (fn [key state] string): a canvas caption's first line
+     :brief        (fn [unit] string): a short status (the preview's line)
+     :totals       (fn [units] string): the window's top line, for this
+                   kind's units together
+     :waiting      the text on an empty canvas
+     :replay       {:step (fn [ustate unit-header record] [ustate events])
+                    :idle (fn [ustate now-ns] [ustate events])
+                    :finish (fn [ustate] events)}
+
+   start! gets :name :host :port :services (each a laser output, [{:id
+   :name :default?}]) and :on-record (the recording hook, or nil), plus
+   whatever else the unit's spec gives, the kind's own options.
+
+   A unit is a map with at least :kind (the kind's :id), :unit {:name
+   :services}, :host, :port and :streams, an atom {key state}: key a vector
+   unique in the unit, state
+   {:points [[x y r g b] ...] :service-id :closed? :frames :fps :problems
+   :duration-us}, x and y in -1..1 (+x right, +y up), colours 0..1.
+   :points is nil once the output is dark; :closed? nil, :closed or
+   :timed-out; :problems the last few {:rule :detail}. The viewer reads
+   :streams on the FX pulse and redraws a canvas when its state isn't
+   identical? to the last one drawn: swap in a new state per frame, and
+   none when nothing changed.
+
+   The recording hook takes {:tag :address :port :ns :bytes}: :tag 0-255 is
+   the kind's own (a socket, a direction). It only queues.
+
+   Replay events:
+     {:type :frame :fixture [unit-name service-id] :ns arrival
+      :points [[x y r g b] ...] :duration-us d :once? bool :channel key}
+     {:type :dark :fixture [unit-name service-id] :ns when}")
+
+(def ^:private required-fns [:start! :stop! :ports :status])
+
+(def ^:private optional-fns [:stream-label :brief :totals])
+
+(defn kind-problems
+  "What's wrong with kind k as a unit kind: a vector of strings, empty when
+   nothing is."
+  [k]
+  (if-not (map? k)
+    ["not a map"]
+    (let [{:keys [id name defaults waiting replay]} k]
+      (vec (concat
+            (when-not (qualified-keyword? id)
+              (if (= :idn id) [] [":id must be a qualified keyword"]))
+            (when-not (and (string? name) (seq name)) [":name must be a string"])
+            (for [f required-fns
+                  :when (not (ifn? (get k f)))]
+              (str (if (contains? k f) "not a function: " "missing ") f))
+            (for [f optional-fns
+                  :when (and (contains? k f) (not (ifn? (get k f))))]
+              (str "not a function: " f))
+            (when (and (some? defaults) (not (map? defaults))) [":defaults must be a map"])
+            (when (and (some? waiting) (not (string? waiting))) [":waiting must be a string"])
+            (when (some? replay)
+              (if (map? replay)
+                (for [f [:step :idle :finish]
+                      :when (not (ifn? (get replay f)))]
+                  (str "missing :replay " f))
+                [":replay must be a map"])))))))
+
+(defn add-problems
+  "A stream state's :problems with problems added, the last 20 kept."
+  [state problems]
+  (if (seq problems)
+    (assoc state :problems (into (vec (take-last 20 (:problems state))) (take-last 20 problems)))
+    state))
+
+(defn fps-ema
+  "Frames per second, smoothed over about ten frames: old the last
+   estimate (or nil), dt-ns the time since the last frame."
+  [old dt-ns]
+  (let [now (if (pos? (long dt-ns)) (/ 1e9 (double dt-ns)) 0.0)]
+    (if old (+ (* 0.9 (double old)) (* 0.1 now)) now)))
+
+(defn with-frame
+  "Stream state s after a frame of points arrived at ns: :points, :frames,
+   :fps and :last-ns, :closed? cleared, and the keys of extra merged in
+   (:duration-us, :service-id ...)."
+  [s points ns extra]
+  (let [{:keys [last-ns fps frames]} s]
+    (merge (assoc s
+                  :points points
+                  :closed? nil
+                  :frames (inc (long (or frames 0)))
+                  :last-ns ns
+                  :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns)))))
+           extra)))
+
+(defn darken
+  "Stream state s gone dark: why is :closed or :timed-out."
+  [s why]
+  (assoc s :points nil :closed? why))
+
+(defn wait-for!
+  "Call pred every few ms until it returns truthy or timeout-ms passes.
+   Returns pred's value, or nil on timeout."
+  [pred timeout-ms]
+  (let [deadline (+ (System/nanoTime) (* (long timeout-ms) 1000000))]
+    (loop []
+      (or (pred)
+          (when (< (System/nanoTime) deadline)
+            (Thread/sleep 5)
+            (recur))))))

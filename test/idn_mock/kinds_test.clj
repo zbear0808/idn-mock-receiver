@@ -1,0 +1,135 @@
+(ns idn-mock.kinds-test
+  "Units of another kind in the rig beside IDN ones: started, shown,
+   recorded and replayed through their kind, with the mock knowing nothing
+   of their wire."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [idn-mock.fx :as ui]
+            [idn-mock.kinds :as kinds]
+            [idn-mock.packets :as p]
+            [idn-mock.receiver :as rx]
+            [idn-mock.record :as record]
+            [idn-mock.sim.playback :as playback]
+            [idn-mock.sim.replay :as replay]
+            [idn-mock.toy-kind :as toy]
+            [idn-mock.unit.api :as api]
+            [idn-mock.units :as units]
+            [idn-mock.viewer :as viewer])
+  (:import [java.io DataOutputStream File]
+           [java.net DatagramPacket DatagramSocket InetAddress]
+           [java.nio.charset StandardCharsets]))
+
+(use-fixtures :each (fn [t]
+                      (kinds/register! toy/kind :test)
+                      (try (t) (finally (kinds/unregister! :toy/points)))))
+
+(defn- client ^DatagramSocket []
+  (DatagramSocket. 0 (InetAddress/getLoopbackAddress)))
+
+(defn- send! [^DatagramSocket s u ^bytes b]
+  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port u)))))
+
+(def ^:private square [[-0.5 -0.5 0.0 0.0 0.0] [0.5 -0.5 1.0 0.0 0.0] [0.5 0.5 1.0 0.0 0.0]])
+
+(deftest kind-contract-test
+  (testing "the toy and the built-in kind keep the contract"
+    (is (= [] (api/kind-problems toy/kind)))
+    (is (= [] (api/kind-problems (kinds/kind :idn)))))
+  (testing "what breaks it"
+    (is (= ["not a map"] (api/kind-problems 3)))
+    (is (some #{"missing :start!"} (api/kind-problems (dissoc toy/kind :start!))))
+    (is (some #{":id must be a qualified keyword"} (api/kind-problems (assoc toy/kind :id :points))))
+    (is (some #{"missing :replay :finish"} (api/kind-problems (update toy/kind :replay dissoc :finish)))))
+  (testing "an id is taken once"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already taken by :test" (kinds/register! toy/kind :other)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already taken by a built-in" (kinds/register! (assoc toy/kind :id :idn) :other))))
+  (testing "an unknown kind fails before anything binds"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown unit kind :acme/none"
+                          (units/plan [{:kind :acme/none}] {})))))
+
+(deftest plan-test
+  (let [plan (units/plan [{} {:kind :toy/points} {} {:kind :toy/points :port 9000} {:kind :toy/points}]
+                         {:port 7255 :name "Bench" :services [{:id 1 :name "A"}]})]
+    (testing "ports follow on within a kind; a kind's default port is its own"
+      (is (= [7255 0 7256 9000 9001] (map :port plan))))
+    (testing "unnamed units are numbered within their kind"
+      (is (= ["Bench 1" "Toy 1" "Bench 2" "Toy 2" "Toy 3"] (map :name plan))))
+    (testing "the IDN defaults are IDN's: another kind has its own services"
+      (is (= [{:id 1 :name "Laser" :default? true}] (:services (second plan))))))
+  (testing "ports clash across kinds only on the same protocol"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"same address and port"
+                          (units/plan [{:name "A" :port 9100} {:name "B" :kind :toy/points :port 9100}] {})))))
+
+(deftest a-mixed-rig-test
+  (let [file (doto (File/createTempFile "idn-mock" ".idnrec") (.deleteOnExit))
+        rec (record/recorder file)
+        u (units/start! (map-indexed (fn [i s] (assoc s :on-record (record/hook rec i)))
+                                     [{:name "Left"} {:name "Bench" :kind :toy/points}]))
+        [l b] (:units u)
+        s (client)]
+    (record/start! rec (:units u))
+    (try
+      (send! s l (p/frame-packet 1 0 0 square))
+      (send! s b (toy/datagram square))
+      (send! s b (toy/datagram (take 2 square)))
+      (is (api/wait-for! #(and (= 2 (some-> @(:streams b) first val :frames))
+                               (some-> @(:streams l) first val :points seq))
+                         3000))
+      (testing "each unit has its kind, and its streams"
+        (is (= [:idn :toy/points] (map :kind (:units u))))
+        (is (= [[-0.5 -0.5 0.0 0.0 0.0] [0.5 -0.5 1.0 0.0 0.0]] (-> @(:streams b) first val :points))))
+      (testing "the status line is the kind's"
+        (is (str/starts-with? (units/status b) "Toy on 127.0.0.1:"))
+        (is (str/includes? (viewer/units-status (:units u)) "2 units   0 Hello requests answered   1 stream datagrams")))
+      (testing "a caption's first line is the kind's"
+        (let [[k st] (first @(:streams b))]
+          (is (str/starts-with? (first (viewer/caption (:stream-label toy/kind) k st)) "toy from 127.0.0.1:"))))
+      (finally (.close s) (units/stop! u) (record/close! rec)))
+    (testing "the recording names each unit's kind"
+      (is (= [:idn :toy/points] (map :kind (:units (record/header file))))))
+    (testing "and replays each through its kind"
+      (let [by (replay/by-fixture (playback/events file))]
+        (is (= [3 2] (map (comp count :points) (filter :points (get by ["Bench" 1])))))
+        (is (= :dark (:type (peek (get by ["Bench" 1])))))
+        (is (= [3] (map (comp count :points) (filter :points (get by ["Left" 1])))))))
+    (testing "a recording whose kind isn't loaded replays its other units"
+      (kinds/unregister! :toy/points)
+      (let [by (replay/by-fixture (playback/events file))]
+        (is (= #{["Left" 1]} (set (keys by))))))))
+
+(deftest reads-version-1-recordings-test
+  (let [file (doto (File/createTempFile "idn-mock-v1" ".idnrec") (.deleteOnExit))
+        ^bytes header (.getBytes (pr-str {:units [{:name "Old" :host "127.0.0.1" :port 7255 :services [{:id 1 :name "Laser" :default? true}]}]
+                                          :started-ns 0 :started-at "then"})
+                                 StandardCharsets/UTF_8)
+        ^bytes d (p/frame-packet 1 0 0 square)
+        ^bytes a (.getBytes "127.0.0.1" StandardCharsets/UTF_8)]
+    (with-open [out (DataOutputStream. (java.io.FileOutputStream. file))]
+      (.write out (.getBytes "IDNREC01" StandardCharsets/US_ASCII))
+      (.writeInt out (alength header))
+      (.write out header)
+      (.writeByte out 0)
+      (.writeLong out 5)
+      (.writeByte out (alength a))
+      (.write out a)
+      (.writeShort out 40000)
+      (.writeInt out (alength d))
+      (.write out d))
+    (is (= [:idn] (map :kind (:units (record/header file)))) "every unit IDN")
+    (is (= [{:unit 0 :tag 0 :ns 5 :address "127.0.0.1" :port 40000}]
+           (map #(dissoc % :bytes) (into [] (record/records file)))))
+    (is (= [3] (map (comp count :points) (filter :points (playback/events file)))))))
+
+(deftest the-viewer-shows-another-kind-test
+  (ui/with-units-viewer [u [{:name "Left"} {:name "Bench" :kind :toy/points}]]
+    (let [b (second (:units u))
+          s (client)]
+      (try
+        (testing "an empty unit's placeholder says what it waits for"
+          (is (rx/wait-for! #(= 2 (count (ui/canvases))) 3000)))
+        (send! s b (toy/datagram square))
+        (is (rx/wait-for! #(some (fn [[k _]] (and (vector? k) (= "Bench" (first k)) (second k))) (ui/canvases)) 3000)
+            "the toy's stream gets a canvas under its unit")
+        (testing "each unit's status line is its kind's"
+          (is (rx/wait-for! #(some (fn [t] (str/starts-with? t "Toy on 127.0.0.1:")) (ui/unit-status-texts)) 3000)))
+        (finally (.close s))))))

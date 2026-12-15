@@ -132,9 +132,11 @@
        (when-not (and (string? name) (seq name)) [(problem (conj path :name) "%s: a name" (pr-str name))])
        (if (and (map? unit) (string? (:name unit)) (seq (:name unit)))
          (concat (when (some? (:port unit)) (number-in (conj path :unit :port) (:port unit) 1 65535))
+                 (when-not (or (nil? (:kind unit)) (keyword? (:kind unit)))
+                   [(problem (conj path :unit :kind) "%s: a unit kind, :idn or an add-on's (:acme/thing)" (pr-str (:kind unit)))])
                  (when-not (and (int? (:service unit)) (<= 1 (:service unit) 255))
                    [(problem (conj path :unit :service) "%s: a service ID, 1 to 255 (Hello §4.2.3)" (pr-str (:service unit)))]))
-         [(problem (conj path :unit) "%s: {:name \"unit\" :port n :service n}" (pr-str unit))])
+         [(problem (conj path :unit) "%s: {:name \"unit\" :kind k :port n :service n}" (pr-str unit))])
        (numbers (conj path :position) position 3)
        (mapcat #(number-in (conj path :rotation %) (get rotation %) -360 360) [:pan :tilt :roll])
        (when-not (and (sequential? scan-deg) (= 2 (count scan-deg)))
@@ -163,6 +165,9 @@
      (for [[u ports] (group-by first (distinct (keep #(when (get-in % [:unit :port]) [(get-in % [:unit :name]) (get-in % [:unit :port])]) ps)))
            :when (< 1 (count ports))]
        (problem [:projectors] "unit %s is given ports %s" (pr-str u) (pr-str (mapv second ports))))
+     (for [[u kinds] (group-by first (distinct (map #(vector (get-in % [:unit :name]) (get-in % [:unit :kind] :idn)) (filter #(map? (:unit %)) ps))))
+           :when (< 1 (count kinds))]
+       (problem [:projectors] "unit %s is given kinds %s" (pr-str u) (pr-str (mapv second kinds))))
      (for [[port units] (group-by second (distinct (keep #(when (get-in % [:unit :port]) [(get-in % [:unit :name]) (get-in % [:unit :port])]) ps)))
            :when (< 1 (count units))]
        (problem [:projectors] "units %s share port %s" (pr-str (mapv first units)) port)))))
@@ -211,11 +216,13 @@
   (let [names (distinct (map #(get-in % [:unit :name]) projectors))]
     (vec (for [n names
                :let [ps (sort-by #(get-in % [:unit :service]) (filter #(= n (get-in % [:unit :name])) projectors))
-                     port (some #(get-in % [:unit :port]) ps)]]
+                     port (some #(get-in % [:unit :port]) ps)
+                     kind (some #(get-in % [:unit :kind]) ps)]]
            (cond-> {:name n
                     :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? i)})
                                                 ps))}
-             port (assoc :port port))))))
+             port (assoc :port port)
+             (and kind (not= :idn kind)) (assoc :kind kind))))))
 
 (defn fixtures
   "{[unit-name service-id] projector}: which projector each unit's service

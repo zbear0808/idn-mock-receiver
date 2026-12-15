@@ -17,7 +17,8 @@
             [idn-mock.sim.live :as live]
             [idn-mock.sim.optics :as optics]
             [idn-mock.sim.render :as render]
-            [idn-mock.sim.scene :as scene])
+            [idn-mock.sim.scene :as scene]
+            [idn-mock.units :as units])
   (:import [java.io File]
            [java.nio.file FileSystems Path StandardWatchEventKinds WatchEvent WatchService]
            [javafx.application Platform]
@@ -198,9 +199,9 @@
 
 (defn status-line
   "The status line: the units, the render, the scene's problems."
-  [units {:keys [cpu-ms gpu-ms error]} problems]
-  (str (str/join "   " (for [rx units]
-                         (str (get-in rx [:unit :name]) " " (:host rx) ":" (:port rx) " " @(:arrived rx) " datagrams")))
+  [rxs {:keys [cpu-ms gpu-ms error]} problems]
+  (str (str/join "   " (for [rx rxs]
+                         (str (get-in rx [:unit :name]) " " (units/brief rx))))
        (when gpu-ms
          (format "   %.1f ms a frame (scanners %.1f, GPU %.1f)"
                  (+ (double cpu-ms) (double gpu-ms)) (double cpu-ms) (double gpu-ms)))
