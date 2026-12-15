@@ -2,6 +2,7 @@
   "clj -M:<platform>:run [options]: a mock IDN DAC that other software
    discovers and streams to, with a window showing what it receives."
   (:require [clojure.string :as str]
+            [idn-mock.addons :as addons]
             [idn-mock.hello :as hello]
             [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]
@@ -25,6 +26,9 @@
   --scene FILE     the units a simulator scene's projectors name
   --record FILE    record every unit's stream datagrams to FILE, to replay
                    and render later
+  --addon FILE     load the add-on jar FILE, as well as those in the
+                   add-ons folder (~/IdnMock/addons, or the
+                   idn-mock.addons-dir property); repeat it for each
   --headless       no window: print what arrives once a second
 
 Several units share one address, on their own ports: a broadcast scan
@@ -62,6 +66,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
       "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
       "--record" (recur more (assoc opts :record b))
       "--scene" (recur more (assoc opts :scene b))
+      "--addon" (recur more (update opts :addons (fnil conj []) b))
       "--headless" (recur (cons b more) (assoc opts :headless? true))
       ("-h" "--help") (do (println usage) (System/exit 0))
       (fail! "Unknown option:" a))))
@@ -92,6 +97,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
 
 (defn -main [& args]
   (let [opts (parse-args args)
+        _ (run! (comp println addons/describe) (addons/load-all! {:files (:addons opts)}))
         rec (when-let [path (:record opts)] (record/recorder path))
         u (try (units/start! (cond->> (unit-specs opts)
                                rec (map-indexed (fn [i spec] (assoc spec :on-record (record/hook rec i)))))

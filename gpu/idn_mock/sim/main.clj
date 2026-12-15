@@ -1,7 +1,8 @@
 (ns idn-mock.sim.main
   "clj -M:<platform>:sim render --scene SCENE --recording FILE --out OUT.mp4
    The simulator's command line."
-  (:require [idn-mock.record :as record]
+  (:require [idn-mock.addons :as addons]
+            [idn-mock.record :as record]
             [idn-mock.sim.film :as film]
             [idn-mock.sim.live :as live]
             [idn-mock.sim.render :as render]
@@ -26,6 +27,10 @@
   --pass-lists, --support-sigmas, --method and --strips as for render,
   but no pieces by default: at the preview's size (half the camera's)
   they cost more than the half size leaves them to save.
+
+Both load the add-ons in the add-ons folder (as the mock does), and
+--addon FILE, repeated for each, as well: a scene's units, and a
+recording's, may be of their kinds.
 
 clj -M:<platform>:sim render [options]
 
@@ -95,6 +100,7 @@ clj -M:<platform>:sim render [options]
         "--bitrate" (recur more (assoc opts :bitrate b))
         "--ffmpeg" (recur more (assoc opts :ffmpeg b))
         "--record" (recur more (assoc opts :record b))
+        "--addon" (recur more (update opts :addons (fnil conj []) b))
         "--host" (recur more (assoc opts :host b))
         "--size" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--size is WxH, not" b))]
                    (recur more (assoc opts :size [(parse-long w) (parse-long h)])))
@@ -182,7 +188,13 @@ clj -M:<platform>:sim render [options]
   (live/stop! feed)
   (when recorder (record/close! recorder)))
 
+(defn- load-addons! [args]
+  (binding [*out* *err*]
+    (run! (comp println addons/describe)
+          (addons/load-all! {:files (second (reduce (fn [[prev acc] a] [a (if (= "--addon" prev) (conj acc a) acc)]) [nil []] args))}))))
+
 (defn -main [& [cmd & args]]
+  (when (#{"preview" "render"} cmd) (load-addons! args))
   (case cmd
     "preview" (let [{:keys [scene host record] :as opts} (parse-args args)
                     _ (when-not scene (fail! "--scene is needed"))
