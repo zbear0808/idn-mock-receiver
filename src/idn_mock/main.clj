@@ -1,7 +1,8 @@
 (ns idn-mock.main
   "clj -M:<platform>:run [options]: a mock IDN DAC that other software
    discovers and streams to, with a window showing what it receives."
-  (:require [clojure.string :as str]
+  (:require [clojure.edn]
+            [clojure.string :as str]
             [idn-mock.addons :as addons]
             [idn-mock.hello :as hello]
             [idn-mock.kinds :as kinds]
@@ -23,6 +24,9 @@
                    such as acme/thing), name, port (default: the one after
                    the unit of its kind before) and laser services; repeat
                    it for each unit
+  --unit-options EDN
+                   the unit kind's own options for the --unit before it,
+                   an EDN map: --unit-options '{:serial 512345}'
   --scene FILE     the units a simulator scene's projectors name
   --record FILE    record every unit's stream datagrams to FILE, to replay
                    and render later
@@ -64,6 +68,11 @@ finds the one on 7255, and a sender reaches the others by their port.")
                   (when-not (and n (<= 1 n 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
       "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
+      "--unit-options" (let [o (try (clojure.edn/read-string (str b)) (catch Exception _ nil))]
+                         (cond
+                           (empty? (:unit-specs opts)) (fail! "--unit-options goes after the --unit it's for")
+                           (not (map? o)) (fail! "--unit-options takes an EDN map, not" b)
+                           :else (recur more (update opts :unit-specs (fn [v] (conj (pop v) (merge o (peek v))))))))
       "--record" (recur more (assoc opts :record b))
       "--scene" (recur more (assoc opts :scene b))
       "--addon" (recur more (update opts :addons (fnil conj []) b))

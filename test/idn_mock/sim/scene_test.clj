@@ -79,5 +79,12 @@
              (scene/unit-specs s))))
     (testing "units/plan takes them as they are"
       (is (= [7255 7256] (map :port (units/plan (scene/unit-specs s) {})))))
+    (testing "a unit's kind, and the kind's own :options, go into its spec"
+      (let [s (scene/parse (str "{:projectors [{:name \"B\" :unit {:name \"Bench\" :kind :acme/thing :options {:serial 7}}"
+                                " :position [0 0 0]}]}"))]
+        (is (= [{:name "Bench" :kind :acme/thing :serial 7 :services [{:id 1 :name "B" :default? true}]}]
+               (scene/unit-specs s)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"own options, a map"
+                              (scene/parse "{:projectors [{:name \"B\" :unit {:name \"Bench\" :options 3} :position [0 0 0]}]}")))))
     (testing "fixtures: each unit's service to its projector"
       (is (= "Inner right" (:name (get (scene/fixtures s) ["Right" 1])))))))

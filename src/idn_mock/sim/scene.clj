@@ -132,11 +132,13 @@
        (when-not (and (string? name) (seq name)) [(problem (conj path :name) "%s: a name" (pr-str name))])
        (if (and (map? unit) (string? (:name unit)) (seq (:name unit)))
          (concat (when (some? (:port unit)) (number-in (conj path :unit :port) (:port unit) 1 65535))
+                 (when-not (or (nil? (:options unit)) (map? (:options unit)))
+                   [(problem (conj path :unit :options) "%s: the unit kind's own options, a map" (pr-str (:options unit)))])
                  (when-not (or (nil? (:kind unit)) (keyword? (:kind unit)))
                    [(problem (conj path :unit :kind) "%s: a unit kind, :idn or an add-on's (:acme/thing)" (pr-str (:kind unit)))])
                  (when-not (and (int? (:service unit)) (<= 1 (:service unit) 255))
                    [(problem (conj path :unit :service) "%s: a service ID, 1 to 255 (Hello §4.2.3)" (pr-str (:service unit)))]))
-         [(problem (conj path :unit) "%s: {:name \"unit\" :kind k :port n :service n}" (pr-str unit))])
+         [(problem (conj path :unit) "%s: {:name \"unit\" :kind k :port n :service n :options {}}" (pr-str unit))])
        (numbers (conj path :position) position 3)
        (mapcat #(number-in (conj path :rotation %) (get rotation %) -360 360) [:pan :tilt :roll])
        (when-not (and (sequential? scan-deg) (= 2 (count scan-deg)))
@@ -211,16 +213,19 @@
 (defn unit-specs
   "The units the scene's projectors name, as idn-mock.units specs, in the
    order they first appear: each unit's services are its projectors'
-   (named after them), the first the default."
+   (named after them), the first the default; a unit's :options (its
+   kind's own) are under its spec."
   [{:keys [projectors]}]
   (let [names (distinct (map #(get-in % [:unit :name]) projectors))]
     (vec (for [n names
                :let [ps (sort-by #(get-in % [:unit :service]) (filter #(= n (get-in % [:unit :name])) projectors))
                      port (some #(get-in % [:unit :port]) ps)
-                     kind (some #(get-in % [:unit :kind]) ps)]]
-           (cond-> {:name n
+                     kind (some #(get-in % [:unit :kind]) ps)
+                     options (apply merge (keep #(get-in % [:unit :options]) ps))]]
+           (cond-> (merge options
+                          {:name n
                     :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? i)})
-                                                ps))}
+                                                ps))})
              port (assoc :port port)
              (and kind (not= :idn kind)) (assoc :kind kind))))))
 

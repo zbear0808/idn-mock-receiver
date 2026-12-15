@@ -49,7 +49,7 @@
                      (when fragmented? "  (fragmented)"))]
          depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
          (= :closed closed?) (conj "closed")
-         (= :timed-out closed?) (conj "timed out: nothing for 1 s")
+         (= :timed-out closed?) (conj (str "timed out: " (or (:dark-reason s) "nothing for 1 s")))
          (seq problems) (conj (str (count problems) (if (= 1 (count problems)) " problem" " problems")
                                    ", last: " (:detail (peek problems)))))
        (mapcat wrap-line)

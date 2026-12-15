@@ -133,6 +133,9 @@ A unit's options are its spec merged over your `:defaults`. They come from
 | `:kind` | Your `:id` |
 
 A spec can carry any other key, such as `:serial`, for your kind to read.
+On the command line they follow the unit, as an EDN map
+(`--unit acme/thing:Bench --unit-options '{:serial 512345}'`); in a scene
+they are the `:unit`'s `:options` (§5).
 The IDN options (`--port`, `--name`, `--services`) apply only to IDN units.
 Of the IDN options, only `--host` reaches your units.
 
@@ -147,6 +150,7 @@ you:
 | `:unit` | `{:name :services}` |
 | `:host`, `:port` | What the unit bound (its main port, if it has several) |
 | `:streams` | An atom, `{key state}`, with an entry per output the window shows |
+| `:record-options` | Optional, an EDN map: whatever replay needs of how the unit was started (a key table's path and hash, say). A recording keeps it in its header entry for the unit as `:options` (§4) |
 
 `key` is any vector that is unique within the unit: `[host port]` for a
 sender's session, say. For an IDN unit it is `[address port channel]`.
@@ -157,6 +161,7 @@ sender's session, say. For an IDN unit it is `[address port channel]`.
 | `:points` | The newest frame, `[[x y r g b] …]`. x and y are in −1..1, +x right and +y up; the colours are in 0..1. nil once the output is dark |
 | `:service-id` | The service (the laser) the stream feeds |
 | `:closed?` | nil while it's live; `:closed` after a graceful close, `:timed-out` after silence |
+| `:dark-reason` | Optional: why it timed out, shown after "timed out: " ("nothing for 2 s"). Without it the caption says IDN's "nothing for 1 s" |
 | `:frames`, `:fps` | A frame count, and frames a second, smoothed |
 | `:duration-us` | How long the frame takes to draw |
 | `:problems` | The last few rule breaks, `[{:rule :detail} …]`, shown on the canvas |
@@ -239,7 +244,7 @@ turn records into the simulator's events:
 
 | Function | What |
 |---|---|
-| `(step ustate unit-header record)` → `[ustate events]` | One record. `ustate` starts as `{}`. `unit-header` is the header's entry for the unit, `{:kind :name :host :port :services}`. `record` is `{:tag :address :port :ns :bytes}` |
+| `(step ustate unit-header record)` → `[ustate events]` | One record. `ustate` starts as `{}`. `unit-header` is the header's entry for the unit, `{:kind :name :host :port :services :options}`, `:options` being the unit's `:record-options`. `record` is `{:tag :address :port :ns :bytes}` |
 | `(idle ustate now-ns)` → `[ustate events]` | Nothing has arrived by `now-ns`. The live preview calls it every 100 ms, so that an output that times out goes dark on time |
 | `(finish ustate)` → `events` | The recording has ended: anything still lit goes dark when its timeout would have passed |
 
@@ -299,8 +304,11 @@ The JVM property goes before `-jar`:
 or name the kind in a scene's `:unit`:
 
 ```clojure
-{:name "Bench" :unit {:name "Bench" :kind :acme/thing :port 4000 :service 1} …}
+{:name "Bench" :unit {:name "Bench" :kind :acme/thing :port 4000 :service 1
+                      :options {:serial 512345}} …}
 ```
+
+`:options` are your kind's own (§2), merged into the unit's spec.
 
 To remove an add-on, delete its jar.
 

@@ -65,6 +65,7 @@
         rec (record/recorder file)
         u (units/start! (map-indexed (fn [i s] (assoc s :on-record (record/hook rec i)))
                                      [{:name "Left"} {:name "Bench" :kind :toy/points}]))
+        u (update-in u [:units 1] assoc :record-options {:serial 7})
         [l b] (:units u)
         s (client)]
     (record/start! rec (:units u))
@@ -83,10 +84,14 @@
         (is (str/includes? (viewer/units-status (:units u)) "2 units   0 Hello requests answered   1 stream datagrams")))
       (testing "a caption's first line is the kind's"
         (let [[k st] (first @(:streams b))]
-          (is (str/starts-with? (first (viewer/caption (:stream-label toy/kind) k st)) "toy from 127.0.0.1:"))))
+          (is (str/starts-with? (first (viewer/caption (:stream-label toy/kind) k st)) "toy from 127.0.0.1:"))
+          (testing "and a timeout says the kind's reason"
+            (is (some #{"timed out: nothing for 3 s"}
+                      (viewer/caption (:stream-label toy/kind) k (assoc (api/darken st :timed-out) :dark-reason "nothing for 3 s")))))))
       (finally (.close s) (units/stop! u) (record/close! rec)))
-    (testing "the recording names each unit's kind"
-      (is (= [:idn :toy/points] (map :kind (:units (record/header file))))))
+    (testing "the recording names each unit's kind, and keeps its :record-options"
+      (is (= [:idn :toy/points] (map :kind (:units (record/header file)))))
+      (is (= [nil {:serial 7}] (map :options (:units (record/header file))))))
     (testing "and replays each through its kind"
       (let [by (replay/by-fixture (playback/events file))]
         (is (= [3 2] (map (comp count :points) (filter :points (get by ["Bench" 1])))))

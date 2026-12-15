@@ -34,13 +34,16 @@
    {:points [[x y r g b] ...] :service-id :closed? :frames :fps :problems
    :duration-us}, x and y in -1..1 (+x right, +y up), colours 0..1.
    :points is nil once the output is dark; :closed? nil, :closed or
-   :timed-out; :problems the last few {:rule :detail}. The viewer reads
+   :timed-out, and :dark-reason why it timed out (\"nothing for 2 s\");
+   :problems the last few {:rule :detail}. The viewer reads
    :streams on the FX pulse and redraws a canvas when its state isn't
    identical? to the last one drawn: swap in a new state per frame, and
    none when nothing changed.
 
    The recording hook takes {:tag :address :port :ns :bytes}: :tag 0-255 is
-   the kind's own (a socket, a direction). It only queues.
+   the kind's own (a socket, a direction). It only queues. A unit's
+   :record-options, an EDN map, goes in the recording's header entry for it
+   as :options, for its replay.
 
    Replay events:
      {:type :frame :fixture [unit-name service-id] :ns arrival

@@ -1,17 +1,25 @@
 (ns idn-mock.record
   "A recording of what every unit receives, to replay later
-   (idn-mock.sim.replay): the stream datagrams as the receivers keep them,
-   not the Hello requests they answered.
+   (idn-mock.sim.playback): what each unit gives its recording hook. For an
+   IDN unit, the stream datagrams as the receiver keeps them, not the Hello
+   requests it answered.
 
    The file, big-endian:
 
-     \"IDNREC01\"                    magic and version
-     u32 n, n octets of UTF-8 EDN   the header: {:units [{:name :host :port
-                                    :services}] :started-ns :started-at}
+     \"IDNREC02\"                    magic and version
+     u32 n, n octets of UTF-8 EDN   the header: {:units [{:kind :name :host
+                                    :port :services :options}] :started-ns
+                                    :started-at}; :options is a unit's
+                                    :record-options, what its kind's replay
+                                    needs of how it was started
      then records to the end:
-       u8 unit index, u64 ns (System/nanoTime at arrival, the clock every
-       unit in a process shares), u8 n + n octets of the sender's address,
-       u16 sender port, u32 n + n octets of the datagram
+       u8 unit index, u8 tag (the kind's: which socket or direction; IDN's
+       is 0), u64 ns (System/nanoTime at arrival, the clock every unit in a
+       process shares), u8 n + n octets of the sender's address, u16 sender
+       port, u32 n + n octets of the datagram or the bytes read
+
+   \"IDNREC01\" files, from before kinds, read too: every unit :idn, every
+   tag 0.
 
    Binary, so a show stays small: eight projectors at 30k points a second of
    7-octet samples are about 2 MB a second.
@@ -63,9 +71,10 @@
     (.write out bytes)))
 
 (defn- unit-info [r]
-  (merge {:kind (or (:kind r) :idn)}
-         (select-keys (:unit r) [:name :services])
-         (select-keys r [:host :port])))
+  (cond-> (merge {:kind (or (:kind r) :idn)}
+                 (select-keys (:unit r) [:name :services])
+                 (select-keys r [:host :port]))
+    (:record-options r) (assoc :options (:record-options r))))
 
 (defn start!
   "Write the header for units rxs (in the order of the hooks' unit
