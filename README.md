@@ -62,8 +62,23 @@ clj -M:<platform>:run --units 2 --record show.idnrec
 ```
 
 writes every stream datagram each unit receives, with when it arrived, for
-the simulator to replay (`idn-mock.record`, `idn-mock.sim.replay`). `--scene FILE` starts the units a
+the simulator to replay (`idn-mock.record`, `idn-mock.sim.playback`). `--scene FILE` starts the units a
 simulator scene names ([docs/scenes/example.edn](docs/scenes/example.edn)).
+
+### Add-ons
+
+Add-on jars bring other kinds of DAC: units that run beside the IDN ones,
+in the same window, recordings and simulator. Put a jar in
+`~/IdnMock/addons` (or pass `--addon FILE.jar`) and start its units with
+`--unit KIND:NAME[@PORT]`:
+
+```bash
+clj -M:<platform>:run --addon acme.jar --unit acme/thing:Bench --unit Left
+```
+
+[docs/ADDONS.md](docs/ADDONS.md) is the guide to writing one: the kind
+contract, the descriptor, recording and replay, installing, what each
+failure message means, testing, and a complete minimal kind.
 
 In laser-show, **Scan** finds it (on macOS the broadcast scan reaches a mock on
 the same machine), or add an IDN projector at its address and port 7255.
@@ -139,9 +154,11 @@ git dependency pinned to a commit.
 | `idn-mock.wire` | IDN-RT and IDN-Stream decoding, connections and channels, the rules, `points` → `[x y r g b]` | grew from `test/laser_show/idn/fake_dac.clj` |
 | `idn-mock.hello` | Ping, client group, scan, service map and acknowledgement replies | new: the app has only the client side |
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
-| `idn-mock.units` | Several receivers as one rig, on consecutive ports | new |
+| `idn-mock.units` | Several units as one rig, on consecutive ports | new |
+| `idn-mock.unit.api`, `idn-mock.kinds`, `idn-mock.idn` | Unit kinds: the contract add-ons write to, the registry, the built-in `:idn` | new |
+| `idn-mock.addons` | Add-on jars: the add-ons folder, `--addon`, the classpath ([docs/ADDONS.md](docs/ADDONS.md)) | new |
 | `idn-mock.record` | The recording file: every unit's stream datagrams, as they arrived | new |
-| `idn-mock.sim.replay` | A recording back into each projector's frames, routed as the units routed them | new |
+| `idn-mock.sim.replay`, `idn-mock.sim.playback` | An IDN unit's records back into each projector's frames, routed as the units routed them; a whole recording through each unit's kind | new |
 | `idn-mock.sim.scene` | The simulator's scene file: haze, camera, projectors and the units that feed them | new |
 | `idn-mock.sim.optics` | A sample's beam: zone, scan angles, pose; the camera's matrices | new |
 | `idn-mock.sim.track`, `idn-mock.sim.beams` | Each shutter window's samples, cut into beam steps with their light | new |

@@ -1,8 +1,8 @@
+;; docs/ADDONS.md §7 shows this file, renamed (addons-test checks it)
 (ns idn-mock.toy-kind
   "A unit kind with no IDN in it, as an add-on would bring one: UDP
    datagrams of big-endian float32 x y r g b quintets, each a frame for
-   service 1. docs/ADDONS.md §7 is this file. It uses only
-   idn-mock.unit.api from the mock."
+   service 1. It uses only idn-mock.unit.api from the mock."
   (:require [idn-mock.unit.api :as api])
   (:import [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress
             SocketException SocketTimeoutException]

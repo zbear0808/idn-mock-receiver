@@ -19,3 +19,8 @@ the layout and commands. Always add a platform alias (`:mac`, `:mac-arm`, `:win`
 - **Tests** on loopback, free ports, waits bounded by deadlines (`wait-for!`,
   `quiet?`), never fixed sleeps. The viewer is checked with the `:snapshot` PNG.
 - **Comments** say why, not what.
+- **Add-ons:** `idn-mock.unit.api` is the only namespace an add-on's code may
+  require. A change to it, to the kind contract, the descriptor, the
+  recording hook or the replay events updates `docs/ADDONS.md` in the same
+  commit. §7 of the guide is `test/idn_mock/toy_kind.clj` (`addons-test`
+  checks it). Device-specific kinds live in add-ons, not here.

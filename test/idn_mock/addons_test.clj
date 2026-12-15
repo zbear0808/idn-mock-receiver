@@ -142,3 +142,15 @@
         (finally
           (.setContextClassLoader thread before)
           (kinds/unregister! :acme/cp-toy))))))
+
+(deftest the-guide-shows-the-toy-kind-test
+  (let [guide (slurp "docs/ADDONS.md")
+        section (subs guide (str/index-of guide "## 7. A minimal kind"))
+        start (+ (str/index-of section "```clojure\n") (count "```clojure\n"))
+        block (subs section start (str/index-of section "```" start))
+        toy-file (slurp (io/resource "idn_mock/toy_kind.clj"))
+        renamed (-> (subs toy-file (inc (str/index-of toy-file "\n")))
+                    (str/replace "idn-mock.toy-kind" "acme.mock.unit")
+                    (str/replace ":toy/points" ":acme/thing")
+                    (str/replace "idn-mock-toy-rx" "acme-thing-rx"))]
+    (is (= renamed block) "docs/ADDONS.md §7 is test/idn_mock/toy_kind.clj, renamed: change both")))
