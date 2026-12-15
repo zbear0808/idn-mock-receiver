@@ -161,14 +161,15 @@ sender's session, say. For an IDN unit it is `[address port channel]`.
 | `:points` | The newest frame, `[[x y r g b] …]`. x and y are in −1..1, +x right and +y up; the colours are in 0..1. nil once the output is dark |
 | `:service-id` | The service (the laser) the stream feeds |
 | `:closed?` | nil while it's live; `:closed` after a graceful close, `:timed-out` after silence |
-| `:dark-reason` | Optional: why it timed out, shown after "timed out: " ("nothing for 2 s"). Without it the caption says IDN's "nothing for 1 s" |
+| `:dark-reason` | Optional: what made it dark, shown after "closed: " or "timed out: " ("stop record", "nothing for 2 s"). A timeout without one says IDN's "nothing for 1 s" |
 | `:frames`, `:fps` | A frame count, and frames a second, smoothed |
 | `:duration-us` | How long the frame takes to draw |
 | `:problems` | The last few rule breaks, `[{:rule :detail} …]`, shown on the canvas |
 
 `api/with-frame` updates a state for a new frame (`:points`, `:frames`,
-`:fps`, `:closed?`), `api/darken` turns it dark, and `api/add-problems`
-keeps the last 20 problems.
+`:fps`, `:closed?`), `(api/darken s why reason)` turns it dark (`reason`
+optional, the `:dark-reason`), and `api/add-problems` keeps the last 20
+problems.
 
 **Frames never go through the window's state.** The viewer reads
 `:streams` on each FX pulse and redraws a canvas only when its state isn't
@@ -254,6 +255,7 @@ turn records into the simulator's events:
 | `(step ustate unit-header record)` → `[ustate events]` | One record. `ustate` starts as `{}`. `unit-header` is the header's entry for the unit, `{:kind :name :host :port :services :options}`, `:options` being the unit's `:record-options`. `record` is `{:tag :address :port :ns :bytes}` |
 | `(idle ustate now-ns)` → `[ustate events]` | Nothing has arrived by `now-ns`. The live preview calls it every 100 ms, so that an output that times out goes dark on time |
 | `(finish ustate)` → `events` | The recording has ended: anything still lit goes dark when its timeout would have passed |
+| `(finish-at ustate end-ns)` → `events` | Optional; used instead of `finish` when given. `end-ns` is the last record's arrival (any unit's), for a kind whose output would have played on past its own last record, a FIFO's say |
 
 If `:step` or `:idle` throws in the live preview, that unit's replay stops
 (the preview prints why) and the other units go on.

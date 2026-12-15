@@ -48,7 +48,7 @@
                 (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " (or frames 0) " frames"
                      (when fragmented? "  (fragmented)"))]
          depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
-         (= :closed closed?) (conj "closed")
+         (= :closed closed?) (conj (str "closed" (when-let [why (:dark-reason s)] (str ": " why))))
          (= :timed-out closed?) (conj (str "timed out: " (or (:dark-reason s) "nothing for 1 s")))
          (seq problems) (conj (str (count problems) (if (= 1 (count problems)) " problem" " problems")
                                    ", last: " (:detail (peek problems)))))

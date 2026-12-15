@@ -25,11 +25,14 @@
                             (if (try (kinds/of u) (catch clojure.lang.ExceptionInfo _ nil))
                               " has no :replay"
                               " isn't loaded")))))
-        [states evs] (reduce (fn [[states evs] {:keys [unit] :as r}]
-                               (if-let [{:keys [step]} (get replays unit)]
-                                 (let [[u e] (step (get states unit {}) (nth units unit) (dissoc r :unit))]
-                                   [(assoc states unit u) (into evs e)])
-                                 [states evs]))
-                             [{} []]
-                             (record/records path))]
-    (into evs (mapcat (fn [[i u]] ((:finish (get replays i)) u)) states))))
+        [states evs end-ns] (reduce (fn [[states evs _] {:keys [unit ns] :as r}]
+                                      (if-let [{:keys [step]} (get replays unit)]
+                                        (let [[u e] (step (get states unit {}) (nth units unit) (dissoc r :unit))]
+                                          [(assoc states unit u) (into evs e) ns])
+                                        [states evs ns]))
+                                    [{} [] nil]
+                                    (record/records path))]
+    (into evs (mapcat (fn [[i u]]
+                        (let [{:keys [finish finish-at]} (get replays i)]
+                          (if finish-at (finish-at u end-ns) (finish u))))
+                      states))))

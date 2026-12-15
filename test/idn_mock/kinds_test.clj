@@ -173,3 +173,28 @@
       (finally
         (kinds/unregister! :toy/throws)
         (kinds/unregister! :toy/notes)))))
+
+(deftest dark-reasons-test
+  (let [s (api/darken (api/with-frame {} square 1 {}) :closed "stop record")]
+    (is (some #{"closed: stop record"} (viewer/caption (:stream-label toy/kind) ["a" 1] s)))
+    (is (nil? (:dark-reason (api/with-frame s square 2 {}))) "a new frame clears it")
+    (is (nil? (:dark-reason (api/darken (assoc s :dark-reason "x") :closed))))))
+
+(deftest finish-at-test
+  (let [ends (promise)
+        k (assoc toy/kind :id :toy/ends
+                 :replay (assoc (:replay toy/kind) :finish-at (fn [u end-ns] (deliver ends end-ns) ((:finish (:replay toy/kind)) u))))
+        file (doto (File/createTempFile "idn-mock" ".idnrec") (.deleteOnExit))]
+    (kinds/register! k :test)
+    (try
+      (let [rec (record/recorder file)
+            u (units/start! [{:name "A" :kind :toy/ends :on-record (record/hook rec 0)}])
+            s (client)]
+        (record/start! rec (:units u))
+        (try
+          (send! s (first (:units u)) (toy/datagram square))
+          (is (api/wait-for! #(seq @(:streams (first (:units u)))) 2000))
+          (finally (.close s) (units/stop! u) (record/close! rec))))
+      (is (= 2 (count (playback/events file))))
+      (is (= (:ns (first (into [] (record/records file)))) (deref ends 0 nil)) "finish-at is told the recording's end")
+      (finally (kinds/unregister! :toy/ends)))))

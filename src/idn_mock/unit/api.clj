@@ -24,7 +24,10 @@
      :waiting      the text on an empty canvas
      :replay       {:step (fn [ustate unit-header record] [ustate events])
                     :idle (fn [ustate now-ns] [ustate events])
-                    :finish (fn [ustate] events)}
+                    :finish (fn [ustate] events)
+                    :finish-at (fn [ustate end-ns] events)}  ; optional,
+                   used instead of :finish when given: end-ns is the last
+                   record's arrival, any unit's
 
    start! gets :name :host :port :services (each a laser output, [{:id
    :name :default?}]) and :on-record (the recording hook, or nil), plus
@@ -36,7 +39,8 @@
    {:points [[x y r g b] ...] :service-id :closed? :frames :fps :problems
    :duration-us}, x and y in -1..1 (+x right, +y up), colours 0..1.
    :points is nil once the output is dark; :closed? nil, :closed or
-   :timed-out, and :dark-reason why it timed out (\"nothing for 2 s\");
+   :timed-out, and :dark-reason what made it so (\"stop record\",
+   \"nothing for 2 s\");
    :problems the last few {:rule :detail}. The viewer reads
    :streams on the FX pulse and redraws a canvas when its state isn't
    identical? to the last one drawn: swap in a new state per frame, and
@@ -79,9 +83,11 @@
             (when (and (some? waiting) (not (string? waiting))) [":waiting must be a string"])
             (when (some? replay)
               (if (map? replay)
-                (for [f [:step :idle :finish]
-                      :when (not (ifn? (get replay f)))]
-                  (str "missing :replay " f))
+                (concat (for [f [:step :idle :finish]
+                              :when (not (ifn? (get replay f)))]
+                          (str "missing :replay " f))
+                        (when (and (contains? replay :finish-at) (not (ifn? (:finish-at replay))))
+                          ["not a function: :replay :finish-at"]))
                 [":replay must be a map"])))))))
 
 (defn add-problems
@@ -104,7 +110,7 @@
    (:duration-us, :service-id ...)."
   [s points ns extra]
   (let [{:keys [last-ns fps frames]} s]
-    (merge (assoc s
+    (merge (assoc (dissoc s :dark-reason)
                   :points points
                   :closed? nil
                   :frames (inc (long (or frames 0)))
@@ -113,9 +119,13 @@
            extra)))
 
 (defn darken
-  "Stream state s gone dark: why is :closed or :timed-out."
-  [s why]
-  (assoc s :points nil :closed? why))
+  "Stream state s gone dark: why is :closed or :timed-out, reason (optional)
+   says more on its canvas (\"stop record\", \"nothing for 2 s\")."
+  ([s why] (darken s why nil))
+  ([s why reason]
+   (cond-> (assoc s :points nil :closed? why)
+     reason (assoc :dark-reason reason)
+     (nil? reason) (dissoc :dark-reason))))
 
 (defn wait-for!
   "Call pred every few ms until it returns truthy or timeout-ms passes.
