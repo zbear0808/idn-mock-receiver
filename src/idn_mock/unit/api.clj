@@ -25,9 +25,12 @@
      :replay       {:step (fn [ustate unit-header record] [ustate events])
                     :idle (fn [ustate now-ns] [ustate events])
                     :finish (fn [ustate] events)
-                    :finish-at (fn [ustate end-ns] events)}  ; optional,
+                    :finish-at (fn [ustate end-ns] events)  ; optional,
                    used instead of :finish when given: end-ns is the last
                    record's arrival, any unit's
+                    :due (fn [ustate] ns-or-nil)}  ; optional: when :idle
+                   next has something to do (a FIFO running dry), so the
+                   live preview calls it then and not on its 100 ms tick
 
    start! gets :name :host :port :services (each a laser output, [{:id
    :name :default?}]) and :on-record (the recording hook, or nil), plus
@@ -86,8 +89,9 @@
                 (concat (for [f [:step :idle :finish]
                               :when (not (ifn? (get replay f)))]
                           (str "missing :replay " f))
-                        (when (and (contains? replay :finish-at) (not (ifn? (:finish-at replay))))
-                          ["not a function: :replay :finish-at"]))
+                        (for [f [:finish-at :due]
+                              :when (and (contains? replay f) (not (ifn? (get replay f))))]
+                          (str "not a function: :replay " f)))
                 [":replay must be a map"])))))))
 
 (defn add-problems

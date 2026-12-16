@@ -198,3 +198,24 @@
       (is (= 2 (count (playback/events file))))
       (is (= (:ns (first (into [] (record/records file)))) (deref ends 0 nil)) "finish-at is told the recording's end")
       (finally (kinds/unregister! :toy/ends)))))
+
+(deftest live-calls-idle-when-due-test
+  (let [at (promise)
+        k (assoc toy/kind :id :toy/due
+                 :replay (assoc (:replay toy/kind)
+                                :step (fn [u _ _] [(assoc u :due-at (+ (System/nanoTime) 20000000)) []])
+                                :due :due-at
+                                :idle (fn [u now] (when (and (:due-at u) (>= (long now) (long (:due-at u)))) (deliver at now)) [(dissoc u :due-at) []])))]
+    (kinds/register! k :test)
+    (try
+      (let [f (live/feed)
+            h (live/hook f 0)]
+        (live/start! f [{:kind :toy/due :name "D"}])
+        (try
+          (let [t0 (System/nanoTime)]
+            (h {:tag 0 :address "a" :port 1 :ns t0 :bytes (byte-array 0)})
+            (let [t (deref at 1000 nil)]
+              (is t "idle runs when due")
+              (is (< (- (long t) t0) 80000000) "at its due time (20 ms), not the next 100 ms tick")))
+          (finally (live/stop! f))))
+      (finally (kinds/unregister! :toy/due)))))

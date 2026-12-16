@@ -58,18 +58,28 @@
   ;; whatever arrives, the silent ones go
   100000000)
 
-(defn- worker [f i {:keys [step idle]} unit events errors]
+(defn- due-ns
+  "When idle is next due: every 100 ms, or sooner when the kind's :due says
+   its output changes before then (a FIFO running dry, a timeout)."
+  ^long [due state ^long checked]
+  (let [every (+ checked idle-every-ns)]
+    (if-let [d (when due (try (due state) (catch Throwable _ nil)))]
+      (min every (long d))
+      every)))
+
+(defn- worker [f i {:keys [step idle due]} unit events errors]
   (let [q (queue f i)]
     (fn []
       (loop [state {} checked (System/nanoTime)]
         (if (= ::failed state)
           (turn-off! f i)
-          (let [item (.poll q idle-every-ns TimeUnit/NANOSECONDS)]
+          (let [wait (- (due-ns due state checked) (System/nanoTime))
+                item (if (pos? wait) (.poll q wait TimeUnit/NANOSECONDS) (.poll q))]
             (when-not (= ::stop item)
               (let [[state evs] (if item (run-unit state #(step % unit item) errors unit) [state []])
                     _ (when (seq evs) (swap! events into evs))
                     now (System/nanoTime)]
-                (if (and (not= ::failed state) (> (- now (long checked)) idle-every-ns))
+                (if (and (not= ::failed state) (>= now (due-ns due state checked)))
                   (let [[state evs] (run-unit state #(idle % now) errors unit)]
                     (when (seq evs) (swap! events into evs))
                     (recur state now))

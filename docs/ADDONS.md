@@ -255,6 +255,7 @@ turn records into the simulator's events:
 | `(step ustate unit-header record)` → `[ustate events]` | One record. `ustate` starts as `{}`. `unit-header` is the header's entry for the unit, `{:kind :name :host :port :services :options}`, `:options` being the unit's `:record-options`. `record` is `{:tag :address :port :ns :bytes}` |
 | `(idle ustate now-ns)` → `[ustate events]` | Nothing has arrived by `now-ns`. The live preview calls it every 100 ms, so that an output that times out goes dark on time |
 | `(finish ustate)` → `events` | The recording has ended: anything still lit goes dark when its timeout would have passed |
+| `(due ustate)` → ns or nil | Optional: when `idle` next has something to do, a FIFO running dry or a timeout, by the records' clock (`System/nanoTime`). The live preview calls `idle` then, instead of on its 100 ms tick, so the frame shows when it would have |
 | `(finish-at ustate end-ns)` → `events` | Optional; used instead of `finish` when given. `end-ns` is the last record's arrival (any unit's), for a kind whose output would have played on past its own last record, a FIFO's say |
 
 If `:step` or `:idle` throws in the live preview, that unit's replay stops
