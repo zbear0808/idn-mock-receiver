@@ -597,6 +597,7 @@ when nothing changed: the viewer redraws a canvas whenever its state isn't
 
 **Measuring**
 
+[performance.md](performance.md) has the mock's own numbers.
 `clj -M:<platform>:latency` in the mock's checkout (`dev/latency.clj`)
 sends frames to an IDN unit and to §7's kind on loopback and reports, for
 each, the time from a datagram leaving the sender to its frame in
