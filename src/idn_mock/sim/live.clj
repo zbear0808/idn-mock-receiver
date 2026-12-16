@@ -74,6 +74,9 @@
         (if (= ::failed state)
           (turn-off! f i)
           (let [wait (- (due-ns due state checked) (System/nanoTime))
+                ;; macOS wakes a timed wait up to about half its length late:
+                ;; wait half of what's left, and again, so idle runs on time
+                wait (if (> wait 2000000) (quot wait 2) wait)
                 item (if (pos? wait) (.poll q wait TimeUnit/NANOSECONDS) (.poll q))]
             (when-not (= ::stop item)
               (let [[state evs] (if item (run-unit state #(step % unit item) errors unit) [state []])
