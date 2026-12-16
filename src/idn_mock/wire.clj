@@ -92,6 +92,38 @@
 
 ;; The tag array (Stream §3.4)
 
+;; What decode-samples reads of each field, in arrays, so a sample is read
+;; with primitive locals: a 200-sample frame is read in microseconds, with
+;; nothing allocated but the samples themselves
+(def ^:private ^:const role-skip 0)
+(def ^:private ^:const role-hint 1)
+(def ^:private ^:const role-intensity 2)
+
+(defrecord ^:private Plan [^long n ^longs offsets ^longs octets ^longs slots ^longs roles
+                            ^booleans colour ^long size hint? intensity?])
+
+(defn- plan ^Plan [fields]
+  (let [fields (vec fields)
+        n (count fields)
+        offsets (long-array n)
+        octets (long-array n)
+        slots (long-array n)
+        roles (long-array n)
+        colour (boolean-array n)]
+    (loop [i 0 at 0]
+      (when (< i n)
+        (let [{:keys [field] o :octets c :colour?} (nth fields i)]
+          (aset offsets i (long at))
+          (aset octets i (long o))
+          (aset slots i (long (case field :x 0 :y 1 :r 2 :g 3 :b 4 -1)))
+          (aset roles i (long (case field :hint role-hint :intensity role-intensity role-skip)))
+          (aset colour i (boolean c))
+          (recur (inc i) (+ at (long o))))))
+    (->Plan n offsets octets slots roles colour
+            (reduce + 0 (map :octets fields))
+            (boolean (some #(= :hint (:field %)) fields))
+            (boolean (some #(= :intensity (:field %)) fields)))))
+
 (defn field-layout
   "The sample a tag array describes (Stream §3.4): {:fields [{:field
    :octets :colour? :prm} …]} with the fields in octet order, or {:abort tag}
@@ -115,7 +147,7 @@
          extendable? false
          head 0]
     (if (nil? tag)
-      {:fields fields}
+      {:fields fields :plan (plan fields)}
       (let [tag (long tag)
             cat (bit-shift-right tag 12)
             sub (bit-and (bit-shift-right tag 8) 0xF)
@@ -159,17 +191,20 @@
 
           :else {:abort tag})))))
 
-(defn- sample-size ^long [{:keys [fields]}]
-  (reduce + 0 (map :octets fields)))
+(defn- sample-size ^long [{:keys [fields plan]}]
+  (if plan (long (:size plan)) (reduce + 0 (map :octets fields))))
 
 (defn- read-value
   "n octets at i, big-endian, as one left-aligned number (Stream §3.4.5): its
    first octet signed when signed?."
   ^long [^bytes b ^long i ^long n signed?]
-  (let [v (loop [k 0 v 0]
-            (if (< k n) (recur (inc k) (bit-or (bit-shift-left v 8) (u8 b (+ i k)))) v))
-        bits (* 8 n)]
-    (if (and signed? (bit-test v (dec bits))) (- v (bit-shift-left 1 bits)) v)))
+  ;; One loop to the end, not a loop in a let: Clojure makes that a fn,
+  ;; boxing the value for every field of every sample
+  (loop [k 0 v 0]
+    (if (< k n)
+      (recur (inc k) (bit-or (bit-shift-left v 8) (u8 b (+ i k))))
+      (let [bits (* 8 n)]
+        (if (and signed? (bit-test v (dec bits))) (- v (bit-shift-left 1 bits)) v)))))
 
 (defn- colour-shift
   "Stream §3.4.6: a hint's CSCL bits (7-6) shift colours right by twice
@@ -184,6 +219,31 @@
   (boolean (or (and hint (= 1 hint-format) (not (bit-test (long hint) 0)))
                (and intensity (zero? (long intensity))))))
 
+(defn- read-sample!
+  "Sample at octet at of b into sample (x y r g b, hint, intensity, the
+   brightest colour), as plan lays it out."
+  [^bytes b ^long at ^Plan plan ^longs sample]
+  (java.util.Arrays/fill sample 0 5 0)
+  (aset sample 5 -1)
+  (aset sample 6 -1)
+  (aset sample 7 0)
+  (let [nf (.-n plan)
+        ^longs offsets (.-offsets plan)
+        ^longs octets (.-octets plan)
+        ^longs slots (.-slots plan)
+        ^longs roles (.-roles plan)
+        ^booleans colour (.-colour plan)]
+    (loop [j 0]
+      (when (< j nf)
+        (let [slot (aget slots j)
+              v (read-value b (+ at (aget offsets j)) (aget octets j) (< -1 slot 2))
+              role (aget roles j)]
+          (when (>= slot 0) (aset sample slot v))
+          (cond (== role role-hint) (aset sample 5 v)
+                (== role role-intensity) (aset sample 6 v))
+          (when (and (aget colour j) (> v (aget sample 7))) (aset sample 7 v))
+          (recur (inc j)))))))
+
 (defn- decode-samples
   "The samples in octets from..to of b, laid out as layout: {:samples [[x y
    r g b] …] (raw values; a field the layout lacks is 0) :hints :intensities
@@ -192,34 +252,27 @@
    wavelength, is after the hint's scale, and nothing blanks it (as points
    draws it)."
   [^bytes b ^long from ^long to layout]
-  (let [size (sample-size layout)
-        fields (:fields layout)
-        index {:x 0 :y 1 :r 2 :g 3 :b 4}
-        hint-format (some #(when (= :hint (:field %)) (:prm %)) fields)
-        hint? (some? hint-format)
-        intensity? (some #(= :intensity (:field %)) fields)
-        n (if (pos? size) (quot (- to from) size) 0)]
-    (loop [k 0 at from samples (transient []) hints (transient []) intensities (transient []) first-lit? false]
-      (if (< k n)
-        (let [[sample hint intensity colour-max]
-              (reduce (fn [[sample hint intensity colour-max at] {:keys [field octets colour?]}]
-                        (let [octets (long octets)
-                              at (long at)
-                              v (read-value b at octets (#{:x :y} field))]
-                          [(if-let [i (index field)] (assoc sample i v) sample)
-                           (if (= :hint field) v hint)
-                           (if (= :intensity field) v intensity)
-                           (if colour? (max (long colour-max) v) colour-max)
-                           (+ at octets)]))
-                      [[0 0 0 0 0] nil nil 0 at]
-                      fields)
-              lit? (and (pos? (bit-shift-right (long colour-max) (colour-shift hint)))
+  (let [^Plan plan (or (:plan layout) (plan (:fields layout)))
+        {:keys [size hint? intensity?]} plan
+        size (long size)
+        hint-format (some #(when (= :hint (:field %)) (:prm %)) (:fields layout))
+        count-n (if (pos? size) (quot (- to from) size) 0)]
+    ;; One scratch array for every sample: x y r g b, the hint, the
+    ;; intensity (-1 when the layout has none) and the brightest colour
+    (loop [k 0 at from samples (transient []) hints (transient []) intensities (transient []) first-lit? false
+           ^longs sample (long-array 8)]
+      (if (< k count-n)
+        (let [_ (read-sample! b at plan sample)
+              hint (when (>= (aget sample 5) 0) (aget sample 5))
+              intensity (when (>= (aget sample 6) 0) (aget sample 6))
+              lit? (and (pos? (bit-shift-right (aget sample 7) (colour-shift hint)))
                         (not (blanked? hint hint-format intensity)))]
           (recur (inc k) (+ at size)
-                 (conj! samples sample)
+                 (conj! samples [(aget sample 0) (aget sample 1) (aget sample 2) (aget sample 3) (aget sample 4)])
                  (if hint? (conj! hints hint) hints)
                  (if intensity? (conj! intensities intensity) intensities)
-                 (if (zero? k) lit? first-lit?)))
+                 (if (zero? k) lit? first-lit?)
+                 sample))
         (cond-> {:samples (persistent! samples)
                  :first-lit? first-lit?
                  :leftover (if (pos? size) (rem (- to from) size) (- to from))}
@@ -362,11 +415,26 @@
           (update :pipeline conj :dcm-err)
           (assoc :accept? false :void? true))))))
 
+(def ^:private ^java.util.concurrent.ConcurrentHashMap layouts
+  ;; A sender repeats its configuration (Stream §2.2: present every 200 ms
+  ;; or 250 ms, and a sender may send it with every message): its layout
+  ;; is worked out once. A rig has a few tag arrays; the cap only bounds a
+  ;; sender that keeps changing them
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- layout-of [tags]
+  (let [tags (vec tags)]
+    (or (.get layouts tags)
+        (let [l (field-layout tags)]
+          (when (> (.size layouts) 256) (.clear layouts))
+          (.put layouts tags l)
+          l))))
+
 (defn- route
   "Channel c after a routed configuration in msg, with the problems and
    events it brings."
   [c {:keys [cfl service-id service-mode tags timestamp]}]
-  (let [layout (field-layout tags)
+  (let [layout (layout-of tags)
         sdm (bit-and (bit-shift-right (long cfl) 4) 3)
         config [service-id service-mode tags sdm]
         changed? (and (:open? c) (not= config (:config c)))
@@ -847,13 +915,20 @@
    the ISP-DB25 red, green and blue aren't drawn."
   [{:keys [samples depths hints intensities]}]
   (when samples
-    (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} depths]
-      (into []
-            (map-indexed
-             (fn [i [x y r g b]]
-               (let [hint (when hints (nth hints i))
-                     shift (colour-shift hint)
-                     dark? (blanked? hint hint-format (when intensities (nth intensities i)))
-                     colour (fn [v bits] (if dark? 0.0 (unit-unsigned (bit-shift-right (long v) shift) bits)))]
-                 [(unit-signed x xb) (unit-signed y yb) (colour r rb) (colour g gb) (colour b bb)])))
-            samples))))
+    (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} depths
+          xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
+          n (count samples)]
+      ;; A loop, not a map over closures: this runs for every frame a unit
+      ;; receives, on its receiving thread
+      (loop [i 0 out (transient [])]
+        (if (< i n)
+          (let [s (nth samples i)
+                hint (when hints (nth hints i))
+                shift (colour-shift hint)
+                dark? (blanked? hint hint-format (when intensities (nth intensities i)))]
+            (recur (inc i)
+                   (conj! out [(unit-signed (long (nth s 0)) xb) (unit-signed (long (nth s 1)) yb)
+                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 2)) shift) rb))
+                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 3)) shift) gb))
+                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 4)) shift) bb))])))
+          (persistent! out))))))

@@ -31,6 +31,13 @@
       (into [] (subvec v (- c (long n))))
       v)))
 
+(defn- keep-last
+  "q with x added, cut to its last n items: q is a PersistentQueue, so the
+   cut is O(1) and the datagrams it drops can be collected."
+  [q n x]
+  (let [q (conj q x)]
+    (if (> (count q) (long n)) (pop q) q)))
+
 (defn- fps-ema
   "Frames per second, smoothed over about ten frames."
   [old dt-ns]
@@ -132,7 +139,9 @@
          unit {:name unit-name
                :unit-id (or (:unit-id opts) (hello/unit-id (str unit-name ":" (.getLocalPort socket))))
                :services (or (:services opts) [{:id 1 :name "Laser" :default? true}])}
-         received (atom [])
+         ;; Every datagram for tests; the app keeps a few (:keep), in a
+         ;; queue, so a long show neither grows the heap nor copies on each
+         received (atom (if keep-n clojure.lang.PersistentQueue/EMPTY []))
          arrived (atom 0)
          streams (atom {})
          hellos (atom [])
@@ -163,7 +172,9 @@
                                  (when-not (and respond? (answer-hello! socket pkt bytes unit hellos))
                                    ;; Recorded first, so a datagram that breaks
                                    ;; the decoder still counts, and check sees it
-                                   (swap! received conj-kept keep-n d)
+                                   (if keep-n
+                                     (swap! received keep-last keep-n d)
+                                     (swap! received conj d))
                                    (swap! arrived inc)
                                    (when on-datagram (on-datagram d))
                                    (let [[msg st] (wire/decode-step @state d)]

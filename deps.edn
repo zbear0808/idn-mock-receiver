@@ -74,6 +74,12 @@
                    "--enable-native-access=ALL-UNNAMED"]
         :main-opts ["-m" "idn-mock.sim.main"]}
 
+;; The mock's own latency and throughput, IDN and an add-on's kind
+  ;; (dev/latency.clj): clj -M:<platform>:latency [--seconds S] [--points N]
+  :latency {:extra-paths ["dev" "test"]
+            :jvm-opts ["-Djavafx.enablePreview=true" "--enable-native-access=ALL-UNNAMED"]
+            :main-opts ["-m" "latency"]}
+
   ;; A show to record without laser-show (dev/demo_show.clj):
   ;; clj -M:demo [scene] [seconds] [host]
   :demo {:extra-paths ["dev" "test"]

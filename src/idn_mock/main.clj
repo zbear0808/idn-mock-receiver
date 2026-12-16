@@ -110,7 +110,8 @@ finds the one on 7255, and a sender reaches the others by their port.")
         rec (when-let [path (:record opts)] (record/recorder path))
         u (try (units/start! (cond->> (unit-specs opts)
                                rec (map-indexed (fn [i spec] (assoc spec :on-record (record/hook rec i)))))
-                             (select-keys opts [:host :port :name :services]))
+                             ;; The app reads only :streams: a few datagrams are kept
+                             (merge {:keep 64} (select-keys opts [:host :port :name :services])))
                (catch Exception e
                  (println (.getMessage e))
                  (System/exit 1)))

@@ -93,11 +93,12 @@
 
 (defn units-status
   "The status line over several units: their count and each kind's totals."
-  [rxs]
-  (str/join "   " (cons (str (count rxs) " units")
-                        (for [[k us] (group-by kinds/of rxs)
-                              :when (:totals k)]
-                          ((:totals k) us)))))
+  ([rxs] (units-status rxs (group-by kinds/of rxs)))
+  ([rxs by-kind]
+   (str/join "   " (cons (str (count rxs) " units")
+                         (for [[k us] by-kind
+                               :when (:totals k)]
+                           ((:totals k) us))))))
 
 (defn- start-status! [^Label label text-fn]
   (on-pulse! label (fn []
@@ -139,7 +140,8 @@
              :root {:fx/type :border-pane
                     :style "-fx-background-color: #121212;"
                     :top (status-label :status (if several?
-                                                 #(units-status rxs)
+                                                 (let [by-kind (group-by kinds/of rxs)]
+                                                   #(units-status rxs by-kind))
                                                  #(units/status (first rxs))))
                     :center {:fx/type :scroll-pane
                              :fit-to-width true
@@ -169,11 +171,14 @@
                    :stream-keys (mapv #(stream-keys @(:streams %)) rxs)
                    :on-close on-close})
         renderer (fx/create-renderer :middleware (fx/wrap-map-desc root))]
-    ;; Every frame swaps :streams, but the canvases change only with the channels
+    ;; Every frame swaps :streams, but the canvases change only with the
+    ;; channels. The watch runs on the unit's receiving thread for every
+    ;; frame: it allocates nothing unless the channels changed
     (doseq [[i rx] (map-indexed vector rxs)]
       (add-watch (:streams rx) ::viewer
                  (fn [_ _ old new]
-                   (when-not (= (count old) (count new) (count (merge old new)))
+                   (when-not (and (= (count old) (count new))
+                                  (reduce-kv (fn [_ k _] (if (contains? old k) true (reduced false))) true new))
                      (swap! *ui assoc-in [:stream-keys i] (stream-keys new))))))
     (fx/mount-renderer *ui renderer)
     (fn []

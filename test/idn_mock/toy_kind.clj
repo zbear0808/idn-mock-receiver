@@ -12,11 +12,16 @@
 (set! *warn-on-reflection* true)
 
 (defn points
-  "A datagram's quintets as LaserPoints."
+  "A datagram's quintets as LaserPoints. A loop over the buffer: this runs
+   for every frame, on the receiving thread (docs/ADDONS.md §8)."
   [^bytes b]
-  (let [bb (ByteBuffer/wrap b)]
-    (vec (repeatedly (quot (alength b) 20)
-                     (fn [] (vec (repeatedly 5 #(double (.getFloat bb)))))))))
+  (let [bb (ByteBuffer/wrap b)
+        n (quot (alength b) 20)]
+    (loop [i 0 out (transient [])]
+      (if (< i n)
+        (recur (inc i) (conj! out [(double (.getFloat bb)) (double (.getFloat bb)) (double (.getFloat bb))
+                                   (double (.getFloat bb)) (double (.getFloat bb))]))
+        (persistent! out)))))
 
 (defn datagram
   "LaserPoints as a datagram, for tests."
@@ -33,7 +38,10 @@
   (let [address (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))
         s (DatagramSocket. nil)
         _ (try
-            (doto s (.setSoTimeout 50) (.bind (InetSocketAddress. address (int port))))
+            ;; A large receive buffer, so a burst isn't dropped while a frame
+            ;; is decoded; the timeout only lets the loop see the socket close
+            (doto s (.setSoTimeout 50) (.setReceiveBufferSize (* 4 1024 1024))
+                    (.bind (InetSocketAddress. address (int port))))
             (catch Exception e (.close s) (throw e)))
         streams (atom {})
         arrived (atom 0)

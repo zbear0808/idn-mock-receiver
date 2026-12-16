@@ -178,7 +178,7 @@ clj -M:<platform>:sim render [options]
                                              to-file (when rec (record/hook rec i))]
                                          (assoc spec :on-record (if to-file (fn [d] (to-feed d) (to-file d)) to-feed))))
                                      specs)
-                        {:host host})]
+                        {:host host :keep 64})]
     (live/start! feed (map record/unit-entry (:units u)))
     (when rec (record/start! rec (:units u)))
     {:units u :feed feed :recorder rec}))
