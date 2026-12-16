@@ -24,3 +24,10 @@ the layout and commands. Always add a platform alias (`:mac`, `:mac-arm`, `:win`
   recording hook or the replay events updates `docs/ADDONS.md` in the same
   commit. §7 of the guide is `test/idn_mock/toy_kind.clj` (`addons-test`
   checks it). Device-specific kinds live in add-ons, not here.
+- **Latency:** a unit's receiving path (packet → reply → `:streams`) and
+  the live feed are hot: no per-sample laziness, closures, map
+  destructuring, reflection or boxed maths, nothing slow under a lock,
+  nothing waiting on a timer that a socket or queue could wake. Measure with
+  `clj -M:<platform>:latency` before and after a change to `wire`,
+  `receiver`, `units`, `unit.api`, `sim.live` or the viewer's watch, and say
+  what it showed in the commit.

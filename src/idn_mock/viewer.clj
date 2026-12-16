@@ -173,7 +173,7 @@
         renderer (fx/create-renderer :middleware (fx/wrap-map-desc root))]
     ;; Every frame swaps :streams, but the canvases change only with the
     ;; channels. The watch runs on the unit's receiving thread for every
-    ;; frame: it allocates nothing unless the channels changed
+    ;; frame: it walks the keys, and copies nothing unless they changed
     (doseq [[i rx] (map-indexed vector rxs)]
       (add-watch (:streams rx) ::viewer
                  (fn [_ _ old new]

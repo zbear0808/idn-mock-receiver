@@ -538,3 +538,69 @@ python3 -c "import socket,struct; socket.socket(socket.AF_INET,socket.SOCK_DGRAM
 ```
 
 A red line appears on Bench's canvas.
+
+## 8. Performance
+
+A unit sits between a sender and what it is checking: time the mock spends
+is latency the sender sees, in its replies and its pacing, and time before
+a frame reaches `:streams` is time before the window shows it. Keep the
+path from a packet arriving to its frame in `:streams`, and to any reply
+the sender waits on, short and free of waits.
+
+**The receiving thread**
+
+- Block in `receive` or `read`. The socket timeout is only for noticing
+  that the socket closed: data wakes the thread at once, so 50 ms is fine.
+  Never poll on a timer for work that arrives on a socket or a queue.
+- Give a UDP socket a large receive buffer
+  (`.setReceiveBufferSize`, 4 MB as §7 does), so a burst isn't dropped
+  while a frame is decoded.
+- Set `TCP_NODELAY` on TCP sockets, and flush after each reply. Without
+  it, a small reply can wait tens of milliseconds for the sender's
+  delayed ACK.
+- Reply before anything the reply doesn't need: decode, check and
+  `swap!` after the reply has gone, when the protocol allows.
+- Nothing slow under a lock that the receiving thread takes: no I/O, no
+  logging, no decoding that could happen outside it.
+- Call the recording hook (§4) and go on: it only queues.
+
+**Decoding**
+
+The contract's points are vectors of doubles, `[[x y r g b] …]`: that is
+the one allocation a frame needs. Build them with a `loop` and a transient
+vector, as §7 does. On a per-sample path, avoid:
+
+- lazy sequences, `map`/`map-indexed` with closures, `repeatedly`;
+- destructuring a map per sample (read arrays or record fields instead);
+- a `loop` as a `let` binding's value: Clojure compiles it to a function
+  and boxes its result; make it the body, or a function of its own;
+- reflection and boxed maths: set `*warn-on-reflection*` in every file,
+  and check once with `(set! *unchecked-math* :warn-on-boxed)`;
+- `format` and `str` unless there is a problem to report.
+
+Work out what depends on a configuration once per configuration, not per
+packet: a sample layout, a cipher, a key.
+
+**What the mock calls**
+
+| Call | How often | Keep it |
+|---|---|---|
+| `:status` | Every frame the window draws, about 60 a second | Reading atoms and counters; no decoding, no locks the receiving thread holds |
+| `:stream-label` | When a stream's state changes | Cheap |
+| Watches on `:streams` | Every `swap!`, on your receiving thread | The viewer's checks the streams' keys, and does more only when they changed |
+| `:replay` `:step` | Every record, on the live preview's thread for the unit (one per unit) and in `sim render` | As fast as your live decoder: it is the same work again |
+
+Swap `:streams` once per frame, not once per packet of it, and not at all
+when nothing changed: the viewer redraws a canvas whenever its state isn't
+`identical?` to the last one it drew.
+
+**Measuring**
+
+`clj -M:<platform>:latency` in the mock's checkout (`dev/latency.clj`)
+sends frames to an IDN unit and to §7's kind on loopback and reports, for
+each, the time from a datagram leaving the sender to its frame in
+`:streams` and to its event in the live feed (p50, p99, p99.9, max), the
+frames a second a unit takes, and the bytes each of the mock's threads
+allocates per frame. Copy it for your kind: start the unit through
+`units/start!`, watch `:streams`, and send what your sender sends. Measure
+before and after a change, on a quiet machine.

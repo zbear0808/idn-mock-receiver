@@ -78,7 +78,8 @@ clj -M:<platform>:run --addon acme.jar --unit acme/thing:Bench --unit Left
 
 [docs/ADDONS.md](docs/ADDONS.md) is the guide to writing one: the kind
 contract, the descriptor, recording and replay, installing, what each
-failure message means, testing, and a complete minimal kind.
+failure message means, testing, a complete minimal kind, and how to keep a
+kind fast.
 
 In laser-show, **Scan** finds it (on macOS the broadcast scan reaches a mock on
 the same machine), or add an IDN projector at its address and port 7255.
@@ -120,6 +121,7 @@ clj -M:<platform>:test                      # decoder, rules, Hello replies, rec
 clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
 clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
+clj -M:<platform>:latency                   # the mock's own latency and throughput, IDN and an add-on kind
 clj -M:<platform>:test:interop:dev:snapshot out.png   # the viewer, headless, as a PNG
 clj -M:kondo --lint src test gpu gpu-test interop dev --parallel --fail-level warning
 clj -T:build uber :platform :<platform>     # target/idn-mock-receiver-<version>-standalone.jar
