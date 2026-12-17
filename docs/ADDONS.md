@@ -577,6 +577,12 @@ vector, as §7 does. On a per-sample path, avoid:
   and boxes its result; make it the body, or a function of its own;
 - reflection and boxed maths: set `*warn-on-reflection*` in every file,
   and check once with `(set! *unchecked-math* :warn-on-boxed)`;
+- an unhinted number parameter on a function the loop calls,
+  `(defn u8 [^bytes b i] …)`: the call boxes its argument every time, and
+  neither warning reports it. Hint every number parameter on the per-sample
+  path `^long` or `^double` (`(defn u8 ^long [^bytes b ^long i] …)`);
+  an allocation profile (JFR's `jdk.ObjectAllocationSample`) shows any
+  `java.lang.Long` or `Double` you didn't mean to make;
 - `format` and `str` unless there is a problem to report.
 
 Work out what depends on a configuration once per configuration, not per

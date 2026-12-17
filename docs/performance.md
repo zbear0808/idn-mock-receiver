@@ -69,6 +69,47 @@ path is now mostly the network stack.
 - **The guide's kind** reads its points in a loop and has a 4 MB socket
   buffer: add-on authors copy it.
 
+## Decoding straight into points
+
+Later (`c9bc624`): the receiving path (decode-step's `:samples? false`, used
+by the receiver and `sim.replay`) builds each LaserPoint from the sample's
+octets, with 8-bit colours from a table of boxed fractions, instead of a raw
+`[x y r g b]` vector of boxed longs that `points` then converted. The
+queries, `check` and the reference tests still get raw `:samples`. And
+`u8`'s index was an unhinted parameter: passing it a primitive boxed a Long
+for every octet of every sample, which `*warn-on-boxed*` doesn't report.
+
+Same machine, load 2 to 3, alternating with the commit before:
+
+| 200-sample frame | Before | After |
+|---|---|---|
+| Decode and points, CPU | 35.7 µs | 21.3 µs |
+| Decode and points, allocated | 138 KB | 50 KB |
+| Receiving thread, allocated a frame | 114 KB | 57 KB |
+| Datagram → `:streams`, p50 / p99.9 | 85 µs / 3.8–8 ms | 68 µs / 0.6–2.5 ms |
+| Frames a second one unit takes | 9.5–11k | 12–13k |
+
+What allocation is left on the receiving path is the points themselves:
+per point its vector, the vector's array and two boxed doubles (x, y).
+
+### Tried, not kept: boxed x and y from tables
+
+Every 16-bit X or Y as a `Double` built once (a 65,536-entry table, about
+1.5 MB), so a point allocates only its vector and array. Over 200,000
+200-sample frames, with the newest 8 frames' points kept live as `:streams`
+keeps them:
+
+| | Without | With |
+|---|---|---|
+| Decode and points, CPU | 21.2–22.1 µs | 21.1–21.5 µs |
+| Allocated a frame | 50 KB | 41 KB |
+| Young collections / time in them | 29–30 / 24–28 ms | 22 / 20–23 ms |
+
+No faster (a table lookup costs about what boxing does, and can miss the
+cache), 19% less allocation, a quarter fewer 1 ms collections: about 0.02 µs
+a frame. Not worth 1.5 MB of heap and the code. The add-on's FB4 decoder
+measured the same (no faster, 26% less allocation).
+
 ## Left alone
 
 - Points are vectors of boxed doubles, `[[x y r g b] …]`: about 200 bytes
