@@ -177,7 +177,7 @@
                                      (swap! received conj d))
                                    (swap! arrived inc)
                                    (when on-datagram (on-datagram d))
-                                   (let [[msg st] (wire/decode-step @state d)]
+                                   (let [[msg st] (wire/decode-step @state d {:samples? false})]
                                      (vreset! state st)
                                      (when respond?
                                        (ack! socket pkt msg bytes acks))

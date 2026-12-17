@@ -63,7 +63,7 @@
   [ustate unit {:keys [address port ns] :as d}]
   (let [sender [address port]
         [ustate events] (expire ustate [] ns)
-        [msg wire-state] (wire/decode-step (:wire ustate) d)
+        [msg wire-state] (wire/decode-step (:wire ustate) d {:samples? false})
         ustate (-> ustate (assoc :wire wire-state) (assoc-in [:last-ns sender] ns))
         ch (:channel-id msg)
         [ustate events] (if (:timed-out? msg)

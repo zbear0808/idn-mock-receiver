@@ -441,3 +441,59 @@
       (is (not (wire/closed? (decode opened (p/packet 0x44 2) (frame 7)))) "opened again after it")
       (is (not (wire/closed? (decode (p/packet 0x44 1)))) "no connection to close")
       (is (not (wire/closed? []))))))
+
+;; The receiving path decodes straight into points (decode-step's
+;; :samples? false); everything else reads raw samples and makes points from
+;; them. Both must give the same points, to the bit, and the same message
+
+(def ^:private tag-pool
+  "Tags of every kind decode-points reads or skips (no aborting ones): X, Y,
+   precision, ISP red green blue, another colour, hints in both formats,
+   intensity, another intensity-like tag, a NOP, a Break, Voids."
+  [0x4200 0x4210 0x4010 0x527E 0x5214 0x51CC 0x5101 0x4100 0x4101 0x5C10 0x5C00 0x4000 0x1000 0x0000])
+
+(defn- shuffle-with [^java.util.Random r xs]
+  (let [l (java.util.ArrayList. ^java.util.Collection xs)] (java.util.Collections/shuffle l r) (vec l)))
+
+(defn- rand-nth-with [^java.util.Random r xs] (nth xs (.nextInt r (count xs))))
+
+(defn- random-tags [^java.util.Random r]
+  (let [n (+ 3 (.nextInt r 8))
+        core (shuffle-with r [0x4200 0x4210 (rand-nth-with r [0x527E 0x5214 0x51CC 0x5101])])
+        extra (repeatedly n #(rand-nth-with r tag-pool))
+        tags (vec (concat core extra))]
+    (if (odd? (count tags)) (conj tags 0x0000) tags)))
+
+(defn- bits [pts] (mapv (fn [p] (mapv #(Double/doubleToRawLongBits (double %)) p)) pts))
+
+(defn- both-ways [datagrams]
+  (let [run (fn [opts] (first (reduce (fn [[ms st] d] (let [[m s] (wire/decode-step st d opts)] [(conj ms m) s]))
+                                      [[] {}] datagrams)))]
+    [(run {:samples? true}) (run {:samples? false})]))
+
+(deftest points-straight-from-the-octets-test
+  (let [r (java.util.Random. 20261215)
+        frames (atom 0)]
+    (dotimes [i 400]
+      (let [tags (random-tags r)
+            n (.nextInt r 40)
+            octets (fn [k] (vec (repeatedly k #(.nextInt r 256))))
+            data (octets (+ (* n 12) (.nextInt r 3)))
+            ;; A whole frame, then the same as a first fragment and a sequel
+            cut (if (seq data) (.nextInt r (count data)) 0)
+            ds [(p/packet 0x40 (+ 1 (* 3 i)) (p/message {:ts (* 1000 i) :config {:tags tags} :data data}))
+                (p/packet 0x40 (+ 2 (* 3 i)) (p/message {:chunk 0x03 :ts (+ 1000000 (* 1000 i)) :config {:tags tags} :data (subvec data 0 cut)}))
+                (p/packet 0x40 (+ 3 (* 3 i)) (p/message {:chunk 0xC0 :ts (+ 1000001 (* 1000 i)) :cclf true :data (subvec data cut)}))]
+            [raw fast] (both-ways (map-indexed (fn [j b] (p/datagram b (* (+ (* 3 i) j) ms))) ds))]
+        (doseq [[a b] (map vector raw fast)]
+          (when (:frame? a) (swap! frames inc))
+          (is (= (bits (wire/points a)) (bits (:points b)) (bits (wire/points b))) (str "points, tags " tags))
+          (is (= (dissoc a :samples :hints :intensities) (dissoc b :points)) (str "the message, tags " tags)))))
+    (is (< 300 @frames) "most of them are frames")))
+
+(deftest points-straight-from-the-reference-datagrams-test
+  (doseq [f ["discrete-mode-121.bin" "discrete-mode-123.bin" "discrete-mode-125.bin" "discrete-mode-127.bin"]]
+    (let [d {:port 40119 :ns 0 :bytes (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str "test-resources/idn-reference/" f))))}
+          [[a] [b]] (both-ways [d])]
+      (is (= (bits (wire/points a)) (bits (:points b))) f)
+      (is (= (dissoc a :samples :hints :intensities) (dissoc b :points)) f))))

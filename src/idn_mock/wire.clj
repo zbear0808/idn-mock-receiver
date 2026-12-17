@@ -76,7 +76,7 @@
    per channel."
   100000)
 
-(defn- u8 ^long [^bytes b i] (bit-and (aget b (int i)) 0xFF))
+(defn- u8 ^long [^bytes b ^long i] (bit-and (aget b (int i)) 0xFF))
 
 (defn- u16 ^long [^bytes b i] (bit-or (bit-shift-left (u8 b i) 8) (u8 b (inc (long i)))))
 
@@ -244,6 +244,74 @@
           (when (and (aget colour j) (> v (aget sample 7))) (aset sample 7 v))
           (recur (inc j)))))))
 
+(defn- depths
+  "{field bits} of the fields points reads."
+  [{:keys [fields]}]
+  (into {} (keep (fn [{:keys [field octets prm]}]
+                   (case field
+                     (:x :y :r :g :b :intensity) [field (* 8 (long octets))]
+                     :hint [:hint-format prm]
+                     nil)))
+        fields))
+
+(defn- unit-signed ^double [^long v ^long bits]
+  (Math/max -1.0 (Math/min 1.0 (/ (double v) (double (dec (bit-shift-left 1 (dec bits))))))))
+
+(defn- unit-unsigned ^double [^long v ^long bits]
+  (/ (double v) (double (dec (bit-shift-left 1 bits)))))
+
+(def ^:private ^"[Ljava.lang.Object;" unit-8
+  ;; An 8-bit colour as a boxed fraction, each built once: a point boxes
+  ;; only what isn't one of these (Stream §3.4.8, as unit-unsigned)
+  (object-array (map #(unit-unsigned % 8) (range 256))))
+
+(defn- colour-value
+  "A colour field's raw value v of bits, shifted by the hint's scale, as a
+   fraction; 0.0 when dark."
+  [^long v ^long shift ^long bits dark?]
+  (cond dark? 0.0
+        (== bits 8) (aget unit-8 (bit-shift-right v shift))
+        :else (unit-unsigned (bit-shift-right v shift) bits)))
+
+(defn- decode-points
+  "The samples in octets from..to of b, laid out as layout, straight into
+   LaserPoints, as points makes them from decode-samples's raw values:
+   {:points [[x y r g b] …] :sample-count :first-lit? :leftover}. For the
+   receiving path, which keeps only points: no raw sample is built."
+  [^bytes b ^long from ^long to layout]
+  (let [^Plan plan (or (:plan layout) (plan (:fields layout)))
+        size (.-size plan)
+        {xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} (or (:depths layout) (depths layout))
+        xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
+        format-1? (= 1 hint-format)
+        ;; The first-lit rule reads the first hint tag's format, points
+        ;; the last's (depths): they differ only for a layout with two
+        ;; hint tags of different formats, kept as decode-samples has it
+        lit-format-1? (= 1 (some #(when (= :hint (:field %)) (:prm %)) (:fields layout)))
+        count-n (if (pos? size) (quot (- to from) size) 0)
+        ^longs sample (long-array 8)]
+    (loop [k 0 at from out (transient []) first-lit? false]
+      (if (< k count-n)
+        (let [_ (read-sample! b at plan sample)
+              hint (aget sample 5)
+              intensity (aget sample 6)
+              ;; As colour-shift and blanked? read them, without boxing
+              shift (if (>= hint 0) (* 2 (bit-and (bit-shift-right hint 6) 3)) 0)
+              shut? (and (>= hint 0) (zero? (bit-and hint 1)))
+              dark? (or (and shut? format-1?) (zero? intensity))
+              lit? (and (pos? (bit-shift-right (aget sample 7) shift))
+                        (not (or (and shut? lit-format-1?) (zero? intensity))))]
+          (recur (inc k) (+ at size)
+                 (conj! out [(unit-signed (aget sample 0) xb) (unit-signed (aget sample 1) yb)
+                             (colour-value (aget sample 2) shift rb dark?)
+                             (colour-value (aget sample 3) shift gb dark?)
+                             (colour-value (aget sample 4) shift bb dark?)])
+                 (if (zero? k) lit? first-lit?)))
+        {:points (persistent! out)
+         :sample-count count-n
+         :first-lit? first-lit?
+         :leftover (if (pos? size) (rem (- to from) size) (- to from))}))))
+
 (defn- decode-samples
   "The samples in octets from..to of b, laid out as layout: {:samples [[x y
    r g b] …] (raw values; a field the layout lacks is 0) :hints :intensities
@@ -278,16 +346,6 @@
                  :leftover (if (pos? size) (rem (- to from) size) (- to from))}
           hint? (assoc :hints (persistent! hints))
           intensity? (assoc :intensities (persistent! intensities)))))))
-
-(defn- depths
-  "{field bits} of the fields points reads."
-  [{:keys [fields]}]
-  (into {} (keep (fn [{:keys [field octets prm]}]
-                   (case field
-                     (:x :y :r :g :b :intensity) [field (* 8 (long octets))]
-                     :hint [:hint-format prm]
-                     nil)))
-        fields))
 
 
 ;; One channel message (Stream §2), its structure only
@@ -361,12 +419,12 @@
 (defn- frame-problems
   "Stream §6.2: a non-empty frame has at least 2 samples, a whole number of
    them, and an invisible first one."
-  [{:keys [samples leftover first-lit?]} size]
+  [{:keys [sample-count leftover first-lit?]} size]
   (cond-> []
     (pos? (long leftover))
     (conj (problem :frame "%d octets after the last whole %d-octet sample (Stream §6.2)" leftover size))
 
-    (= 1 (count samples))
+    (= 1 (long sample-count))
     (conj (problem :frame "one sample: a frame has a start and an end point (Stream §6.2)"))
 
     first-lit?
@@ -376,15 +434,17 @@
   "msg with the frame in octets from..to of b decoded by the channel's
    layout, its problems and events added."
   [msg ^bytes b from to {:keys [layout]}]
-  (let [decoded (decode-samples b from to layout)
+  (let [decoded (if (::points-only? msg)
+                  (decode-points b from to layout)
+                  (let [d (decode-samples b from to layout)] (assoc d :sample-count (count (:samples d)))))
         size (sample-size layout)
         found (frame-problems decoded size)]
     (cond-> (-> msg
-                (merge (dissoc decoded :leftover :first-lit?))
-                (assoc :frame? true :depths (depths layout))
+                (merge (dissoc decoded :leftover :first-lit? :sample-count))
+                (assoc :frame? true :depths (or (:depths layout) (depths layout)))
                 (update :problems into found))
       (pos? (long (:leftover decoded))) (update :pipeline conj :pvl-err)
-      (= 1 (count (:samples decoded))) (update :pipeline conj :mcl-err))))
+      (= 1 (long (:sample-count decoded))) (update :pipeline conj :mcl-err))))
 
 (defn- chunk-checks
   "Problems with a wave or frame chunk's flags, mode and SCM on channel c,
@@ -425,7 +485,8 @@
 (defn- layout-of [tags]
   (let [tags (vec tags)]
     (or (.get layouts tags)
-        (let [l (field-layout tags)]
+        (let [l (field-layout tags)
+              l (if (:fields l) (assoc l :depths (depths l)) l)]
           (when (> (.size layouts) 256) (.clear layouts))
           (.put layouts tags l)
           l))))
@@ -671,8 +732,13 @@
    command keeps its :payload, nil when empty); a frame
    (single or reassembled from fragments) has :frame? and its :samples.
    :closed-channels are those a close shut; :ack the acknowledgement to
-   send for a 0x41 or 0x45 (Hello §6.3)."
-  [state {:keys [address port ns ^bytes bytes] :as d}]
+   send for a 0x41 or 0x45 (Hello §6.3).
+
+   opts :samples? false (default true): a frame has its :points instead of
+   its raw :samples, :hints and :intensities; for a receiver, which keeps
+   only points (wire/points reads either)."
+  ([state d] (decode-step state d nil))
+  ([state {:keys [address port ns ^bytes bytes] :as d} {:keys [samples?] :or {samples? true}}]
   (let [n (alength bytes)
         sender (if address [address port] port)
         base (assoc (dissoc d :bytes) :cmd nil :seq nil :problems [] :input #{} :pipeline #{})]
@@ -764,8 +830,9 @@
                    (or s {})]
 
                   :else
-                  (process-message (assoc base :bytes payload) parsed (or s {})))
-                msg (dissoc msg :bytes)
+                  (process-message (cond-> (assoc base :bytes payload) (not samples?) (assoc ::points-only? true))
+                                   parsed (or s {})))
+                msg (dissoc msg :bytes ::points-only?)
                 new? (and s' (nil? s))
                 msg (cond-> msg new? (-> (assoc :new-connection? true) (update :input conj :new)))
                 s' (when s' (assoc s' :seq (if (or ahead? (nil? (:seq s'))) sq (:seq s'))
@@ -792,7 +859,7 @@
             [(update msg :closed-channels #(some-> % distinct vec))
              (if (or closing? (nil? s'))
                (update state :senders dissoc sender)
-               (assoc-in state [:senders sender] s'))]))))))
+               (assoc-in state [:senders sender] s'))])))))))
 
 (defn expire
   "state with the senders that sent nothing for the link timeout (Hello
@@ -896,15 +963,10 @@
 
 ;; LaserPoints
 
-(defn- unit-signed ^double [^long v ^long bits]
-  (Math/max -1.0 (Math/min 1.0 (/ (double v) (double (dec (bit-shift-left 1 (dec bits))))))))
-
-(defn- unit-unsigned ^double [^long v ^long bits]
-  (/ (double v) (double (dec (bit-shift-left 1 bits)))))
-
 (defn points
   "A frame message's samples as LaserPoints [x y r g b]: x and y in -1..1,
-   colours in 0..1. nil when it has no samples.
+   colours in 0..1: its :points when decode-step made them, else from its
+   raw :samples. nil when it has neither.
 
    Stream §3.4.7: X and Y are left-aligned signed numbers, the most negative
    -10 V, the most positive +10 V; they are scaled by 127 (8 bits) or 32767
@@ -913,8 +975,10 @@
    power of its CSCL bits, and in format 1 a clear SHT bit closes the
    shutter; an intensity of 0 blanks the beam (§3.4.9). Colours other than
    the ISP-DB25 red, green and blue aren't drawn."
-  [{:keys [samples depths hints intensities]}]
-  (when samples
+  [{:keys [points samples depths hints intensities]}]
+  (if points
+    points
+   (when samples
     (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} depths
           xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
           n (count samples)]
@@ -931,4 +995,4 @@
                                (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 2)) shift) rb))
                                (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 3)) shift) gb))
                                (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 4)) shift) bb))])))
-          (persistent! out))))))
+          (persistent! out)))))))
