@@ -284,10 +284,6 @@
         {xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} (or (:depths layout) (depths layout))
         xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
         format-1? (= 1 hint-format)
-        ;; The first-lit rule reads the first hint tag's format, points
-        ;; the last's (depths): they differ only for a layout with two
-        ;; hint tags of different formats, kept as decode-samples has it
-        lit-format-1? (= 1 (some #(when (= :hint (:field %)) (:prm %)) (:fields layout)))
         count-n (if (pos? size) (quot (- to from) size) 0)
         ^longs sample (long-array 8)]
     (loop [k 0 at from out (transient []) first-lit? false]
@@ -300,7 +296,7 @@
               shut? (and (>= hint 0) (zero? (bit-and hint 1)))
               dark? (or (and shut? format-1?) (zero? intensity))
               lit? (and (pos? (bit-shift-right (aget sample 7) shift))
-                        (not (or (and shut? lit-format-1?) (zero? intensity))))]
+                        (not dark?))]
           (recur (inc k) (+ at size)
                  (conj! out [(unit-signed (aget sample 0) xb) (unit-signed (aget sample 1) yb)
                              (colour-value (aget sample 2) shift rb dark?)
@@ -323,7 +319,10 @@
   (let [^Plan plan (or (:plan layout) (plan (:fields layout)))
         {:keys [size hint? intensity?]} plan
         size (long size)
-        hint-format (some #(when (= :hint (:field %)) (:prm %)) (:fields layout))
+        ;; With two hint tags, a sample's hint is the last one's octet
+        ;; (read-sample!), so its format is the last tag's too, as depths
+        ;; has it for points (Stream §3.4.6 doesn't say; one rule for both)
+        hint-format (:hint-format (or (:depths layout) (depths layout)))
         count-n (if (pos? size) (quot (- to from) size) 0)]
     ;; One scratch array for every sample: x y r g b, the hint, the
     ;; intensity (-1 when the layout has none) and the brightest colour

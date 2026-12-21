@@ -497,3 +497,17 @@
           [[a] [b]] (both-ways [d])]
       (is (= (bits (wire/points a)) (bits (:points b))) f)
       (is (= (dissoc a :samples :hints :intensities) (dissoc b :points)) f))))
+
+(deftest two-hint-tags-one-rule-test
+  ;; X Y R G B, a format 1 hint, then a format 0 one: a sample's hint is the
+  ;; last tag's octet, so its format is the last tag's for drawing and for
+  ;; the first-sample rule alike (they used to read different tags)
+  (let [tags [0x4200 0x4210 0x527E 0x5214 0x51CC 0x4101 0x4100 0x0000]
+        sample (fn [x r] [x 0 r 0 0 0x00 0x00])
+        b (p/packet 0x40 1 (p/message {:config {:tags tags} :data (concat (sample 0 255) (sample 50 255))}))]
+    (doseq [samples? [true false]]
+      (let [[msg] (wire/decode-step {} (p/datagram b) {:samples? samples?})
+            lit? (pos? (double (nth (first (wire/points msg)) 2)))]
+        (is lit? "format 0 (the last hint tag): the shutter stays open, the first sample is drawn lit")
+        (is (some #(re-find #"first sample is lit" (:detail %)) (:problems msg))
+            "and the rule says so, reading the same format")))))
