@@ -148,6 +148,26 @@ scorecard's counts don't depend on what the JIT inlines, which is why it
 counts with escape analysis off.
 
 
+### A message's fixed cost
+
+Then the maps every channel message builds, whatever its samples:
+`process-message` merged a `select-keys` of the message's headers, and
+`into` four problem lists through a `concat` when, for a sender that keeps
+the rules, all four are empty; `frame` merged a `dissoc` of the decoded
+frame; `route`, on every message with a configuration, built a set of the
+layout's field names, which `layout-of` now works out once per tag array.
+What they put in a message is the same, key for key.
+
+| 200-sample frame, every one with its configuration | Before | After |
+|---|---|---|
+| Scorecard `idn-decode` | 50,346 B | 45,474 B |
+| Scorecard `idn-receive`, `idn-ack`, `idn-replay` | 52–53 KB | 47–48 KB |
+| Decode, CPU a frame (escape analysis on) | 19.6–19.9 µs | 18.6–18.7 µs |
+| Decode, allocated a frame (escape analysis on) | 50.1 KB | 45.4–45.5 KB |
+
+laser-show sends its configuration every 200 ms, not with every frame, so
+`route`'s share is smaller for it than here.
+
 ## Left alone
 
 - Points are vectors of boxed doubles, `[[x y r g b] …]`: about 200 bytes

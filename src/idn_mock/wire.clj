@@ -448,9 +448,12 @@
         size (sample-size layout)
         found (frame-problems decoded size)]
     (cond-> (-> msg
-                (merge (dissoc decoded :leftover :first-lit? :sample-count))
+                (cond-> (contains? decoded :points) (assoc :points (:points decoded))
+                        (contains? decoded :samples) (assoc :samples (:samples decoded))
+                        (contains? decoded :hints) (assoc :hints (:hints decoded))
+                        (contains? decoded :intensities) (assoc :intensities (:intensities decoded)))
                 (assoc :frame? true :depths (or (:depths layout) (depths layout)))
-                (update :problems into found))
+                (cond-> (seq found) (update :problems into found)))
       (pos? (long (:leftover decoded))) (update :pipeline conj :pvl-err)
       (= 1 (long (:sample-count decoded))) (update :pipeline conj :mcl-err))))
 
@@ -494,7 +497,12 @@
   (let [tags (vec tags)]
     (or (.get layouts tags)
         (let [l (field-layout tags)
-              l (if (:fields l) (assoc l :depths (depths l)) l)]
+              ;; What route asks of a layout on every routed message, once
+              l (if-let [fields (:fields l)]
+                  (let [names (set (map :field fields))]
+                    (assoc l :depths (depths l)
+                           :mandatory? (boolean (and (names :x) (names :y) (some :colour? fields)))))
+                  l)]
           (when (> (.size layouts) 256) (.clear layouts))
           (.put layouts tags l)
           l))))
@@ -509,10 +517,9 @@
         changed? (and (:open? c) (not= config (:config c)))
         fresh? (or (not (:open? c)) changed?)
         ;; Hello §6.3.3 CnlRted: routed to a new service or service mode
-        rerouted? (or (not (:open? c)) (not= [service-id service-mode] (take 2 (:config c))))
+        rerouted? (or (not (:open? c)) (not= [service-id service-mode] (subvec (:config c) 0 2)))
         graphic? (#{mode-graphic-continuous mode-graphic-discrete} service-mode)
-        names (set (map :field (:fields layout)))
-        mandatory? (and (names :x) (names :y) (some :colour? (:fields layout)))
+        mandatory? (:mandatory? layout)
         found (cond-> []
                 (:abort layout)
                 (conj (problem :config "tag 0x%04X is of a category the spec doesn't define: decoding SHALL abort (Stream §3.4)"
@@ -593,14 +600,19 @@
         ;; Hello §6.3.3 CCErr: any message but a void one, on a channel not routed
         closed-channel? (and (not void-chunk?) (not (:open? c)))
         msg (-> msg
-                (merge (select-keys m [:channel-id :has-config? :chunk-type :timestamp :duration-us]))
+                (assoc :channel-id channel-id :has-config? has-config? :chunk-type chunk-type :timestamp timestamp)
+                (cond-> (contains? m :duration-us) (assoc :duration-us (:duration-us m)))
                 (cond-> has-config? (assoc :service-id service-id :service-mode service-mode
                                            :tags (:tags m) :close? close?)
                   (:chunk-flags m) (assoc :once? (and (not= chunk-type chunk-wave) (bit? (:chunk-flags m) 0)))
                   sequel? (assoc :last-fragment? (:last-fragment? m))
                   (:open? c) (assoc :routed-service (:service-id c)))
-                (update :problems into (concat config-problems route-problems ts-problems gap-problems))
-                (update :pipeline into route-events)
+                ;; Most messages break no rule: nothing to add, no map to copy
+                (cond-> (seq config-problems) (update :problems into config-problems)
+                        (seq route-problems) (update :problems into route-problems)
+                        (seq ts-problems) (update :problems into ts-problems)
+                        (seq gap-problems) (update :problems into gap-problems)
+                        (seq route-events) (update :pipeline into route-events))
                 (cond-> ts-back? (update :input conj :bp-err))
                 (cond-> closed-channel?
                   (-> (update :problems conj (problem :config "a message on channel %d, which isn't open: Routing opens a channel (Stream §2.2, Hello §6.3.3 CCErr)"

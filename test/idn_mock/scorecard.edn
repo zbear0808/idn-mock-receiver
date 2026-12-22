@@ -4,9 +4,9 @@
 ;; count in the commit that claims the gain; raise one only with the reason
 ;; in the commit.
 {:jdk 25
- :bytes-per-call {:idn-decode 50346
-                  :idn-receive 53007
-                  :idn-ack 51850
-                  :idn-replay 52714
+ :bytes-per-call {:idn-decode 45474
+                  :idn-receive 48135
+                  :idn-ack 46978
+                  :idn-replay 47842
                   :toy-receive 42874
                   :toy-replay 42154}}
