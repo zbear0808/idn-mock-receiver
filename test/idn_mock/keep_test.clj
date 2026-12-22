@@ -51,6 +51,17 @@
       (is (dac/wait-for! #(= 6 @(:arrived fake)) 3000))
       (is (= [3 4 5] (kept fake)) "a new one pushes out the oldest"))))
 
+(deftest keep-holds-a-vector-test
+  ;; laser-idn-project's dev/laser_show/output_watch.clj subvecs :received
+  (with-fake {:keep 3}
+    (fn [fake]
+      (send-datagrams! fake 0 10)
+      (is (dac/wait-for! #(= 10 @(:arrived fake)) 3000))
+      (let [v @(:received fake)]
+        (is (vector? v))
+        (is (= [7 8 9] (mapv #(long (aget ^bytes (:bytes %) 3)) (subvec v 0))))
+        (is (= 9 (long (aget ^bytes (:bytes (peek v)) 3))) "peek is the newest, as on a vector")))))
+
 (deftest quiet-notices-a-datagram-once-the-cap-is-full-test
   (with-fake {:keep 2}
     (fn [fake]
@@ -62,3 +73,12 @@
                      (send-datagrams! fake 3 4))]
         (is (not (dac/quiet? fake 5000)) "the 4th arrives while it waits, with the 2 kept unchanged in number")
         @sender))))
+
+(deftest keep-last-is-exactly-the-last-n-test
+  ;; Across the copies it makes every n cuts, at every step
+  (doseq [n [1 2 3 5]]
+    (is (every? true?
+                (map (fn [i v] (and (vector? v) (= (vec (range (max 0 (- (inc i) n)) (inc i))) v)))
+                     (range 40)
+                     (rest (reductions #(#'dac/keep-last %1 n %2) [] (range 40)))))
+        (str "n " n))))

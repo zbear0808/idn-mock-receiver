@@ -63,7 +63,10 @@ path is now mostly the network stack.
   `:keep` holds every datagram for the queries tests make; the app and
   `sim preview` held a whole show's (about 2 MB a second for eight
   projectors) for nothing, and `:keep`'s cut copied the vector on every
-  datagram. It is a queue now.
+  datagram. It was a queue, then a vector again, as laser-idn-project's
+  `output_watch` subvecs it: a subvec of the last n, copied into a fresh
+  vector once n have been cut, so the cost is O(1) amortized and the
+  dropped datagrams can still be collected.
 - **The viewer's watch**, run on the receiving thread on every frame,
   walks the streams' keys instead of merging the two maps.
 - **The guide's kind** reads its points in a loop and has a 4 MB socket

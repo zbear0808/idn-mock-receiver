@@ -17,7 +17,8 @@
    Waits are bounded by deadlines (wait-for!, quiet?), never fixed sleeps."
   (:require [idn-mock.hello :as hello]
             [idn-mock.wire :as wire])
-  (:import [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress
+  (:import [clojure.lang APersistentVector$SubVector]
+           [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress
             SocketException SocketTimeoutException]
            [java.util Arrays]))
 
@@ -32,11 +33,16 @@
       v)))
 
 (defn- keep-last
-  "q with x added, cut to its last n items: q is a PersistentQueue, so the
-   cut is O(1) and the datagrams it drops can be collected."
-  [q n x]
-  (let [q (conj q x)]
-    (if (> (count q) (long n)) (pop q) q)))
+  "v with x added, cut to its last n items, and still a vector, as callers
+   subvec and nth it. The cut is a subvec, O(1); once n have been cut, the n
+   kept are copied into a fresh vector, so the dropped datagrams can be
+   collected: O(1) amortized, and at most 2n held."
+  [v ^long n x]
+  (let [v (conj v x)]
+    (if (> (count v) n)
+      (let [^APersistentVector$SubVector s (subvec v 1)]
+        (if (>= (.-start s) n) (into [] s) s))
+      v)))
 
 (defn- fps-ema
   "Frames per second, smoothed over about ten frames."
@@ -139,9 +145,9 @@
          unit {:name unit-name
                :unit-id (or (:unit-id opts) (hello/unit-id (str unit-name ":" (.getLocalPort socket))))
                :services (or (:services opts) [{:id 1 :name "Laser" :default? true}])}
-         ;; Every datagram for tests; the app keeps a few (:keep), in a
-         ;; queue, so a long show neither grows the heap nor copies on each
-         received (atom (if keep-n clojure.lang.PersistentQueue/EMPTY []))
+         ;; Every datagram for tests; the app keeps a few (:keep), cut
+         ;; without copying on each, so a long show doesn't grow the heap
+         received (atom [])
          arrived (atom 0)
          streams (atom {})
          hellos (atom [])
