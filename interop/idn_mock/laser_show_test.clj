@@ -7,6 +7,7 @@
             [idn-mock.receiver :as rx]
             [idn-mock.units :as units]
             [idn-mock.wire :as wire]
+            [laser-show.animation.frame :as frame]
             [laser-show.idn.driver :as idn-driver]
             [laser-show.idn.output-config :as output-config]
             [laser-show.idn.hello :as ls-hello]))
@@ -16,6 +17,9 @@
         (for [i (range n)]
           (let [a (* 2 Math/PI (/ i (double n)))]
             [(Math/cos a) (Math/sin a) 0.0 1.0 0.5]))))
+
+;; What the engine gives a driver with each frame; the IDN driver doesn't read it
+(def ^:private ctx {})
 
 (defn- target
   "What laser-show's projector settings give the driver for one at port."
@@ -29,9 +33,10 @@
   (let [r (rx/start!)
         {:keys [open send-frame! close!]} idn-driver/driver
         session (open (target (:port r)) {:id :interop :scan-rate 30000 :fps 60})
-        frame (circle 100)]
+        frame (circle 100)
+        packed (frame/from-vectors frame)]
     (try
-      (dotimes [_ 5] (send-frame! session frame))
+      (dotimes [_ 5] (send-frame! session packed ctx))
       (close! session)
       (is (rx/wait-for! #(= 5 (some-> @(:streams r) first val :frames)) 2000))
       (testing "the mock draws what the app sent, to the encoder's resolution"
@@ -52,12 +57,13 @@
         {:keys [open send-frame! close!]} idn-driver/driver
         frames (mapv (fn [n] (mapv (fn [[x y r g b]] [(* x (+ 0.3 (* 0.3 n))) (* y (+ 0.3 (* 0.3 n))) r g b]) (circle 100)))
                      (range 3))
+        packed (mapv frame/from-vectors frames)
         sessions (mapv (fn [r i] (open (target (:port r)) {:id (keyword (str "p" i)) :scan-rate 30000 :fps 60}))
                        (:units u) (range))]
     (try
       (dotimes [_ 5]
-        (doseq [[s f] (map vector sessions frames)]
-          (send-frame! s f)))
+        (doseq [[s f] (map vector sessions packed)]
+          (send-frame! s f ctx)))
       (run! close! sessions)
       (is (rx/wait-for! #(every? (fn [r] (= 5 (some-> @(:streams r) first val :frames))) (:units u)) 2000)
           "every unit gets its projector's five frames")
@@ -77,8 +83,8 @@
       (let [[device :as devices] (ls-hello/discover-devices-with-services "127.0.0.1" 1000 1000)]
         (is (= 1 (count devices)))
         (is (= 7255 (:port device)))
-        (testing "its name, NUL padding and all (laser-show's str/trim keeps U+0000)"
-          (is (= "Interop Mock" (str/replace (:host-name device) #"\u0000+$" ""))))
+        (testing "its name, which ends at its zero padding (Hello §4.1.2; laser-show 84582845)"
+          (is (= "Interop Mock" (:host-name device))))
         (is (= [1 2] (map :service-id (:services device)))))
       (finally (rx/stop! r)))))
 

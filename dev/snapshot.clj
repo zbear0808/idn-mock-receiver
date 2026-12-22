@@ -4,6 +4,7 @@
    clj -M:mac-arm:test:interop:dev -m snapshot out.png"
   (:require [idn-mock.receiver :as rx]
             [idn-mock.viewer :as viewer]
+            [laser-show.animation.frame :as frame]
             [laser-show.idn.driver :as idn-driver]
             [laser-show.idn.output-config :as output-config])
   (:import [javafx.application Platform]
@@ -11,10 +12,13 @@
            [javafx.stage Window]
            [javax.imageio ImageIO]))
 
-(defn- shape [n f colour]
-  (into [[0.0 0.0 0.0 0.0 0.0]]
-        (for [i (range (inc n))]
-          (into (f (* 2 Math/PI (/ i (double n)))) colour))))
+(defn- shape
+  "A laser-show Frame (the driver takes no vectors) of n points of f, in colour."
+  [n f colour]
+  (frame/from-vectors
+   (into [[0.0 0.0 0.0 0.0 0.0]]
+         (for [i (range (inc n))]
+           (into (f (* 2 Math/PI (/ i (double n)))) colour)))))
 
 (defn -main [& [path]]
   (let [r (rx/start!)
@@ -29,8 +33,9 @@
                     [1.0 0.2 0.2])
         lissajous (shape 300 (fn [t] [(* 0.8 (Math/sin (* 3 t))) (* 0.8 (Math/sin (* 2 t)))]) [0.1 0.6 1.0])]
     (dotimes [_ 30]
-      (send-frame! a star)
-      (send-frame! b lissajous)
+      ;; The engine's per-frame ctx; the IDN driver doesn't read it
+      (send-frame! a star {})
+      (send-frame! b lissajous {})
       (Thread/sleep 16))
     (Thread/sleep 300)
     (let [done (promise)]
