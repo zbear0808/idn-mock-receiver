@@ -24,8 +24,11 @@
                        org.openjfx/javafx-swing$linux {:mvn/version "28-ea+11"}}}
 
   ;; clj -M:<platform>:run [--port 7255] [--host 0.0.0.0] [--name Mock] [--headless]
+  ;; The last two flags are the shipped ones (build.yml's jpackage), chosen by
+  ;; docs/performance.md's run: smaller points, an earlier JIT; G1, not ZGC
   :run {:jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
-                   "--enable-native-access=ALL-UNNAMED"]
+                   "--enable-native-access=ALL-UNNAMED"
+                   "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
         :main-opts ["-m" "idn-mock.main"]}
 
   :dev {:extra-paths ["dev"]}
@@ -90,13 +93,15 @@
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
         :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
-                   "--enable-native-access=ALL-UNNAMED"]
+                   "--enable-native-access=ALL-UNNAMED"
+                   "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
         :main-opts ["-m" "idn-mock.sim.main"]}
 
 ;; The mock's own latency and throughput, IDN and an add-on's kind
   ;; (dev/latency.clj): clj -M:<platform>:latency [--seconds S] [--points N]
   :latency {:extra-paths ["dev" "test"]
-            :jvm-opts ["-Djavafx.enablePreview=true" "--enable-native-access=ALL-UNNAMED"]
+            :jvm-opts ["-Djavafx.enablePreview=true" "--enable-native-access=ALL-UNNAMED"
+                       "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
             :main-opts ["-m" "latency"]}
 
   ;; A show to record without laser-show (dev/demo_show.clj):

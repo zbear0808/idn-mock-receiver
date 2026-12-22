@@ -33,7 +33,9 @@
 (def ^:private ^:const points-a-frame 200)
 
 (def counting-jvm-opts
-  ["-XX:-DoEscapeAnalysis" "-XX:+UseSerialGC" "-Xmx1g"
+  ;; The shipped flags that change an object's size (deps.edn :run), so the
+  ;; counts are of the objects the app makes
+  ["-XX:-DoEscapeAnalysis" "-XX:+UseSerialGC" "-Xmx1g" "-XX:+UseCompactObjectHeaders"
    "-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true" "--enable-native-access=ALL-UNNAMED"
    "-Dglass.platform=headless" "-Dprism.order=sw" "-Djava.awt.headless=true"])
 

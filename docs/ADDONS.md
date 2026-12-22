@@ -657,3 +657,9 @@ To see *where* a path allocates or boxes, the mock's `:perf` alias
 (`clj -M:<platform>:perf`) has clj-async-profiler (`(prof/profile {:event
 :alloc} …)`) and clj-java-decompiler (`(decompile (defn …))` shows a
 `Numbers.num` or `.invoke` where you expected primitives).
+
+The mock runs with `-XX:+UseCompactObjectHeaders` and
+`-XX:CompileThresholdScaling=0.1` (deps.edn `:run`, and the installers):
+a point's vector, array and boxed doubles are smaller, a fifth less
+garbage for §7's kind. It stays on G1: ZGC halved the frames a second a
+unit takes ([performance.md](performance.md)).

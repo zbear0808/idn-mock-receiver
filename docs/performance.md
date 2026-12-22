@@ -168,6 +168,36 @@ What they put in a message is the same, key for key.
 laser-show sends its configuration every 200 ms, not with every frame, so
 `route`'s share is smaller for it than here.
 
+## JVM flags
+
+laser-show ships `-XX:+UseZGC -XX:+UseCompactObjectHeaders
+-XX:CompileThresholdScaling=0.1` (its `docs/PROFILING.md`). The mock ran
+on the defaults. `clj -M:mac-arm:latency`, 5 s, the same tree, twice each
+in turn (load 1.7 to 7):
+
+| | G1 (default) | G1, compact headers, earlier JIT | ZGC, compact headers, earlier JIT |
+|---|---|---|---|
+| IDN: datagram → `:streams`, p50 / p99 / p99.9 | 82–85 / 148–173 / 320–373 µs | 80–81 / 108–111 / 141–154 µs | 62–85 / 104–115 / 175–222 µs |
+| IDN: frames a second | 15.9–17.3k | 16.7–17.2k | 8.1–9.2k |
+| IDN: receiving thread, bytes a frame | 53.0 KB | 47.3 KB | 64.7 KB |
+| Add-on kind: frames a second | 12.6–13.2k | 19.4k | 4.8–5.0k |
+| Add-on kind: receiving thread, bytes a frame | 48.0 KB | 38.1 KB | 46.5 KB |
+
+Compact object headers (JDK 25) make a point's vector, its array and its
+boxed doubles 8 bytes smaller each, a fifth of the add-on kind's garbage.
+ZGC cost the mock half its throughput, more on the add-on kind: its load
+barriers on a path that only allocates and reads small objects, and its
+concurrent threads beside the sender's. Its p99.9 is no better than G1's
+here, and the mock usually shares a machine with the sender. So the mock
+ships G1 with the other two flags (deps.edn `:run`, `:sim`, `:latency`,
+build.yml's installers); the scorecard counts with compact headers.
+
+| Scorecard | Before | After |
+|---|---|---|
+| `idn-decode` | 45,474 B | 40,065 B |
+| `idn-receive`, `idn-ack`, `idn-replay` | 47–48 KB | 41–43 KB |
+| `toy-receive`, `toy-replay` | 42.9, 42.2 KB | 33.1, 32.4 KB |
+
 ## Left alone
 
 - Points are vectors of boxed doubles, `[[x y r g b] …]`: about 200 bytes
