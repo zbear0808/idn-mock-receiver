@@ -22,6 +22,9 @@
             SocketException SocketTimeoutException]
            [java.util Arrays]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defn- conj-kept
   "v with x added, cut to its last n items (all of them when n is nil). The
    cut is a copy, so the datagrams it drops can be collected."
@@ -216,7 +219,7 @@
    only those that arrived after that System/nanoTime."
   [rx & {:keys [since-ns]}]
   (cond->> (wire/decode-all @(:received rx))
-    since-ns (filterv #(> (:ns %) since-ns))))
+    since-ns (filterv #(> (long (:ns %)) (long since-ns)))))
 
 (defn frames
   "Frame messages only (single or reassembled). Same options as messages."
@@ -274,4 +277,4 @@
   "True if no datagram arrives within the next ms milliseconds."
   [rx ms]
   (let [n @(:arrived rx)]
-    (not (wait-for! #(> @(:arrived rx) n) ms))))
+    (not (wait-for! #(> (long @(:arrived rx)) (long n)) ms))))

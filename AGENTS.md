@@ -32,4 +32,10 @@ the layout and commands. Always add a platform alias (`:mac`, `:mac-arm`, `:win`
   nothing waiting on a timer that a socket or queue could wake. Measure with
   `clj -M:<platform>:latency` before and after a change to `wire`,
   `receiver`, `units`, `unit.api`, `sim.live` or the viewer's watch, and say
-  what it showed in the commit.
+  what it showed in the commit, with the allocation scorecard
+  (`idn-mock.scorecard-test`): lower a baseline in the commit that claims
+  the gain, never raise one without saying why.
+- **Boxing:** every file in `src/` and `gpu/` sets `*warn-on-reflection*`
+  and `*unchecked-math* :warn-on-boxed` after its `ns` form, and
+  `clj -M:<platform>:sim:reflection` passes: no reflection, no boxed maths,
+  no `bit-test` and no comparison of three numbers (both box silently).

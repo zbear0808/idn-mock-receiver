@@ -9,6 +9,9 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def haze-defaults
   {:box {:min [-15 0 -10] :max [15 12 25]}
    :density 0.05                 ; scattering per metre
@@ -62,7 +65,7 @@
   {:path path :detail (apply format fmt args)})
 
 (defn- number-in [path v lo hi]
-  (when-not (and (number? v) (<= (double lo) (double v) (double hi)))
+  (when-not (and (number? v) (<= (double lo) (double v)) (<= (double v) (double hi)))
     [(problem path "%s: a number from %s to %s" (pr-str v) lo hi)]))
 
 (defn- numbers [path v n]
@@ -93,7 +96,7 @@
           (when (= position look-at) [(problem [:camera :look-at] "the camera looks at where it is")])
           (number-in [:camera :fov-deg] fov-deg 1 179)
           (when-not (and (sequential? resolution) (= 2 (count resolution))
-                         (every? #(and (int? %) (<= 16 % 8192)) resolution))
+                         (every? #(and (int? %) (<= 16 (long %)) (<= (long %) 8192)) resolution))
             [(problem [:camera :resolution] "%s: [width height], 16 to 8192 pixels" (pr-str resolution))])
           (number-in [:camera :fps] fps 1 240)
           (number-in [:camera :shutter-deg] shutter-deg 1 360)
@@ -118,7 +121,7 @@
                    (map-indexed (fn [i {[x0 y0 :as lo] :min [x1 y1 :as hi] :max}]
                                   (let [mp (conj path :masks i)]
                                     (or (seq (concat (numbers (conj mp :min) lo 2) (numbers (conj mp :max) hi 2)))
-                                        (when-not (and (< x0 x1) (< y0 y1))
+                                        (when-not (and (< (double x0) (double x1)) (< (double y0) (double y1)))
                                           [(problem mp "a mask's :min is below its :max")]))))
                                 masks))
             [(problem (conj path :masks) "%s: a vector of {:min [x y] :max [x y]}" (pr-str masks))])))
@@ -136,7 +139,7 @@
                    [(problem (conj path :unit :options) "%s: the unit kind's own options, a map" (pr-str (:options unit)))])
                  (when-not (or (nil? (:kind unit)) (keyword? (:kind unit)))
                    [(problem (conj path :unit :kind) "%s: a unit kind, :idn or an add-on's (:acme/thing)" (pr-str (:kind unit)))])
-                 (when-not (and (int? (:service unit)) (<= 1 (:service unit) 255))
+                 (when-not (and (int? (:service unit)) (<= 1 (long (:service unit))) (<= (long (:service unit)) 255))
                    [(problem (conj path :unit :service) "%s: a service ID, 1 to 255 (Hello §4.2.3)" (pr-str (:service unit)))]))
          [(problem (conj path :unit) "%s: {:name \"unit\" :kind k :port n :service n :options {}}" (pr-str unit))])
        (numbers (conj path :position) position 3)
@@ -221,7 +224,7 @@
                      options (apply merge (keep #(get-in % [:unit :options]) ps))]]
            (cond-> (merge options
                           {:name n
-                    :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? i)})
+                    :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? (long i))})
                                                 ps))})
              port (assoc :port port)
              (and kind (not= :idn kind)) (assoc :kind kind))))))

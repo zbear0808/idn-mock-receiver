@@ -51,6 +51,7 @@
            [java.util.concurrent.locks LockSupport]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 ;; ---------------------------------------------------------------------------
 ;; Loading and errors
@@ -111,7 +112,7 @@
   ^NativeEnum [^NativeEnum none table ks]
   (let [bits (reduce (fn [bits k]
                        (let [^NativeEnum e (or (table k) (throw (ex-info (str "unknown flag " k) {:flag k})))]
-                         (bit-or bits (.getValue e))))
+                         (bit-or (long bits) (.getValue e))))
                      0 ks)]
     (.setValue (.getCustom none) (int bits))))
 

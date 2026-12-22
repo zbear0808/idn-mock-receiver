@@ -13,6 +13,7 @@
             [idn-mock.sim.timeline :as timeline]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (defn track
   "A track over timeline tl (already fed, or fed as it goes with feed).

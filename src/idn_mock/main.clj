@@ -11,6 +11,9 @@
             [idn-mock.units :as units])
   (:gen-class))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private usage
   "Options:
   --host ADDRESS   address to bind (default 0.0.0.0, every interface)
@@ -39,7 +42,7 @@ Several units share one address, on their own ports: a broadcast scan
 finds the one on 7255, and a sender reaches the others by their port.")
 
 (defn- services [names]
-  (vec (map-indexed (fn [i s] {:id (inc i) :name s :default? (zero? i)})
+  (vec (map-indexed (fn [^long i s] {:id (inc i) :name s :default? (zero? i)})
                     (str/split names #","))))
 
 (defn- fail! [& msg]
@@ -65,7 +68,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
       "--name" (recur more (assoc opts :name b))
       "--services" (recur more (assoc opts :services (services b)))
       "--units" (let [n (parse-long (str b))]
-                  (when-not (and n (<= 1 n 64)) (fail! "--units takes 1 to 64, not" b))
+                  (when-not (and n (<= 1 (long n)) (<= (long n) 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
       "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
       "--unit-options" (let [o (try (clojure.edn/read-string (str b)) (catch Exception _ nil))]

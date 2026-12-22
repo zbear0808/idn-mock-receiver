@@ -16,6 +16,9 @@
   (:require [idn-mock.kinds :as kinds])
   (:import [java.net InetAddress]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defn- bind-keys
   "The [address protocol port]s a unit binds, leaving out port 0 (a free
    port can't clash)."

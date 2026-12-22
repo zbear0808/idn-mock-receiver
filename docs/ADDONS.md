@@ -598,14 +598,24 @@ vector, as §7 does. On a per-sample path, avoid:
 - destructuring a map per sample (read arrays or record fields instead);
 - a `loop` as a `let` binding's value: Clojure compiles it to a function
   and boxes its result; make it the body, or a function of its own;
-- reflection and boxed maths: set `*warn-on-reflection*` in every file,
-  and check once with `(set! *unchecked-math* :warn-on-boxed)`;
+- reflection and boxed maths: set `*warn-on-reflection*` and
+  `(set! *unchecked-math* :warn-on-boxed)` after every file's `ns` form,
+  and keep both free of warnings. The mock does this in every file, and
+  its `:reflection` alias fails on a warning
+  (`test/idn_mock/reflection_check.clj`: copy it for your add-on);
 - an unhinted number parameter on a function the loop calls,
   `(defn u8 [^bytes b i] …)`: the call boxes its argument every time, and
   neither warning reports it. Hint every number parameter on the per-sample
   path `^long` or `^double` (`(defn u8 ^long [^bytes b ^long i] …)`);
   an allocation profile (JFR's `jdk.ObjectAllocationSample`) shows any
   `java.lang.Long` or `Double` you didn't mean to make;
+- two more that box with no warning: `bit-test`, which has no inline
+  form (test a bit with `(not (zero? (bit-and x (bit-shift-left 1 n))))`),
+  and a comparison of three numbers or more, `(< -1 slot 2)`, which goes
+  through the variadic arity and makes a sequence and a boxed number each
+  call (write `(and (<= 0 slot) (<= slot 1))`). The mock's decoder lost
+  more than half of its garbage to these two; its `:reflection` check
+  looks for both;
 - `format` and `str` unless there is a problem to report.
 
 Work out what depends on a configuration once per configuration, not per
@@ -635,3 +645,15 @@ frames a second a unit takes, and the bytes each of the mock's threads
 allocates per frame. Copy it for your kind: start the unit through
 `units/start!`, watch `:streams`, and send what your sender sends. Measure
 before and after a change, on a quiet machine.
+
+Latency on a shared machine is noisy; the bytes a call allocates aren't.
+The mock's allocation scorecard (`test/idn_mock/scorecard_test.clj`)
+counts them for its receiving and replay paths, and for §7's kind
+(`toy-receive`, `toy-replay`), in a JVM of its own with escape analysis
+off, and fails when a count moves more than 15% from
+`test/idn_mock/scorecard.edn`. The same shape works for a kind: build the
+datagrams first, then count your decoder and `:replay` `:step` over them.
+To see *where* a path allocates or boxes, the mock's `:perf` alias
+(`clj -M:<platform>:perf`) has clj-async-profiler (`(prof/profile {:event
+:alloc} …)`) and clj-java-decompiler (`(decompile (defn …))` shows a
+`Numbers.num` or `.invoke` where you expected primitives).

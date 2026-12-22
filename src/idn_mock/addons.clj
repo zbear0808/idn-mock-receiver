@@ -20,6 +20,7 @@
            [java.util.zip ZipEntry ZipFile]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (def descriptor-name "idn-mock-addon.edn")
 

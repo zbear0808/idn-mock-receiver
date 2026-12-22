@@ -12,6 +12,7 @@
            [javax.imageio ImageIO]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (defn ffmpeg-available?
   "Is there an ffmpeg at path (or on the PATH)?"

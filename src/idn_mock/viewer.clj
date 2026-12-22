@@ -27,9 +27,12 @@
            [javafx.scene.canvas Canvas]
            [javafx.scene.control Label]))
 
-(def ^:private side 420.0)
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
-(def ^:private caption-width
+(def ^:private ^:const side 420.0)
+
+(def ^:private ^:const caption-width
   "Characters on a caption line before it wraps, for the 420-pixel canvas."
   54)
 

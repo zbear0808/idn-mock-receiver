@@ -24,6 +24,7 @@
   (:require [idn-mock.sim.optics :as optics]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (def ^:const floats-per-step 8)
 
@@ -116,7 +117,7 @@
                (if (> i 4)
                  most
                  (recur (inc i) (double (need (* (double reach) 0.25 i) most)))))]
-    (if (< 0.0 r-near (double reach)) (double (need r-near most)) (double most))))
+    (if (and (< 0.0 r-near) (< r-near (double reach))) (double (need r-near most)) (double most))))
 
 (defn steps
   "The beam steps of projector p in the window [t0, t1) (ns), from samples

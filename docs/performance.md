@@ -113,6 +113,41 @@ cache), 19% less allocation, a quarter fewer 1 ms collections: about 0.02 µs
 a frame. Not worth 1.5 MB of heap and the code. The add-on's FB4 decoder
 measured the same (no faster, 26% less allocation).
 
+## Boxing that warns nothing
+
+Later, after laser-idn-project's round (its `plans/perf-research/`): every
+file in `src/` and `gpu/` sets `*unchecked-math* :warn-on-boxed` as well as
+`*warn-on-reflection*`, and `clj -M:<platform>:sim:reflection` fails on a
+warning. That found about 160 boxed operations, almost all in the
+simulator's geometry and none on the receiving path. The receiving path's
+were ones no warning reports, which an allocation profile of the decoder
+(the `:perf` alias's clj-async-profiler) showed and clj-java-decompiler
+explained:
+
+- `bit-test` has no inline form, so `read-value` boxed every field of every
+  sample to test its sign bit: `wire/bit?` does it with `bit-and`.
+- `(< -1 slot 2)` in `read-sample!` is the variadic arity: an `ArraySeq`, an
+  `Object[]` and a boxed slot per field. Half the decoder's garbage.
+
+The check now refuses both forms anywhere in `src/` and `gpu/`.
+
+The allocation scorecard (`idn-mock.scorecard-test`) counts the bytes each
+hot path allocates a call, in a JVM with escape analysis off, where every
+run counts the same; the latency run's per-thread bytes are with it on.
+
+| 200-sample frame, every one with its configuration | Before | After |
+|---|---|---|
+| Scorecard `idn-decode` (escape analysis off) | 115,946 B | 50,346 B |
+| Scorecard `idn-receive`, `idn-ack`, `idn-replay` | 117–119 KB | 52–53 KB |
+| Decode, CPU a frame (escape analysis on; two runs each, alternating) | 21.2–21.4 µs | 19.6–19.9 µs |
+| Decode, allocated a frame (escape analysis on) | 50.1 KB | 50.1 KB |
+
+With escape analysis on, the JIT had already removed those boxes once
+`read-value` was inlined: the gain at run time is CPU, 7%, not garbage. The
+scorecard's counts don't depend on what the JIT inlines, which is why it
+counts with escape analysis off.
+
+
 ## Left alone
 
 - Points are vectors of boxed doubles, `[[x y r g b] …]`: about 200 bytes

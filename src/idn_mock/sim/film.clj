@@ -16,7 +16,10 @@
             [idn-mock.sim.track :as track])
   (:import [java.util.concurrent Callable ExecutionException ForkJoinPool]))
 
-(def ^:private eye-ms
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
+(def ^:private ^:const eye-ms
   ;; How long the eye holds a scanned image, about: what someone in the room
   ;; sees of a scan
   40)
@@ -75,7 +78,7 @@
   [scene path]
   (let [{:keys [started-ns]} (record/header path)
         events (playback/events path)
-        last-ns (reduce max (long started-ns) (map :ns events))]
+        last-ns (long (reduce max (long started-ns) (map :ns events)))]
     [(film scene events started-ns) (/ (- last-ns (long started-ns)) 1e9)]))
 
 (defn rolling-ns

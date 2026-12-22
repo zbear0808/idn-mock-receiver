@@ -34,18 +34,19 @@
            [java.util.concurrent Callable ExecutorService Executors ExecutionException ForkJoinPool Future ThreadFactory]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (def ^:const exposure-per-watt
   ;; Chosen by eye on docs/scenes/example.edn: a still 1 W beam ~15 m from
   ;; the camera comes out bright but not white
   4000.0)
 
-(def ^:private frame-octets 256)
-(def ^:private projector-octets 80)
-(def ^:private step-octets
+(def ^:private ^:const frame-octets 256)
+(def ^:private ^:const projector-octets 80)
+(def ^:private ^:const step-octets
   ;; beams.wgsl's Step
   48)
-(def ^:private strip-octets
+(def ^:private ^:const strip-octets
   ;; beams.wgsl's StripStep
   128)
 
@@ -60,7 +61,7 @@
   (slurp (or (io/resource (str "idn_mock/sim/" file))
              (throw (ex-info (str "no shader " file " on the classpath") {:file file})))))
 
-(def ^:private list-group
+(def ^:private ^:const list-group
   ;; beams.wgsl's LIST_GROUP
   256)
 
@@ -112,7 +113,7 @@
      :strip-list-group (:group strip-lists)
      :strip-list-compute-group (:compute-group strip-lists)}))
 
-(def ^:private noise-size
+(def ^:private ^:const noise-size
   ;; Texels each way of noise.wgsl's texture (its SIZE)
   128)
 
@@ -150,7 +151,7 @@
   (when (and lowres-sweep-px (pos? (double lowres-sweep-px)))
     [(quot (inc (long width)) 2) (quot (inc (long height)) 2)]))
 
-(def ^:private list-draws-octets
+(def ^:private ^:const list-draws-octets
   ;; beams.wgsl's list_draws: for each list, an indexed draw's 5 u32 and a
   ;; plain one's 4 at 32, 48 octets a list
   144)
@@ -161,7 +162,7 @@
   ^long [list indexed?]
   (+ (* 48 (long list)) (if indexed? 0 32)))
 
-(def ^:private max-pieces
+(def ^:private ^:const max-pieces
   ;; beams.wgsl's vs_pieces takes at most this many
   64)
 
@@ -174,7 +175,7 @@
   (let [b (gpu/direct-buffer (* 6 2 (long max-pieces)))]
     (dotimes [p max-pieces]
       (doseq [[cx cy] [[0 0] [1 0] [0 1] [0 1] [1 0] [1 1]]]
-        (.putShort b (short (+ (* 2 (+ p cx)) cy)))))
+        (.putShort b (short (+ (* 2 (+ p (long cx))) (long cy))))))
     (.flip b)))
 
 (defn- strip-indices
@@ -183,7 +184,7 @@
   ^ByteBuffer []
   (let [b (gpu/direct-buffer 48)]
     (doseq [k (range 1 9)]
-      (doseq [i [0 k (inc (mod k 8))]]
+      (doseq [i [0 k (inc (long (mod k 8)))]]
         (.putShort b (short i))))
     (.flip b)))
 
@@ -325,7 +326,7 @@
                   :ldr-out (gpu/direct-buffer (* (long (:ldr-row st)) (long height))))]
     (merge st (make-steps-buffer ctx st 65536 1024))))
 
-(def ^:private ripple-bound
+(def ^:private ^:const ripple-bound
   ;; The most a thin beam's column sums may vary with where between pixel
   ;; centres it passes, over their mean: the Gaussian's own, cut by its
   ;; outline at 2.5 sigmas and half a pixel, at a sigma of 1 to 1.2 px
@@ -346,11 +347,11 @@
   ^double [^double k ^double r]
   (let [sigma (/ r k)
         sums (for [i (range 100)]
-               (let [y0 (/ i 100.0)]
+               (let [y0 (/ (double i) 100.0)]
                  (reduce + (for [j (range (- -2 (long (Math/ceil r))) (+ 2 (long (Math/ceil r))))]
-                             (bump k (/ (- (+ j 0.5) y0) sigma))))))
-        mean (/ (reduce + sums) 100.0)]
-    (/ (- (apply max sums) (apply min sums)) mean)))
+                             (bump k (/ (- (+ (double j) 0.5) y0) sigma))))))
+        mean (/ (double (reduce + sums)) 100.0)]
+    (/ (- (double (apply max sums)) (double (apply min sums))) mean)))
 
 (defn- kernel-params*
   "beams.wgsl's Frame.kernel for the compact kernel of support k sigmas, or
@@ -363,7 +364,7 @@
   (if (or (nil? k) (zero? (double k)))
     [0.0 0.0 0.0 0.0]
     (let [k (double k)
-          _ (when-not (<= 1.9 k 2.7)
+          _ (when-not (and (<= 1.9 k) (<= k 2.7))
               ;; The endcap's beta goes past 2 below 1.9 (it stops falling
               ;; monotonically) and under -1 above 2.74 (negative)
               (throw (ex-info ":support-sigmas is 1.9 to 2.7" {:support-sigmas k})))
@@ -371,12 +372,13 @@
           h (/ (* 2.0 k) steps)
           ;; Simpson's rule
           integral (* (/ h 3.0)
-                      (reduce + (for [i (range (inc steps))]
-                                  (* (cond (or (zero? i) (= i steps)) 1.0 (odd? i) 4.0 :else 2.0)
-                                     (bump k (+ (- k) (* i h)))))))
-          widths (map #(* 0.05 %) (range 20 80))
+                      (double (reduce + (for [i (range (inc steps))]
+                                          (let [i (long i)]
+                                            (* (double (cond (or (zero? i) (= i steps)) 1.0 (odd? i) 4.0 :else 2.0))
+                                               (bump k (+ (- k) (* i h)))))))))
+          widths (map #(* 0.05 (double %)) (range 20 80))
           floor-px (first (filter (fn [r] (every? #(<= (ripple k %) ripple-bound)
-                                                  (filter #(<= r % (+ r 2.0)) widths)))
+                                                  (filter #(and (<= (double r) (double %)) (<= (double %) (+ (double r) 2.0))) widths)))
                                   widths))]
       [k (max 0.6 (/ (double floor-px) k)) (/ 1.0 integral)
        (* (- (/ (Math/sqrt (/ Math/PI 2.0)) k) (/ 8.0 15.0)) (/ 105.0 8.0))])))
@@ -467,7 +469,7 @@
     (dotimes [c 4]
       (dotimes [r 4]
         (aset m (+ (* 4 c) r)
-              (double (reduce + (for [k (range 4)] (* (aget ^doubles p (+ (* 4 k) r)) (aget ^doubles v (+ (* 4 c) k)))))))))
+              (double (reduce + (for [k (range 4)] (* (aget ^doubles p (+ (* 4 (long k)) r)) (aget ^doubles v (+ (* 4 c) (long k))))))))))
     m))
 
 (defn- frame-uniform
@@ -489,9 +491,12 @@
         scale (/ (double h) (double vh))
         b (gpu/direct-buffer frame-octets)
         vp (view-proj camera)
-        f (let [[x y z] (map - look-at position) n (Math/sqrt (+ (* x x) (* y y) (* z z)))] [(/ x n) (/ y n) (/ z n)])
-        right (let [[fx _ fz] f n (Math/hypot fx fz)] [(/ (- fz) n) 0.0 (/ fx n)])
-        up (let [[rx ry rz] right [fx fy fz] f]
+        f (let [[x y z] (map - look-at position) x (double x) y (double y) z (double z)
+                n (Math/sqrt (+ (* x x) (* y y) (* z z)))]
+            [(/ x n) (/ y n) (/ z n)])
+        right (let [[fx _ fz] f fx (double fx) fz (double fz) n (Math/hypot fx fz)] [(/ (- fz) n) 0.0 (/ fx n)])
+        up (let [[rx ry rz] right [fx fy fz] f
+                 rx (double rx) ry (double ry) rz (double rz) fx (double fx) fy (double fy) fz (double fz)]
              [(- (* ry fz) (* rz fy)) (- (* rz fx) (* rx fz)) (- (* rx fy) (* ry fx))])
         tan-half (Math/tan (/ (Math/toRadians (double fov-deg)) 2.0))
         aspect (/ (double w) (double h))
@@ -523,15 +528,15 @@
                                      (/ (double (:divergence-mrad beam 1)) 1000.0) 0 0 0]))
       (let [m (light/colour-matrix (or wavelength-nm {:r 638 :g 532 :b 460}))]
         (doseq [j (range 3)]
-          (put-floats! b (concat (subvec m (* 3 j) (* 3 (inc j))) [0])))))
+          (put-floats! b (concat (subvec m (* 3 (long j)) (* 3 (inc (long j)))) [0])))))
     (when (empty? projectors) (put-floats! b (repeat 20 0)))
     (.flip b)))
 
-(def ^:private sweep-floats runs/floats-per-run)
+(def ^:private ^:const sweep-floats runs/floats-per-run)
 
 ;; Strips: runs of sweeps drawn without margins between them
 
-(def ^:private strip-floats
+(def ^:private ^:const strip-floats
   ;; beams.wgsl's StripStep: a Step, its join, the strip's first direction
   ;; and which side of its plane the sweep is on, its last direction and
   ;; the first sweep's density, the strip's light before and after it, the
@@ -835,7 +840,7 @@
             (dotimes [c 4] (aset sc (+ 12 (* 4 c)) (aget vp (+ 3 (* 4 c)))))
             ;; In the haze and in front of the camera, every beam starts
             ;; on the image: no need to look
-            (when (and (every? (fn [c] (< (+ (aget sc (+ 3 c)) 1e-3) (aget sc c) (- (aget sc (+ 6 c)) 1e-3))) [0 1 2])
+            (when (and (every? (fn [^long c] (let [v (aget sc c)] (and (< (+ (aget sc (+ 3 c)) 1e-3) v) (< v (- (aget sc (+ 6 c)) 1e-3))))) [0 1 2])
                        (> (+ (* (aget sc 12) ox) (* (aget sc 16) oy) (* (aget sc 20) oz) (aget sc 24)) 0.1))
               (aset sc 9 1.0))
             (aset scs 0 sc))
@@ -876,7 +881,7 @@
               (recur (inc i) (inc k) s))
           (do (when-not (and (pos? i) (aget joined (dec i)))
                 ;; A run starts: its last sweep, its light
-                (let [b (loop [b i] (if (aget joined b) (recur (inc b)) b))]
+                (let [b (long (loop [b i] (if (aget joined b) (recur (inc b)) b)))]
                   (aset st 7 (double i))
                   (aset st 8 (double b))
                   (aset st 9 (double (loop [j i t 0.0] (if (<= j b) (recur (inc j) (+ t (/ (sweep-light out j) (aget lens j)))) t))))
@@ -968,19 +973,19 @@
   ;; the haze along a ray changes slowly enough
   8)
 
-(def ^:private gather-max-columns 2048)
+(def ^:private ^:const gather-max-columns 2048)
 
-(def ^:private gather-max-level
+(def ^:private ^:const gather-max-level
   ;; gather_mip.wgsl's MAX_LEVEL: 256 columns a column at the coarsest
   8)
 
-(def ^:private map-octets
+(def ^:private ^:const map-octets
   ;; gather.wgsl's GMap
   160)
 
-(def ^:private atlas-width 8192)
+(def ^:private ^:const atlas-width 8192)
 
-(def ^:private tau (* 2.0 Math/PI))
+(def ^:private ^:const tau (* 2.0 Math/PI))
 
 (defn- v3- [[ax ay az] [bx by bz]] [(- (double ax) (double bx)) (- (double ay) (double by)) (- (double az) (double bz))])
 
@@ -1013,9 +1018,9 @@
   "Rays through the image's edge, in order round it."
   [{:keys [f right up tx ty]}]
   (let [k 32
-        step (fn [i] (- (/ (* 2.0 i) k) 1.0))
+        step (fn [i] (- (/ (* 2.0 (double i)) k) 1.0))
         pts (concat (for [i (range k)] [(step i) -1.0]) (for [i (range k)] [1.0 (step i)])
-                    (for [i (range k)] [(- (step i)) 1.0]) (for [i (range k)] [-1.0 (- (step i))]))]
+                    (for [i (range k)] [(- (double (step i))) 1.0]) (for [i (range k)] [-1.0 (- (double (step i)))]))]
     (mapv (fn [[x y]]
             (unit (mapv (fn [fc rc uc] (+ (double fc) (* (double x) (double tx) (double rc)) (* (double y) (double ty) (double uc))))
                         f right up)))
@@ -1032,7 +1037,7 @@
   (cond (:full? a) b
         (:full? b) a
         :else (let [la (double (:len a)) lb (double (:len b)) lo (double (:lo a))
-                    d (mod (- (double (:lo b)) lo) tau)]
+                    d (double (mod (- (double (:lo b)) lo) tau))]
                 (cond (> (+ la lb) tau) (if (< la lb) a b)
                       (< d la) {:lo (+ lo d) :len (min (- la d) lb)}
                       (> (+ d lb) tau) {:lo lo :len (min la (- (+ d lb) tau))}
@@ -1057,7 +1062,7 @@
         th-max (if epipole? Math/PI (double (apply max ths)))]
     {:arc (if (or epipole? anti? (>= (- (double hi) (double lo)) (- tau 1e-3))) {:full? true} {:lo lo :len (- (double hi) (double lo))})
      :th-max th-max
-     :max-sin (if (<= th-min (/ Math/PI 2) th-max) 1.0 (max (Math/sin th-min) (Math/sin th-max)))}))
+     :max-sin (if (and (<= th-min (/ Math/PI 2)) (<= (/ Math/PI 2) th-max)) 1.0 (max (Math/sin th-min) (Math/sin th-max)))}))
 
 (defn- beam-bounds
   "Over a projector's steps' directions d: the most and least of d.a, and
@@ -1083,7 +1088,7 @@
   "The arc of phi over a box of (d.e1, d.e2): all round if the box holds
    the axis, else the span of its corners (under half a turn)."
   [x0 x1 y0 y1]
-  (if (and (<= x0 0.0 x1) (<= y0 0.0 y1))
+  (if (and (<= (double x0) 0.0) (<= 0.0 (double x1)) (<= (double y0) 0.0) (<= 0.0 (double y1)))
     {:full? true}
     (let [x0 (double x0) x1 (double x1) y0 (double y0) y1 (double y1)
           mid (Math/atan2 (* 0.5 (+ y0 y1)) (* 0.5 (+ x0 x1)))
@@ -1156,7 +1161,7 @@
         (let [[x y base] (placed i)]
           (put-floats! b (concat origin [d] a [th-lo] e1 [phi-lo] e2 [h0]
                                  [dth (/ 1.0 (double dth)) (/ 1.0 (double h0)) (if full? 1 0)]))
-          (doseq [j (range 3)] (put-floats! b (concat (subvec colour (* 3 j) (* 3 (inc j))) [0])))
+          (doseq [j (range 3)] (put-floats! b (concat (subvec colour (* 3 (long j)) (* 3 (inc (long j)))) [0])))
           (doseq [v [x y nphi levels base 0 0 0]] (.putInt b (int v))))
         (dotimes [_ (quot (long map-octets) 4)] (.putInt b 0))))
     (when (empty? maps) (dotimes [_ (quot (long map-octets) 4)] (.putInt b 0)))
@@ -1277,7 +1282,7 @@
         gather? (and (= :gather (opt :method)) (not (pos? (double (or rolling-s 0.0)))))
         clamp-pieces (fn ^long [k] (min (long max-pieces) (long (or k 0))))
         ;; Gathered with no half size, the full size is vs_rest's, per pixel
-        pieces (if (and gather? (not low)) 0 (clamp-pieces (opt :along-pieces)))
+        pieces (long (if (and gather? (not low)) 0 (clamp-pieces (opt :along-pieces))))
         st (if compact? (assoc st :compact (compact-pipelines st)) st)
         {:keys [pipeline pipeline-pieces pipeline-fans pipeline-listed pipeline-pieces-listed pipeline-fans-listed
                 list-pipelines]} (if compact? (:compact st) (:beams st))
@@ -1287,9 +1292,9 @@
         ;; The half size's own count needs the lists: without them each
         ;; vertex shader sorts as the other pass's would. Gathered, what's
         ;; left at half size is per pixel
-        half-pieces (cond gather? 0
-                          (and listable? low (some? (opt :along-pieces-half))) (clamp-pieces (opt :along-pieces-half))
-                          :else pieces)
+        half-pieces (long (cond gather? 0
+                                (and listable? low (some? (opt :along-pieces-half))) (clamp-pieces (opt :along-pieces-half))
+                                :else pieces))
         ;; Fanning sweeps stay at full size whenever pieces are drawn
         fans-sharp? (or (pos? pieces) (and low (pos? half-pieces)))
         ;; Per pixel the vertices are cheap, and the lists save nothing
@@ -1381,7 +1386,7 @@
                                              (.putInt (int n))
                                              (.putInt (int (bit-or (if low 1 0) (if fans-sharp? 2 0))))
                                              (.putInt (int (* 6 pieces)))
-                                             (.putInt (int (* 6 (long half-pieces))))
+                                             (.putInt (int (* 6 half-pieces)))
                                              (.flip))))
     (when strip-lists?
       ;; Strips: wide ones to the half size (4); indexed draws of 24
@@ -1513,21 +1518,26 @@
         out)
       (finally (gpu/release! b)))))
 
+(defn- clamped-texel
+  "The offset in an lw x lh RGBA image of texel x, y, clamped to its edge."
+  ^long [^long lw ^long lh ^long x ^long y]
+  (* 4 (+ (Math/max 0 (Math/min (dec lw) x)) (* lw (Math/max 0 (Math/min (dec lh) y))))))
+
 (defn- add-upsampled!
   "Adds the half-size image lo (lw x lh) into img (w x h), bilinear, as
    tonemap.wgsl's upsample does."
   [^floats img w h ^floats lo lw lh]
-  (let [w (long w) h (long h) lw (long lw) lh (long lh)
-        at (fn ^double [^long x ^long y ^long c]
-             (aget lo (+ c (* 4 (+ (Math/max 0 (Math/min (dec lw) x)) (* lw (Math/max 0 (Math/min (dec lh) y))))))))]
+  (let [w (long w) h (long h) lw (long lw) lh (long lh)]
     (dotimes [y h]
       (let [qy (- (/ (* (+ y 0.5) lh) h) 0.5) iy (long (Math/floor qy)) fy (- qy iy)]
         (dotimes [x w]
           (let [qx (- (/ (* (+ x 0.5) lw) w) 0.5) ix (long (Math/floor qx)) fx (- qx ix)
                 o (* 4 (+ x (* y w)))]
             (dotimes [c 3]
-              (let [top (+ (* (- 1.0 fx) (at ix iy c)) (* fx (at (inc ix) iy c)))
-                    bottom (+ (* (- 1.0 fx) (at ix (inc iy) c)) (* fx (at (inc ix) (inc iy) c)))]
+              (let [top (+ (* (- 1.0 fx) (aget lo (+ c (clamped-texel lw lh ix iy))))
+                           (* fx (aget lo (+ c (clamped-texel lw lh (inc ix) iy)))))
+                    bottom (+ (* (- 1.0 fx) (aget lo (+ c (clamped-texel lw lh ix (inc iy)))))
+                              (* fx (aget lo (+ c (clamped-texel lw lh (inc ix) (inc iy))))))]
                 (aset img (+ o c) (float (+ (aget img (+ o c)) (* (- 1.0 fy) top) (* fy bottom))))))))))
     img))
 

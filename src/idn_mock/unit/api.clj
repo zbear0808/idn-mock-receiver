@@ -61,6 +61,9 @@
       :points [[x y r g b] ...] :duration-us d :once? bool :channel key}
      {:type :dark :fixture [unit-name service-id] :ns when}")
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private required-fns [:start! :stop! :ports :status])
 
 (def ^:private optional-fns [:stream-label :brief :totals])

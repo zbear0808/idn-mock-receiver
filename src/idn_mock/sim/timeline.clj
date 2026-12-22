@@ -26,6 +26,7 @@
    0..1.")
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (defn- frame-arrays
   "Points [[x y r g b] ...] as one double[] of 5 values a point."
@@ -146,15 +147,15 @@
               t0 (long (:t0 tl))
               n (long (:n f))
               ^doubles a (:points f)
-              i (loop [i (long (:i tl))]
-                  (if (and (< i n) (< (sample-time f t0 i) h))
-                    (let [k (* 5 i)]
-                      (if (zero? i)
-                        (o (sample-time f t0 i) (aget a k) (aget a (inc k)) 0.0 0.0 0.0)
-                        (o (sample-time f t0 i) (aget a k) (aget a (inc k))
-                           (aget a (+ k 2)) (aget a (+ k 3)) (aget a (+ k 4))))
-                      (recur (inc i)))
-                    i))]
+              i (long (loop [i (long (:i tl))]
+                        (if (and (< i n) (< (sample-time f t0 i) h))
+                          (let [k (* 5 i)]
+                            (if (zero? i)
+                              (o (sample-time f t0 i) (aget a k) (aget a (inc k)) 0.0 0.0 0.0)
+                              (o (sample-time f t0 i) (aget a k) (aget a (inc k))
+                                 (aget a (+ k 2)) (aget a (+ k 3)) (aget a (+ k 4))))
+                            (recur (inc i)))
+                          i)))]
           (if (< i n)
             (assoc tl :i i :t h)
             ;; The frame is done: the next one, the same again, or home

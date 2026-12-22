@@ -7,6 +7,9 @@
   (:require [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defn- kind-of [unit]
   (try (kinds/of unit)
        (catch clojure.lang.ExceptionInfo _ nil)))

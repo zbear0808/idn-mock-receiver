@@ -4,6 +4,9 @@
   (:require [idn-mock.receiver :as rx]
             [idn-mock.sim.replay :as replay]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defn- start! [{:keys [on-record on-datagram] :as opts}]
   (assoc (rx/start! (cond-> (dissoc opts :on-record :kind)
                       on-record (assoc :on-datagram (if on-datagram

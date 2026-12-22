@@ -30,6 +30,16 @@
 
   :dev {:extra-paths ["dev"]}
 
+  ;; Tools to see where the hot path boxes or allocates (docs/performance.md,
+  ;; Tools): a REPL with clj-async-profiler, clj-java-decompiler and
+  ;; clj-memory-meter, which attach to this JVM. clj -M:<platform>:perf
+  :perf {:extra-paths ["dev" "test"]
+         :extra-deps {com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.9.0"}
+                      com.clojure-goes-fast/clj-java-decompiler {:mvn/version "0.3.7"}
+                      com.clojure-goes-fast/clj-memory-meter {:mvn/version "0.5.0"}}
+         :jvm-opts ["-Djdk.attach.allowAttachSelf" "-XX:+UnlockDiagnosticVMOptions" "-XX:+DebugNonSafepoints"
+                    "-Dclj-async-profiler.output-dir=target/profiles"]}
+
   ;; The viewer, headless, fed by laser-show's driver, saved as a PNG:
   ;; clj -M:<platform>:test:interop:dev:snapshot out.png
   :snapshot {:main-opts ["-m" "snapshot"]}
@@ -55,6 +65,15 @@
 
   :kondo {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.10.26"}}
           :main-opts ["-m" "clj-kondo.main"]}
+
+  ;; Fails on reflection or boxed math anywhere in src/ (and gpu/ with :sim),
+  ;; and on a file that doesn't opt in to the warnings
+  ;; (test/idn_mock/reflection_check.clj): clj -M:<platform>[:sim]:reflection
+  :reflection {:extra-paths ["test"]
+               :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                          "--enable-native-access=ALL-UNNAMED"
+                          "-Dglass.platform=headless" "-Dprism.order=sw" "-Djava.awt.headless=true"]
+               :main-opts ["-m" "idn-mock.reflection-check"]}
 
   ;; clj -T:build uber :platform :<platform>
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}}

@@ -18,6 +18,9 @@
    Spec sections: Hello is docs/IDN-Hello-2022-03-27-draft.pdf, Stream
    docs/ILDA-IDN-Stream-rev002.pdf.")
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 ;; The words a DAC reads, as the specs give them and Wireshark's IDN dissector
 ;; (epan/dissectors/packet-idn.c) names them
 
@@ -83,6 +86,12 @@
 (defn- u32 ^long [^bytes b i] (bit-or (bit-shift-left (u16 b i) 16) (u16 b (+ 2 (long i)))))
 
 (defn- wrap32 ^long [^long v] (bit-and v 0xFFFFFFFF))
+
+(defn- bit?
+  "Is bit n of x set? bit-test has no inline form: it boxes both numbers on
+   every call, which *warn-on-boxed* doesn't report."
+  [^long x ^long n]
+  (not (zero? (bit-and x (bit-shift-left 1 n)))))
 
 (defn- before?
   "Is 32-bit timestamp a before b, wraps taken care of (Stream §2.1)?"
@@ -204,7 +213,7 @@
     (if (< k n)
       (recur (inc k) (bit-or (bit-shift-left v 8) (u8 b (+ i k))))
       (let [bits (* 8 n)]
-        (if (and signed? (bit-test v (dec bits))) (- v (bit-shift-left 1 bits)) v)))))
+        (if (and signed? (bit? v (dec bits))) (- v (bit-shift-left 1 bits)) v)))))
 
 (defn- colour-shift
   "Stream §3.4.6: a hint's CSCL bits (7-6) shift colours right by twice
@@ -216,7 +225,7 @@
   "Is a sample dark whatever its colours: a format 1 hint with SHT clear
    (Stream §3.4.6), or an intensity of 0 (§3.4.9)?"
   [hint hint-format intensity]
-  (boolean (or (and hint (= 1 hint-format) (not (bit-test (long hint) 0)))
+  (boolean (or (and hint (= 1 hint-format) (not (bit? hint 0)))
                (and intensity (zero? (long intensity))))))
 
 (defn- read-sample!
@@ -236,7 +245,7 @@
     (loop [j 0]
       (when (< j nf)
         (let [slot (aget slots j)
-              v (read-value b (+ at (aget offsets j)) (aget octets j) (< -1 slot 2))
+              v (read-value b (+ at (aget offsets j)) (aget octets j) (and (<= 0 slot) (<= slot 1)))
               role (aget roles j)]
           (when (>= slot 0) (aset sample slot v))
           (cond (== role role-hint) (aset sample 5 v)
@@ -366,10 +375,10 @@
             chunk-type (u8 payload 3)
             ts (u32 payload 4)
             sequel? (>= chunk-type chunk-sequel)
-            has-config? (and (not sequel?) (bit-test cnl 6))
+            has-config? (and (not sequel?) (bit? cnl 6))
             scwc (when (and has-config? (>= n 12)) (u8 payload 8))
             ;; Stream §2.2: without Routing, SCWC is ignored by consumers
-            routing? (and scwc (bit-test (u8 payload 9) 0))
+            routing? (and scwc (bit? (u8 payload 9) 0))
             data-at (if has-config? (+ 12 (if routing? (* 4 (long scwc)) 0)) 8)
             chunk-header? (#{chunk-wave chunk-frame-samples chunk-frame-first} chunk-type)]
         (cond
@@ -382,7 +391,7 @@
           ;; Stream §2: content IDs 0x0000-0x7FFF are other IDN standards'.
           ;; The packet is fine; the message is one this service can't take
           ;; (Hello §6.3.3: MVErr, an invalid content ID)
-          (not (bit-test cnl 7))
+          (not (bit? cnl 7))
           {:content-id (u16 payload 2)}
 
           (and has-config? (nil? scwc))
@@ -401,7 +410,7 @@
                    :timestamp ts
                    :data-from (if chunk-header? (+ data-at 4) data-at)
                    :data-to n}
-            sequel? (assoc :last-fragment? (bit-test cnl 6))
+            sequel? (assoc :last-fragment? (bit? cnl 6))
             has-config? (assoc :scwc scwc
                                :cfl (u8 payload 9)
                                :service-id (u8 payload 10)
@@ -553,8 +562,8 @@
   [msg m s]
   (let [{:keys [channel-id has-config? chunk-type timestamp cfl scwc service-id service-mode]} m
         sequel? (>= (long chunk-type) chunk-sequel)
-        routing? (and has-config? (bit-test cfl 0))
-        close? (and has-config? (bit-test cfl 1))
+        routing? (and has-config? (bit? cfl 0))
+        close? (and has-config? (bit? cfl 1))
         c0 (get-in s [:channels channel-id] {})
         config-problems (when has-config?
                           (cond-> []
@@ -587,7 +596,7 @@
                 (merge (select-keys m [:channel-id :has-config? :chunk-type :timestamp :duration-us]))
                 (cond-> has-config? (assoc :service-id service-id :service-mode service-mode
                                            :tags (:tags m) :close? close?)
-                  (:chunk-flags m) (assoc :once? (and (not= chunk-type chunk-wave) (bit-test (:chunk-flags m) 0)))
+                  (:chunk-flags m) (assoc :once? (and (not= chunk-type chunk-wave) (bit? (:chunk-flags m) 0)))
                   sequel? (assoc :last-fragment? (:last-fragment? m))
                   (:open? c) (assoc :routed-service (:service-id c)))
                 (update :problems into (concat config-problems route-problems ts-problems gap-problems))
@@ -625,7 +634,7 @@
                        (-> (update :problems conj (problem :fragments "a first fragment before the last one's frame ended (Stream §2.1)"))
                            (update :pipeline conj :frg-err)))
                      (assoc c :pending {:first-ts timestamp :next 1 :duration-us (:duration-us m)
-                                        :once? (bit-test (long (:chunk-flags m)) 0)
+                                        :once? (bit? (:chunk-flags m) 0)
                                         :parts [(java.util.Arrays/copyOfRange b (int (:data-from m)) (int (:data-to m)))]})]))
 
           (= chunk-type chunk-sequel)
@@ -679,7 +688,7 @@
   {:pvl-err 13 :mcl-err 11 :dcm-err 9 :ckt-err 8 :cfg-err 7 :frg-err 6 :sm-err 4 :cnl-clsd 1 :cnl-rted 0})
 
 (defn- flags-of [bits events]
-  (reduce (fn [acc e] (if-let [b (bits e)] (bit-or acc (bit-shift-left 1 (long b))) acc)) 0 events))
+  (reduce (fn [acc e] (if-let [b (bits e)] (bit-or (long acc) (bit-shift-left 1 (long b))) acc)) 0 events))
 
 (defn- ack
   "The acknowledgement fields for msg, with the events since the last one

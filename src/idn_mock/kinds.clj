@@ -6,6 +6,9 @@
             [idn-mock.idn :as idn]
             [idn-mock.unit.api :as api]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defonce ^:private registry (atom {:idn idn/kind}))
 
 (defn kind

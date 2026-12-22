@@ -36,6 +36,7 @@
            [javafx.scene.text Font]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 ;; The orbit camera
 
@@ -43,6 +44,7 @@
   "An orbit around the scene camera's look-at, from where it stands."
   [{:keys [position look-at]}]
   (let [[dx dy dz] (map - position look-at)
+        dx (double dx) dy (double dy) dz (double dz)
         d (Math/sqrt (+ (* dx dx) (* dy dy) (* dz dz)))]
     {:target (vec look-at) :distance d
      :yaw (Math/atan2 dx dz) :pitch (Math/asin (/ dy d))}))
@@ -51,6 +53,8 @@
   "The camera of an orbit, the rest of it from camera."
   [camera {:keys [target distance yaw pitch]}]
   (let [[tx ty tz] target
+        tx (double tx) ty (double ty) tz (double tz)
+        distance (double distance) yaw (double yaw) pitch (double pitch)
         c (Math/cos pitch)]
     (assoc camera
            :position [(+ tx (* distance c (Math/sin yaw))) (+ ty (* distance (Math/sin pitch)))
@@ -58,15 +62,16 @@
            :look-at target)))
 
 (defn- pan [{:keys [yaw] :as o} dx dy]
-  (let [k (* 0.002 (:distance o))
+  (let [k (* 0.002 (double (:distance o)))
+        dx (double dx) dy (double dy)
         right [(Math/cos yaw) 0.0 (- (Math/sin yaw))]]
-    (update o :target (fn [t] (mapv + t (map #(* (- k) dx %) right) [0.0 (* k dy) 0.0])))))
+    (update o :target (fn [t] (mapv + t (map #(* (- k) dx (double %)) right) [0.0 (* k dy) 0.0])))))
 
 ;; The overlay
 
 (def ^:private box-edges
   (let [corners (vec (for [x [0 1] y [0 1] z [0 1]] [x y z]))]
-    (for [i (range 8) j (range (inc i) 8)
+    (for [i (range 8) j (range (inc (long i)) 8)
           :when (= 1 (count (filter true? (map not= (corners i) (corners j)))))]
       [(corners i) (corners j)])))
 
@@ -84,13 +89,13 @@
     (.setLineWidth gc 1.0)
     (.setStroke gc (Color/rgb 90 90 90 0.6))
     (doseq [[a b] box-edges]
-      (line! (mapv (fn [k lo hi] (if (zero? k) lo hi)) a [x0 y0 z0] [x1 y1 z1])
-             (mapv (fn [k lo hi] (if (zero? k) lo hi)) b [x0 y0 z0] [x1 y1 z1])))
+      (line! (mapv (fn [k lo hi] (if (zero? (long k)) lo hi)) a [x0 y0 z0] [x1 y1 z1])
+             (mapv (fn [k lo hi] (if (zero? (long k)) lo hi)) b [x0 y0 z0] [x1 y1 z1])))
     (.setFont gc (Font. "System" 12.0))
     (doseq [p projectors]
       (let [beam (optics/projector-fn p)
             o (:position p)
-            at (fn [x y r] (let [[dx dy dz] (beam x y)] (mapv + o (map #(* r (double %)) [dx dy dz]))))
+            at (fn [x y r] (let [[dx dy dz] (beam x y)] (mapv + o (map #(* (double r) (double %)) [dx dy dz]))))
             sel? (= selected (:name p))]
         (.setStroke gc (if sel? Color/WHITE (Color/rgb 200 200 80 0.8)))
         (line! o (at 0 0 3.0))
@@ -250,11 +255,11 @@
                                                      (if (.isShiftDown e)
                                                        (swap! *orbit pan dx dy)
                                                        (swap! *orbit (fn [o] (-> o (update :yaw - (* 0.005 dx))
-                                                                                 (update :pitch #(max -1.5 (min 1.5 (+ % (* 0.005 dy)))))))))
+                                                                                 (update :pitch #(max -1.5 (min 1.5 (+ (double %) (* 0.005 dy)))))))))
                                                      (reset! drag [(.getX e) (.getY e)]))))
                              :on-scroll (fn [^ScrollEvent e]
                                           (reset! *use-orbit? true)
-                                          (swap! *orbit update :distance #(max 0.5 (* % (Math/exp (* -0.002 (.getDeltaY e)))))))
+                                          (swap! *orbit update :distance #(max 0.5 (* (double %) (Math/exp (* -0.002 (.getDeltaY e)))))))
                              :children [{:fx/type fx/ext-on-instance-lifecycle
                                          :on-created #(start-view! % ctx)
                                          :on-deleted stop-pulse!

@@ -28,6 +28,9 @@ jobs:
             ~/.gitlibs
           key: ${{ runner.os }}-clojure-lint-${{ hashFiles('**/deps.edn') }}
       - run: clojure -M:kondo --lint src test gpu gpu-test dev --parallel --fail-level warning
+      # No reflection or boxed maths in src/ and gpu/ (gpu/ only loads here:
+      # its natives load on first use)
+      - run: clojure -M:linux:sim:reflection
 
   # Unit and headless UI tests: JavaFX's headless platform, so no display
   # or Xvfb. :interop needs a laser-idn-project checkout next to this one,

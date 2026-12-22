@@ -14,6 +14,9 @@
   (:import [java.util.concurrent ConcurrentHashMap LinkedBlockingQueue TimeUnit]
            [java.util.function Function]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (defn feed
   "A live feed. Its hooks queue from the start; start! names the units, so
    their header entries are the started units' own, as a recording's are."

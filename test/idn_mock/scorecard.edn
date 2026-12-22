@@ -1,0 +1,12 @@
+;; The allocation scorecard's baseline (idn-mock.scorecard-test): bytes a
+;; call, counted in a JVM with escape analysis off, so every run of the same
+;; code counts the same. Counted on macOS arm64 (OpenJDK 25.0.5). Lower a
+;; count in the commit that claims the gain; raise one only with the reason
+;; in the commit.
+{:jdk 25
+ :bytes-per-call {:idn-decode 50346
+                  :idn-receive 53007
+                  :idn-ack 51850
+                  :idn-replay 52714
+                  :toy-receive 42874
+                  :toy-replay 42154}}

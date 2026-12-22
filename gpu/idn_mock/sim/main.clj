@@ -11,6 +11,9 @@
             [idn-mock.units :as units])
   (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private usage
   "clj -M:<platform>:sim preview --scene FILE [--record FILE] [--host ADDRESS]
                                 [--size WxH] [--latency-ms N] [--max-fps N] [--snapshot PNG --after S]
@@ -121,7 +124,7 @@ clj -M:<platform>:sim render [options]
         cam (:camera s)
         [width height] (:resolution cam)
         from (double (or from 0.0))
-        to (double (min length-s (or to length-s)))
+        to (double (min (double length-s) (double (or to length-s))))
         ;; 0.5 s at 10 fps is 5 frames, though (0.7 - 0.2) * 10 is 4.99...
         n (max 0 (long (Math/floor (+ 1e-6 (* (- to from) (double (:fps cam)))))))
         ffmpeg (when (video/ffmpeg-available? ffmpeg) ffmpeg)
@@ -150,7 +153,7 @@ clj -M:<platform>:sim render [options]
                         (if (realized? producer) (do @producer (throw (ex-info "the frames stopped coming" {}))) (recur))))]
           ;; A frame behind: the GPU draws this one while the last maps
           (when-let [frame (render/frame-pipelined! r job)] ((:write! w) frame))
-          (when (and progress? (or (= k (dec n)) (zero? (mod k (max 1 (long (:fps cam)))))))
+          (when (and progress? (or (= k (dec n)) (zero? (long (mod k (max 1 (long (:fps cam))))))))
             (let [secs (/ (- (System/nanoTime) started) 1e9)
                   rate (/ (inc k) secs)]
               (binding [*out* *err*]

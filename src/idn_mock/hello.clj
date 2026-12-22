@@ -13,6 +13,9 @@
            [java.nio.charset StandardCharsets]
            [java.util Arrays]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 ;; Hello §2.1's command table, and packet-idn.c's names
 (def ^:const cmd-ping-request 0x08)          ; "Ping request", IDNCMD_PING_REQUEST
 (def ^:const cmd-ping-response 0x09)         ; "Ping response", IDNCMD_PING_RESPONSE
@@ -94,13 +97,13 @@
    a unit), such as the name and the port. A unit ID that is all zeros or
    all 0xFF counts as none to laser-show, so this never is one."
   ^bytes [seed]
-  (let [h (hash (str seed))
+  (let [h (long (hash (str seed)))
         out (byte-array 16)]
     (aset-byte out 0 7)
     (aset-byte out 1 1)
     (aset-byte out 2 (unchecked-byte 0x02))
     (aset-byte out 3 (unchecked-byte 0x1D))
-    (doseq [i (range 4)]
+    (dotimes [i 4]
       (aset-byte out (+ 4 i) (unchecked-byte (bit-shift-right h (* 8 (- 3 i))))))
     out))
 
@@ -123,8 +126,7 @@
   ;; §3.2.1: later versions may add fields, so the struct is 16 octets or more
   (let [size (when (pos? (alength payload)) (bit-and (aget payload 0) 0xFF))
         valid? (and size (>= (long size) 16) (>= (alength payload) (long size)))
-        op (when valid? (bit-and (aget payload 1) 0xFF))
-        result (case op 0x01 0x00 0x02 0xFE 0xFF)
+        result (if valid? (case (bit-and (aget payload 1) 0xFF) 0x01 0x00 0x02 0xFE 0xFF) 0xFF)
         buf (doto (ByteBuffer/allocate 8) (.order ByteOrder/BIG_ENDIAN))]
     (header! buf cmd-client-group-response req)
     (.put buf (unchecked-byte 4))
@@ -152,8 +154,8 @@
    1 to 255 of them, distinct IDs in 1..255 (§4.2.3: 0 is not valid), and at
    most one default per service type (§4.2.3)?"
   [services]
-  (and (<= 1 (count services) 255)
-       (every? #(and (int? (:id %)) (<= 1 (long (:id %)) 255)) services)
+  (and (<= 1 (count services)) (<= (count services) 255)
+       (every? #(and (int? (:id %)) (<= 1 (long (:id %))) (<= (long (:id %)) 255)) services)
        (apply distinct? (map :id services))
        (every? #(<= (count %) 1)
                (vals (group-by #(or (:type %) service-type-laser) (filter :default? services))))))

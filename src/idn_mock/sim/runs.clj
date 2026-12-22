@@ -19,10 +19,14 @@
   (:require [idn-mock.sim.beams :as beams]))
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (def ^:const floats-per-run
   ;; beams.wgsl's Step: dir t, light projector, dir1 duration
   12)
+
+(defn- rows-opened ^long [^double t ^double rolling ^long height]
+  (Math/max 0 (Math/min height (inc (long (Math/floor (- (/ (* t height) rolling) 0.5)))))))
 
 (defn row-cell
   "Which rows' shutter windows a step at t (s from the window's start) falls
@@ -33,9 +37,8 @@
   ^long [^double t ^double rolling ^double shutter ^long height]
   (if (<= rolling 0.0)
     0
-    (let [opened (fn ^long [^double t] (Math/max 0 (Math/min height (inc (long (Math/floor (- (/ (* t height) rolling) 0.5)))))))]
-      ;; Rows opened by t, less those closed by then
-      (+ (* (opened t) (inc height)) (opened (- t shutter))))))
+    ;; Rows opened by t, less those closed by then
+    (+ (* (rows-opened t rolling height) (inc height)) (rows-opened (- t shutter) rolling height))))
 
 (def ^:private max-sweep
   ;; Steps in one sweep at most: beams/steps cuts them 0.75 px apart, so a
@@ -88,8 +91,7 @@
   (let [c (long c) rolling (double rolling) shutter (double shutter) height (long height)
         per (long beams/floats-per-step)
         out (int-array (max 1 c))
-        still (long still-bit)
-        cell (fn ^long [^long k] (row-cell (aget a (+ (* k per) 3)) rolling shutter height))]
+        still (long still-bit)]
     (if (zero? c)
       [out 0]
       (loop [k 1 i 0 n 1 still? true at 0]
@@ -100,7 +102,8 @@
                                (== (aget a (+ sk 1)) (aget a (+ si 1)))
                                (== (aget a (+ sk 2)) (aget a (+ si 2))))]
             (cond
-              (and merge? still? same-way? (== (cell k) (cell i)))
+              (and merge? still? same-way? (== (row-cell (aget a (+ sk 3)) rolling shutter height)
+                                                         (row-cell (aget a (+ si 3)) rolling shutter height)))
               (recur (inc k) i (inc n) true at)
 
               (and merge? (or (== n 1) (not still?)) (not same-way?) (sweepable? a i (long n) k))

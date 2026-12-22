@@ -11,6 +11,9 @@
            [javafx.scene.paint Color]
            [javafx.scene.text Font]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private grid-color (Color/rgb 40 40 40))
 
 (def ^:private message-color (Color/rgb 80 80 80))

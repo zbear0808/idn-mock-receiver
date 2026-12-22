@@ -16,6 +16,7 @@
    column-major, as WGSL's mat4x4f reads them).")
 
 (set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
 
 (defn- rad ^double [^double deg] (Math/toRadians deg))
 
@@ -75,6 +76,7 @@
         c (Math/cos a) s (Math/sin a)
         fx (if flip-x? -1.0 1.0)
         fy (if flip-y? -1.0 1.0)
+        sx (double sx) sy (double sy) ox (double ox) oy (double oy) kx (double kx) ky (double ky)
         masks (mapv (fn [{[x0 y0] :min [x1 y1] :max}] (mapv double [x0 y0 x1 y1])) masks)]
     (fn [x y]
       (let [x (* fx sx (double x))
@@ -85,7 +87,7 @@
             yk (* yr (+ 1.0 (* kx xr)))
             x (+ xk ox)
             y (+ yk oy)
-            masked? (some (fn [[x0 y0 x1 y1]] (and (<= x0 x x1) (<= y0 y y1))) masks)
+            masked? (some (fn [[x0 y0 x1 y1]] (and (<= (double x0) x) (<= x (double x1)) (<= (double y0) y) (<= y (double y1)))) masks)
             cx (clip x) cy (clip y)]
         [cx cy (cond masked? false
                      (or (not= cx x) (not= cy y)) :clipped
@@ -162,8 +164,8 @@
               masked? (loop [i 0]
                         (cond (>= i nm) false
                               (let [k (* 4 i)]
-                                (and (<= (aget masks k) x (aget masks (+ k 2)))
-                                     (<= (aget masks (+ k 1)) y (aget masks (+ k 3))))) true
+                                (and (<= (aget masks k) x) (<= x (aget masks (+ k 2)))
+                                     (<= (aget masks (+ k 1)) y) (<= y (aget masks (+ k 3))))) true
                               :else (recur (inc i))))
               cx (clip x) cy (clip y)
               ax (* hx cx) ay (* hy cy)]
@@ -185,12 +187,15 @@
 
 ;; The camera
 
-(defn- sub [[ax ay az] [bx by bz]] [(- ax bx) (- ay by) (- az bz)])
+(defn- sub [[ax ay az] [bx by bz]]
+  [(- (double ax) (double bx)) (- (double ay) (double by)) (- (double az) (double bz))])
 
 (defn- cross [[ax ay az] [bx by bz]]
-  [(- (* ay bz) (* az by)) (- (* az bx) (* ax bz)) (- (* ax by) (* ay bx))])
+  (let [ax (double ax) ay (double ay) az (double az) bx (double bx) by (double by) bz (double bz)]
+    [(- (* ay bz) (* az by)) (- (* az bx) (* ax bz)) (- (* ax by) (* ay bx))]))
 
-(defn- dot ^double [[ax ay az] [bx by bz]] (+ (* ax bx) (* ay by) (* az bz)))
+(defn- dot ^double [[ax ay az] [bx by bz]]
+  (+ (* (double ax) (double bx)) (* (double ay) (double by)) (* (double az) (double bz))))
 
 (defn- normalize [v]
   (let [n (Math/sqrt (dot v v))] (mapv #(/ (double %) n) v)))
@@ -202,7 +207,8 @@
   (let [f (normalize (sub look-at position))
         s (normalize (cross f [0 1 0]))
         u (cross s f)
-        [sx sy sz] s [ux uy uz] u [fx fy fz] f]
+        [sx sy sz] s [ux uy uz] u [fx fy fz] f
+        fx (double fx) fy (double fy) fz (double fz)]
     (double-array [sx ux (- fx) 0
                    sy uy (- fy) 0
                    sz uz (- fz) 0
@@ -234,8 +240,9 @@
         w (double w) h (double h)]
     (fn [[x y z]]
       (let [x (double x) y (double y) z (double z)
-            row (fn ^double [^long r] (+ (* (aget v r) x) (* (aget v (+ 4 r)) y) (* (aget v (+ 8 r)) z) (aget v (+ 12 r))))
-            vx (row 0) vy (row 1) vz (row 2)
+            vx (+ (* (aget v 0) x) (* (aget v 4) y) (* (aget v 8) z) (aget v 12))
+            vy (+ (* (aget v 1) x) (* (aget v 5) y) (* (aget v 9) z) (aget v 13))
+            vz (+ (* (aget v 2) x) (* (aget v 6) y) (* (aget v 10) z) (aget v 14))
             cx (+ (* (aget p 0) vx) (* (aget p 4) vy) (* (aget p 8) vz) (aget p 12))
             cy (+ (* (aget p 1) vx) (* (aget p 5) vy) (* (aget p 9) vz) (aget p 13))
             cw (+ (* (aget p 3) vx) (* (aget p 7) vy) (* (aget p 11) vz) (aget p 15))]

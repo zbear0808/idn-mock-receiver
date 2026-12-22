@@ -36,6 +36,9 @@
            [java.time Instant]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private ^String magic "IDNREC02")
 
 (def ^:private ^String magic-v1 "IDNREC01")

@@ -125,6 +125,9 @@ clj -M:<platform>:test -n idn-mock.viewer-test   # just the UI tests
 clj -M:<platform>:test:screenshots          # retake the README's screenshots into docs/images
 clj -M:<platform>:test:interop              # laser-show's driver and Scan against the mock
 clj -M:<platform>:latency                   # the mock's own latency and throughput, IDN and an add-on kind
+clj -M:<platform>:test -n idn-mock.scorecard-test   # bytes the hot path allocates a call, against its baseline
+clj -M:<platform>:sim:reflection            # no reflection or boxed maths in src/ and gpu/
+clj -M:<platform>:perf                      # a REPL with clj-async-profiler and clj-java-decompiler
 clj -M:<platform>:test:interop:dev:snapshot out.png   # the viewer, headless, as a PNG
 clj -M:kondo --lint src test gpu gpu-test interop dev --parallel --fail-level warning
 clj -T:build uber :platform :<platform>     # target/idn-mock-receiver-<version>-standalone.jar

@@ -18,6 +18,9 @@
    last packet (Hello §6.2.2, §7.2)."
   (:require [idn-mock.wire :as wire]))
 
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* :warn-on-boxed)
+
 (def ^:private ^:const link-timeout-ns
   ;; Hello §7.2: a link times out after 1 second
   1000000000)
