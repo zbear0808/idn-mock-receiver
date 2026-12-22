@@ -4,7 +4,9 @@ A mock IDN laser DAC with a viewer, in Clojure 1.12 and cljfx. See README.md for
 the layout and commands. Always add a platform alias (`:mac`, `:mac-arm`, `:win`,
 `:linux`) to any command that loads JavaFX.
 
-- **Specs:** `docs/IDN-Hello-2022-03-27-draft.pdf` and `docs/ILDA-IDN-Stream-rev002.pdf`.
+- **Specs:** `docs/IDN-Hello-2022-03-27-draft.pdf` and `docs/ILDA-IDN-Stream-rev002.pdf`,
+  with Markdown copies beside them (`.md`) to read and search; `#sec-6-3-3` is
+  §6.3.3. The PDF is authoritative.
   A rule or field cites its section ("Hello §6.3.3", "Stream §2.2"); check the
   section says it before you cite it.
 - **Outside oracles:** `test-resources/idn-reference/` and the literals in
