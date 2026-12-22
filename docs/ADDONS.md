@@ -204,17 +204,40 @@ none of them is registered.
 
 - Your namespaces, under a root of your own (`acme.mock.`), as sources.
 - **Never Clojure, and nothing under `idn_mock/`.** The mock refuses a jar
-  that has either.
+  with any entry under `clojure/` (stricter than laser-show, which looks
+  for `clojure/core__init.class` only), or under `idn_mock/`.
 - Don't bundle libraries either. Clojure namespaces are global to the
   process, so two add-ons that bundle one library at different versions
   would clash. The JDK is fine.
 
 Each jar gets a classloader of its own, whose parent is the mock's. So the
-mock's Clojure and `idn-mock.unit.api` are always the ones used. The mock
-calls your `:start!` and `:stop!` with that classloader as the thread's
-context classloader, so threads your `:start!` starts inherit it, and
-`(clojure.java.io/resource "acme/mock/table.bin")` finds your jar's
-resources there.
+mock's Clojure and `idn-mock.unit.api` are always the ones used. Every
+function of your kind runs with that classloader as the thread's context
+classloader: the mock sets it around each call of `:ports`, `:start!`,
+`:stop!`, `:status`, `:brief`, `:totals`, `:stream-label` and, in
+playback, `:replay`'s functions, and the live preview's thread for your
+unit has it from the start. So threads your `:start!` starts inherit it,
+and `(clojure.java.io/resource "acme/mock/table.bin")` finds your jar's
+resources from any of them. (Setting it costs about 10 ns a call on an M1,
+nothing beside a status line built 60 times a second.)
+
+The loader reads the jar through uncached connections, so that closing it
+when the add-on fails closes the file too: Windows doesn't keep a failed
+jar locked, and a fixed jar copied over it is read afresh.
+
+laser-show's add-on loader has more, which the mock leaves out on purpose:
+it is a test tool, run from a terminal, whose add-ons are a developer's.
+
+- **`:platforms`**: laser-show skips an add-on whose descriptor lists
+  other OSes or architectures. The mock loads every add-on; one that can't
+  run here fails as its namespace does.
+- **Installing as `.jar.new`**: laser-show copies a new jar in beside the
+  loaded one, which Windows locks, and swaps it in at the next start. The
+  mock has no install step: copy the jar into the folder while the mock
+  isn't running.
+- **Per-OS folders**: laser-show's add-ons sit in its app folder, which is
+  each OS's own. The mock's are in `IdnMock/addons` in the home folder on
+  every OS (§5).
 
 ## 4. Recording and replay
 

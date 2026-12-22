@@ -201,3 +201,25 @@
       (is (= :failed (:state (first (filter #(= :acme/cp-fail (:id %)) (addons/load-all! {:dir (temp-dir)}))))))
       (is (some? (.getResource loader "keep.txt")) "the classpath's loader isn't the add-on's to close")
       (finally (.setContextClassLoader thread before)))))
+
+(deftest a-failed-jar-lets-go-of-its-file-test
+  ;; The loader reads its jar through uncached connections, so closing it
+  ;; closes the file: Windows can then replace or delete a jar that failed,
+  ;; and no platform reads a replaced jar's old contents from a cache
+  (let [dir (temp-dir)
+        descriptor (pr-str {:id :acme/again :kinds '[acme.again.unit/kind]})
+        f (jar! dir "again.jar" {"idn-mock-addon.edn" descriptor
+                                 (path-of "acme.again.unit") "(ns acme.again.unit) (throw (ex-info \"first try\" {}))"})
+        load! #(only (addons/load-all! {:files [f] :dir (temp-dir) :classpath? false}))]
+    (try
+      (is (= "Could not load acme.again.unit: first try" (:error (load!))))
+      (testing "the failed jar's file can go"
+        (is (.delete f)))
+      (testing "and a fixed jar in its place loads, read afresh"
+        (jar! dir "again.jar" {"idn-mock-addon.edn" descriptor
+                               (path-of "acme.again.unit") (toy-source "acme.again.unit" :acme/again)})
+        (is (= {:state :loaded} (select-keys (load!) [:state :error])))
+        (is (contains? (kinds/ids) :acme/again))
+        (is (false? (.getUseCaches (.openConnection (.getResource ^ClassLoader (kinds/loader (kinds/kind :acme/again)) "idn-mock-addon.edn"))))
+            "its connections are uncached"))
+      (finally (kinds/unregister! :acme/again)))))

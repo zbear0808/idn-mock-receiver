@@ -68,9 +68,16 @@
   (when-let [^AnimationTimer t (.remove (.getProperties node) ::timer)]
     (.stop t)))
 
+(defn- stream-label
+  "Kind's :stream-label, called with its add-on's classloader, or the key."
+  [kind]
+  (if-let [l (:stream-label kind)]
+    (fn [k s] (kinds/call-in kind l k s))
+    (fn [k _] (pr-str k))))
+
 (defn- start-canvas! [^Canvas canvas streams k kind]
   (let [last-drawn (volatile! ::never)
-        label (or (:stream-label kind) (fn [k _] (pr-str k)))
+        label (stream-label kind)
         waiting (or (:waiting kind) "Waiting for frames")]
     (on-pulse! canvas
                (fn []
@@ -98,7 +105,7 @@
    (str/join "   " (cons (str (count rxs) " units")
                          (for [[k us] by-kind
                                :when (:totals k)]
-                           ((:totals k) us))))))
+                           (kinds/call-in k (:totals k) us))))))
 
 (defn- start-status! [^Label label text-fn]
   (on-pulse! label (fn []

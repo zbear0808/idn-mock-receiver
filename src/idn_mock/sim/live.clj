@@ -9,7 +9,8 @@
    lot, or a kind that decodes slowly, doesn't hold up the others' frames;
    each fixture's events stay in order. The units' :on-record only queues
    (hook), so they're never held up."
-  (:require [idn-mock.sim.playback :as playback])
+  (:require [idn-mock.kinds :as kinds]
+            [idn-mock.sim.playback :as playback])
   (:import [java.util.concurrent ConcurrentHashMap LinkedBlockingQueue TimeUnit]
            [java.util.function Function]))
 
@@ -97,11 +98,16 @@
           :let [replay (playback/replay-of unit)]]
     (if-not replay
       (turn-off! f i)
-      (swap! threads conj
-           (doto (Thread. ^Runnable (worker f i replay unit events errors)
-                          (str "idn-mock-live-" i))
-             (.setDaemon true)
-             (.start)))))
+      (let [t (Thread. ^Runnable (worker f i replay unit events errors)
+                       (str "idn-mock-live-" i))]
+        ;; The thread is this unit's alone, so its kind's classloader is its
+        ;; context one for every :replay call, as kinds/call-in gives :start!,
+        ;; at no cost a call
+        (when-let [^ClassLoader cl (kinds/loader (kinds/of unit))]
+          (.setContextClassLoader t cl))
+        (.setDaemon t true)
+        (.start t)
+        (swap! threads conj t))))
   f)
 
 (defn stop! [{:keys [^ConcurrentHashMap queues threads]}]

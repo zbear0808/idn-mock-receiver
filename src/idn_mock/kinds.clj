@@ -60,16 +60,32 @@
   (::loader k))
 
 (defn call-in
-  "(f) with the thread's context classloader that of kind k's add-on, so
-   that threads the add-on starts, and the resources it looks up, see its
-   jar."
-  [k f]
-  (if-let [^ClassLoader cl (::loader k)]
-    (let [t (Thread/currentThread)
-          before (.getContextClassLoader t)]
-      (.setContextClassLoader t cl)
-      (try (f) (finally (.setContextClassLoader t before))))
-    (f)))
+  "(f), (f a) or (f a b) with the thread's context classloader that of kind
+   k's add-on, so that threads the add-on starts, and the resources it looks
+   up, see its jar. A built-in kind's f is called as it is, and the arities
+   take f's arguments rather than a closure, as the viewer calls :status
+   on every pulse."
+  ([k f]
+   (if-let [^ClassLoader cl (::loader k)]
+     (let [t (Thread/currentThread)
+           before (.getContextClassLoader t)]
+       (.setContextClassLoader t cl)
+       (try (f) (finally (.setContextClassLoader t before))))
+     (f)))
+  ([k f a]
+   (if-let [^ClassLoader cl (::loader k)]
+     (let [t (Thread/currentThread)
+           before (.getContextClassLoader t)]
+       (.setContextClassLoader t cl)
+       (try (f a) (finally (.setContextClassLoader t before))))
+     (f a)))
+  ([k f a b]
+   (if-let [^ClassLoader cl (::loader k)]
+     (let [t (Thread/currentThread)
+           before (.getContextClassLoader t)]
+       (.setContextClassLoader t cl)
+       (try (f a b) (finally (.setContextClassLoader t before))))
+     (f a b))))
 
 (defn unregister! [id]
   (when-not (= :idn id)

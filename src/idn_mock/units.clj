@@ -21,7 +21,7 @@
    port can't clash)."
   [kind {:keys [host] :as opts}]
   (let [address (.getHostAddress (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress)))]
-    (for [[proto port] ((:ports kind) opts)
+    (for [[proto port] (kinds/call-in kind (:ports kind) opts)
           :when (and port (pos? (long port)))]
       [address proto port])))
 
@@ -105,12 +105,14 @@
 (defn status
   "Unit r's status line, as its kind gives it."
   [r]
-  ((:status (kinds/of r)) r))
+  (let [k (kinds/of r)]
+    (kinds/call-in k (:status k) r)))
 
 (defn brief
   "Unit r's short status: its kind's :brief, or its status line."
   [r]
-  ((or (:brief (kinds/of r)) (:status (kinds/of r))) r))
+  (let [k (kinds/of r)]
+    (kinds/call-in k (or (:brief k) (:status k)) r)))
 
 (defn unit
   "The unit named name, or nil."

@@ -219,3 +219,54 @@
               (is (< (- (long t) t0) 80000000) "at its due time (20 ms), not the next 100 ms tick")))
           (finally (live/stop! f))))
       (finally (kinds/unregister! :toy/due)))))
+
+(deftest a-kinds-functions-run-in-its-loader-test
+  ;; An add-on's kind, registered with its loader as idn-mock.addons does:
+  ;; every function the mock calls sees that loader as the thread's context
+  ;; one, on whichever thread calls it
+  (let [loader (java.net.URLClassLoader. (make-array java.net.URL 0) (.getContextClassLoader (Thread/currentThread)))
+        seen (atom {})
+        note (fn [k f] (fn [& args] (swap! seen assoc k (.getContextClassLoader (Thread/currentThread))) (apply f args)))
+        r (:replay toy/kind)
+        k (-> (assoc toy/kind :id :toy/loader)
+              (update :ports #(note :ports %))
+              (update :start! #(note :start! %))
+              (update :stop! #(note :stop! %))
+              (update :status #(note :status %))
+              (assoc :brief (note :brief (fn [_] "toy")))
+              (assoc :totals (note :totals (fn [us] (str (count us) " toys"))))
+              (update :stream-label #(note :stream-label %))
+              (assoc :replay (assoc r :step (note :step (:step r)) :idle (note :idle (:idle r)) :finish (note :finish (:finish r)))))
+        file (doto (File/createTempFile "idn-mock" ".idnrec") (.deleteOnExit))]
+    (kinds/register-all! [k] :test loader)
+    (try
+      (let [rec (record/recorder file)
+            u (units/start! [{:name "L" :kind :toy/loader :on-record (record/hook rec 0)}])
+            unit (first (:units u))
+            s (client)]
+        (record/start! rec (:units u))
+        (try
+          (send! s unit (toy/datagram square))
+          (is (api/wait-for! #(seq @(:streams unit)) 2000))
+          (units/status unit)
+          (units/brief unit)
+          (viewer/units-status [unit])
+          (let [[sk st] (first @(:streams unit))]
+            ((#'viewer/stream-label (kinds/of unit)) sk st))
+          (finally (.close s) (units/stop! u) (record/close! rec))))
+      (testing "the unit, the window and playback"
+        (is (seq (playback/events file)))
+        (is (= #{:ports :start! :stop! :status :brief :totals :stream-label :step :finish} (set (keys @seen))))
+        (is (every? #(identical? loader %) (vals @seen))
+            (str "not in its loader: " (keys (remove #(identical? loader (val %)) @seen)))))
+      (reset! seen {})
+      (testing "the live feed's thread"
+        (let [f (live/feed)]
+          (live/start! f [{:kind :toy/loader :name "L"}])
+          (try
+            ((live/hook f 0) {:tag 0 :address "127.0.0.1" :port 5 :ns 1 :bytes (toy/datagram square)})
+            (is (api/wait-for! #(contains? @seen :idle) 2000))
+            (finally (live/stop! f))))
+        (is (= #{:step :idle} (set (keys @seen))))
+        (is (every? #(identical? loader %) (vals @seen))))
+      (finally (kinds/unregister! :toy/loader)))))

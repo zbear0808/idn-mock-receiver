@@ -16,7 +16,7 @@
             [idn-mock.kinds :as kinds])
   (:import [clojure.lang DynamicClassLoader]
            [java.io File InputStream]
-           [java.net URL URLClassLoader]
+           [java.net URI URL URLClassLoader URLConnection URLStreamHandler URLStreamHandlerFactory]
            [java.util.zip ZipEntry ZipFile]))
 
 (set! *warn-on-reflection* true)
@@ -83,6 +83,27 @@
       (catch Exception e
         {:error (str "Can't read " label ": " (ex-message e))}))))
 
+(def ^:private ^URLStreamHandlerFactory uncached-jars
+  "jar: URLs whose connections keep out of the JVM's cache of open jar files.
+   Clojure's require reads a namespace through its resource URL, and a jar
+   file that went into that cache stays open after its loader is closed:
+   Windows keeps it locked, and a jar put in its place is read from the old
+   file."
+  (reify URLStreamHandlerFactory
+    (createURLStreamHandler [_ protocol]
+      (when (= "jar" protocol)
+        (proxy [URLStreamHandler] []
+          (openConnection [^URL u]
+            ;; The URL again, with the JDK's own jar handler
+            (doto ^URLConnection (.openConnection (.toURL (URI/create (.toExternalForm u))))
+              (.setUseCaches false))))))))
+
+(defn- jar-loader
+  "A classloader of jar file f alone, under parent, that lets go of f when
+   closed."
+  ^URLClassLoader [^File f ^ClassLoader parent]
+  (URLClassLoader. ^"[Ljava.net.URL;" (into-array URL [(.toURL (.toURI f))]) parent uncached-jars))
+
 (defn- root-message [^Throwable e]
   (let [root (last (take-while some? (iterate #(.getCause ^Throwable %) e)))]
     (or (ex-message root) (str (class root)))))
@@ -145,9 +166,7 @@
       (status :failed (str "Add-on " (:id descriptor) " is already loaded from " (get loaded (:id descriptor))))
 
       :else
-      (let [^ClassLoader cl (if file
-                              (URLClassLoader. ^"[Ljava.net.URL;" (into-array URL [(.toURL (.toURI file))]) ^ClassLoader parent)
-                              loader)
+      (let [^ClassLoader cl (if file (jar-loader file parent) loader)
             {:keys [kinds error]} (try (resolve-kinds (:kinds descriptor) cl)
                                        (catch Throwable e {:error (str "Could not load " source ": " (root-message e))}))
             result (if error {:error error} (register-all! kinds (:id descriptor) cl))]

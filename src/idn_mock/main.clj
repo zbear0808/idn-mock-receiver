@@ -99,7 +99,8 @@ finds the one on 7255, and a sender reaches the others by their port.")
   (println (str (units/unit-name r) ": " (units/status r)))
   (doseq [[k {:keys [points fps closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
     (println (format "  %s: %d points, %.1f fps%s%s"
-                     (if-let [label (:stream-label (kinds/of r))] (label k s) (pr-str k))
+                     (let [kind (kinds/of r)]
+                       (if-let [label (:stream-label kind)] (kinds/call-in kind label k s) (pr-str k)))
                      (count points) (double (or fps 0.0))
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
                      (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))))
