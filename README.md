@@ -47,7 +47,10 @@ They share one address, on their own ports. IDN-Hello servers listen on
 7255 so that scans find them, and may run on other ports too (Hello §7.1),
 so a broadcast scan finds the unit on 7255 only. laser-show's Scan asks port
 7255 (scan and service map), so add the other units as IDN projectors by
-address and port. The viewer shows each unit's channels under its own
+address and port. Its Check address (laser-idn-project `533c273e`,
+`hello/check-unit`) unicasts the scan and service map requests to the
+projector's own port, so a unit on another port does get Hello requests
+once it is added. The viewer shows each unit's channels under its own
 status line.
 
 ![Two units, one with two channels](docs/images/viewer-units.png)
@@ -143,11 +146,16 @@ checked out next to this repo.
   a receiver read those octets as samples. Fixed in laser-idn-project
   `b1e9aa6a`; laser-show has since dropped application-layer fragmentation
   (`d444f398`), as Stream §6.2 advises.
-- Names from discovery keep their zero padding, and a unit reached on two
-  interfaces is listed twice.
+- Names from discovery kept their zero padding (fixed in `84582845`: a
+  name ends at its first 0x00, Hello §4.1.2), and a unit reached on two
+  interfaces was listed twice (fixed in `406cb4b5`: each unit and address
+  once).
 
 laser-idn-project's tests use this receiver as their loopback DAC, through a
-git dependency pinned to a commit.
+git dependency pinned to a commit (`io.github.zbear0808/idn-mock-receiver`,
+sha `67dfdc7` in its `deps.edn`). There the mock is an outside oracle: a
+failing test is no reason to move the pin, and a deliberate move carries an
+`Oracle-change:` commit trailer (its AGENTS.md, Outside Oracles).
 
 ## Layout
 
