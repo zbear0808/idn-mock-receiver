@@ -167,7 +167,8 @@
             (is (= {:serial 7} (:options (deref seen 2000 nil)))))
           (testing "a kind that throws stops its own unit only"
             (is (api/wait-for! #(= 2 (count (filter (fn [e] (= ["Fine" 1] (:fixture e))) @(:events f)))) 2000))
-            (is (= 1 (count @(:errors f))))
+            ;; Broken's thread may say so after Fine's events are in
+            (is (api/wait-for! #(= 1 (count @(:errors f))) 2000))
             (is (str/includes? (first @(:errors f)) "\"Broken\"")))
           (finally (live/stop! f))))
       (finally

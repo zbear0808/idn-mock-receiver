@@ -146,11 +146,13 @@
           (kinds/unregister! :acme/cp-toy))))))
 
 (deftest the-guide-shows-the-toy-kind-test
-  (let [guide (slurp "docs/ADDONS.md")
+  ;; A Windows checkout's line ends are CRLF
+  (let [lf #(str/replace % "\r\n" "\n")
+        guide (lf (slurp "docs/ADDONS.md"))
         section (subs guide (str/index-of guide "## 7. A minimal kind"))
         start (+ (str/index-of section "```clojure\n") (count "```clojure\n"))
         block (subs section start (str/index-of section "```" start))
-        toy-file (slurp (io/resource "idn_mock/toy_kind.clj"))
+        toy-file (lf (slurp (io/resource "idn_mock/toy_kind.clj")))
         renamed (-> (subs toy-file (inc (str/index-of toy-file "\n")))
                     (str/replace "idn-mock.toy-kind" "acme.mock.unit")
                     (str/replace ":toy/points" ":acme/thing")

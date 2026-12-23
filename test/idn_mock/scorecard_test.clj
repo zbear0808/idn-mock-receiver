@@ -170,9 +170,9 @@
 
 (defn write-counts!
   "Count every metric and write them to file as EDN: what the counting JVM
-   runs."
-  [file]
-  (spit file (pr-str (count-metrics))))
+   runs. With no file, the one -Didn-mock.scorecard.out names."
+  ([] (write-counts! (System/getProperty "idn-mock.scorecard.out")))
+  ([file] (spit file (pr-str (count-metrics)))))
 
 (defn- tail [s n]
   (str/join "\n" (take-last n (str/split-lines s))))
@@ -180,11 +180,12 @@
 (defn- count-in-own-jvm []
   (let [results (File/createTempFile "scorecard" ".edn")
         output (File/createTempFile "scorecard" ".log")
-        form (format "(require 'idn-mock.scorecard-test) (idn-mock.scorecard-test/write-counts! %s) (System/exit 0)"
-                     (pr-str (str results)))
+        ;; The path goes as a property, and the form has no strings: Windows'
+        ;; ProcessBuilder doesn't escape the quotes inside an argument
+        form "(require 'idn-mock.scorecard-test) (idn-mock.scorecard-test/write-counts!) (System/exit 0)"
         ^java.util.List command (-> [(str (io/file (System/getProperty "java.home") "bin" "java"))]
                                     (into counting-jvm-opts)
-                                    (into ["-cp" (System/getProperty "java.class.path") "clojure.main" "-e" form]))
+                                    (into [(str "-Didn-mock.scorecard.out=" results) "-cp" (System/getProperty "java.class.path") "clojure.main" "-e" form]))
         pb (doto (ProcessBuilder. command)
              (.redirectErrorStream true)
              (.redirectOutput output))]
