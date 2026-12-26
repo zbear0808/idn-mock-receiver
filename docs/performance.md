@@ -189,7 +189,7 @@ ZGC cost the mock half its throughput, more on the add-on kind: its load
 barriers on a path that only allocates and reads small objects, and its
 concurrent threads beside the sender's. Its p99.9 is no better than G1's
 here, and the mock usually shares a machine with the sender. So the mock
-ships G1 with the other two flags (deps.edn `:run`, `:sim`, `:latency`,
+ships G1 with the other two flags (deps.edn `:run`, `:latency`,
 build.yml's installers); the scorecard counts with compact headers.
 
 | Scorecard | Before | After |
@@ -209,7 +209,7 @@ often that would be so by chance.
 
 ```bash
 dev/e2e/run.sh before --latency-ms 30 --seconds 3600   # run, record, report
-dev/e2e/run.sh after  --latency-ms 30 --seconds 3600 --sim-opts "-J-XX:+UseZGC"
+dev/e2e/run.sh after  --latency-ms 30 --seconds 3600 --sim-opts "-J-XX:-UseZGC -J-XX:+UseG1GC"
 dev/e2e/run.sh compare before after
 ```
 
@@ -221,40 +221,64 @@ scan it could have been in had begun. The report (`e2e.report`)
 against the probes it replaced, over the same 60 s with 4 lasers on an M1:
 14,242 frames drawn in both (of 14,252 and 14,260 counted as sent), the total's p50 68.68 ms in both, p99 84.83 in both.
 
-The numbers below are from those probes, before the recorder.
+Not in it: the network (both run on one machine), the wait of up to 16.7 ms
+from a press to the next tick, and the screen after the window has the image.
 
-Linux, i7-7700HQ (4C/8T), GTX 1060, JDK 27.0.1.1, both on loopback, the
-machine's Docker services running. laser-show `44fe6794`, the mock
-`95d5409`, the default show's first cue (260 points).
+Linux, i7-7700HQ (4C/8T), GTX 1060, JDK 27.0.1.1, the machine's Docker
+services running, the default show's first cue (260 points), 4 lasers. An
+hour at `--latency-ms 15`, laser-show `65e64993`, the mock `sim` on ZGC:
 
-Where the time goes, mean ms, three 30 s runs each:
-
-| | 1 laser, 50 ms | 1 laser, 0 ms | 4 lasers, 50 ms | 4 lasers, 0 ms |
+| Tick to GPU, ms | Mean | p50 | p99 | Most |
 |---|---|---|---|---|
-| laser-show: tick → arrival | 0.9 | 0.9 | 1.4 | 1.4 |
-| Queue and decode | 0.3 | 0.3 | 0.4 | 0.4 |
-| Until the render loop takes it | 8.5 | 8.4 | 8.2 | 8.1 |
-| Held in the scanner | 54.8 | 4.9 | 54.8 | 4.9 |
-| Beam geometry, upload, submit | 3.9 | 3.6 | 7.1 | 6.9 |
-| Tick → GPU submit, mean | 68.3 | 18.1 | 71.8 | 21.6 |
-| Tick → GPU submit, p50 / p99 | 68.6 / 81.7 | 18.2 / 31.0 | 71.8 / 88.7 | 21.6 / 39.1 |
+| laser-show: tick → arrival | 1.2 | | | |
+| Queue and decode | 0.4 | 0.3 | 1.7 | 17.3 |
+| Wait for the render loop | 8.2 | 8.2 | 16.6 | 71.1 |
+| Held in the scanner (`--latency-ms`) | 19.6 | 16.8 | 33.7 | 74.9 |
+| Beam geometry, upload, submit | 7.6 | | | |
+| Total | 36.9 | 36.9 | 53.0 | 119.7 |
 
-How much of `--latency-ms` is used, 4 lasers:
+At `--latency-ms 50` the total's p50 is 72 to 73 ms.
 
-| `--latency-ms` | Measured | Used, p99 / p99.99 / most | Least left | Late frames |
+### The simulator's collector
+
+`sim` ran on G1, and G1's pauses were what used up the preview's buffer.
+Four arms, 15 min each at `--latency-ms 50`, run twice in the order 1 2 3 4
+4 3 2 1:
+
+| | G1 (as it was) | G1, 8 MB regions | G1, three frame arrays reused | ZGC |
 |---|---|---|---|---|
-| 50 | 60 min | 5.5 / 11.9 / 24.7 ms | 25.3 ms | 0 of 863,754 |
-| 25 | 30 min | 5.4 / 11.6 / 25.0 ms | 0.01 ms | 0 of 431,750 |
-| 10 | 20 min | 5.5 / 11.3 / 19.1 ms | -9.1 ms | 70 of 287,739 |
+| Most of the buffer used, ms | 22.6, 20.2 | 13.9, 15.0 | 24.2, 14.8 | 11.8, 12.0 |
+| Frames that used over 8 ms | 118, 112 | 89, 67 | 44, 60 | 14, 5 |
+| Moments over 8 ms, and with a pause | 44 (40), 46 (40) | 41 (33), 32 (20) | 24 (13), 31 (24) | 11 (0), 5 (0) |
+| … a pause by chance | 1.4, 1.6 | 2.7, 1.9 | 2.1, 2.5 | |
+| Pauses, p50 / most, ms | 3.8 / 21.0 | 2.9 / 10.5 | 2.7 / 12.9 | 0.02 / 0.09 |
+| Total, p50 / p99, ms | 73 / 89 | 73 / 89 | 73 / 89 | 73 / 88 |
 
-So 30 ms is the least with any margin on that machine (30 itself wasn't
-run there). Use doesn't climb over the hour. In most of the worst moments a
-frame that had arrived was decoded late; the receiver's G1 pauses, up to
-41 ms, are the likely cause, not yet matched to them one by one.
+So `sim` is on ZGC (deps.edn). The reused arrays went: more code for less.
+ZGC costs `sim render` nothing at 8 projectors (39 to 43 fps against 34 to
+45, `stress --modes video --parallel --strips`, 1080p, three runs each) and
+about 11% at 64 (16.2 against 14.4 fps). For a long render of a big rig, add
+`-J-XX:-UseZGC -J-XX:+UseG1GC`. The mock itself (`:run`) stays on G1 (JVM
+flags, above): it draws the newest frame, with no buffer to use up.
 
-Frames are stamped on arrival, so this buffer never covers a late send: the
-longest gap between a laser's arrivals was 57 ms, against 16.7. Nor does it
-cover a stall in drawing: 56 ms between two finished images at worst.
+### How small the buffer can be
+
+The hour at 15 ms, 863,771 frames: none came too late for its scan. One
+used more than 15 ms (17.7), two more than 12, 32 more than 8. All but one
+of the 26 moments over 8 ms had a late decode, none a pause. So 15 ms works
+on that machine, and 20 leaves a little over the most seen. A heavier show,
+a busier machine or a real network may need more: the preview's status line
+says how much was left in the last minute.
+
+What no buffer covers, in that hour: 230 packets late by a frame or more,
+the longest gap 99 ms, 18 of the 50 such moments with the show clock's tick
+itself late and none with a pause in laser-show; and 1,923 images missed of
+some 214,000, for reasons the report can't name yet.
+
+An earlier version of this section said 30 ms, and blamed G1's humongous
+allocations. Those measurements kept their samples in 256 MB of live arrays
+in the simulator's own heap, which is what kept G1 marking. Its pauses used
+up the buffer without them too, as the table has it.
 
 ## Left alone
 
