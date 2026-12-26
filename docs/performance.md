@@ -198,6 +198,51 @@ build.yml's installers); the scorecard counts with compact headers.
 | `idn-receive`, `idn-ack`, `idn-replay` | 47–48 KB | 41–43 KB |
 | `toy-receive`, `toy-replay` | 42.9, 42.2 KB | 33.1, 32.4 KB |
 
+## End to end
+
+`dev/e2e/run.sh` runs laser-show and `sim preview` on one machine and times
+a frame from the show clock's tick to the GPU submit that draws it. The
+probes wrap both programs' functions as they start, so neither's code
+changes; a renamed function breaks them.
+
+```bash
+dev/e2e/run.sh stages 4 50 45 mytag     # 4 lasers, --latency-ms 50, 45 s: each stage
+dev/e2e/run.sh soak   4 50 3630 mytag   # an hour: how much of --latency-ms is used
+```
+
+Linux, i7-7700HQ (4C/8T), GTX 1060, JDK 27.0.1.1, both on loopback, the
+machine's Docker services running. laser-show `44fe6794`, the mock
+`95d5409`, the default show's first cue (260 points).
+
+Where the time goes, mean ms, three 30 s runs each:
+
+| | 1 laser, 50 ms | 1 laser, 0 ms | 4 lasers, 50 ms | 4 lasers, 0 ms |
+|---|---|---|---|---|
+| laser-show: tick → arrival | 0.9 | 0.9 | 1.4 | 1.4 |
+| Queue and decode | 0.3 | 0.3 | 0.4 | 0.4 |
+| Until the render loop takes it | 8.5 | 8.4 | 8.2 | 8.1 |
+| Held in the scanner | 54.8 | 4.9 | 54.8 | 4.9 |
+| Beam geometry, upload, submit | 3.9 | 3.6 | 7.1 | 6.9 |
+| Tick → GPU submit, mean | 68.3 | 18.1 | 71.8 | 21.6 |
+| Tick → GPU submit, p50 / p99 | 68.6 / 81.7 | 18.2 / 31.0 | 71.8 / 88.7 | 21.6 / 39.1 |
+
+How much of `--latency-ms` is used, 4 lasers:
+
+| `--latency-ms` | Measured | Used, p99 / p99.99 / most | Least left | Late frames |
+|---|---|---|---|---|
+| 50 | 60 min | 5.5 / 11.9 / 24.7 ms | 25.3 ms | 0 of 863,754 |
+| 25 | 30 min | 5.4 / 11.6 / 25.0 ms | 0.01 ms | 0 of 431,750 |
+| 10 | 20 min | 5.5 / 11.3 / 19.1 ms | -9.1 ms | 70 of 287,739 |
+
+So 30 ms is the least with any margin on that machine (30 itself wasn't
+run there). Use doesn't climb over the hour. In most of the worst moments a
+frame that had arrived was decoded late; the receiver's G1 pauses, up to
+41 ms, are the likely cause, not yet matched to them one by one.
+
+Frames are stamped on arrival, so this buffer never covers a late send: the
+longest gap between a laser's arrivals was 57 ms, against 16.7. Nor does it
+cover a stall in drawing: 56 ms between two finished images at worst.
+
 ## Left alone
 
 - Points are vectors of boxed doubles, `[[x y r g b] …]`: about 200 bytes
