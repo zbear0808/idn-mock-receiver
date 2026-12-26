@@ -93,9 +93,11 @@
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_x64 {:mvn/version "0.3.4"}
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
                      com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
+        ;; ZGC, not :run's G1: a pause of G1's is what used up the preview's
+        ;; buffer (docs/performance.md, The simulator's collector)
         :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
                    "--enable-native-access=ALL-UNNAMED"
-                   "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
+                   "-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
         :main-opts ["-m" "idn-mock.sim.main"]}
 
 ;; The mock's own latency and throughput, IDN and an add-on's kind
