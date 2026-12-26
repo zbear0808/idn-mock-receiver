@@ -1,29 +1,57 @@
 #!/bin/bash
-# laser-show into sim preview on this machine, timed end to end (docs/performance.md, "End to end").
-#   run.sh stages N LATENCY_MS SECS TAG   where the time goes, stage by stage
-#   run.sh soak   N LATENCY_MS SECS TAG   how low the preview's buffer gets
-# N is 1 or 4 lasers. LASER_SHOW is laser-show's checkout (default ../laser-idn-project).
-# HEADLESS=1 opens no window. On a shared machine, run it under the GPU lock.
+# laser-show into sim preview on this machine, both recorded, then a report of
+# where each frame's time went (docs/performance.md, "End to end").
+#
+#   dev/e2e/run.sh TAG [--lasers 1|4] [--latency-ms N] [--seconds N] [--warm-up N]
+#                      [--headless] [--sim-opts "-J… -J…"]
+#   dev/e2e/run.sh report TAG         the report again, from its recordings
+#   dev/e2e/run.sh compare TAG TAG    two runs side by side
+#
+# Defaults: 4 lasers, 50 ms, 60 s, 15 s of warm-up. LASER_SHOW is laser-show's
+# checkout (default ../laser-idn-project). Runs land in target/e2e/TAG/. On a
+# shared machine, run it under the machine's GPU lock.
 set -e
-root=$(cd "$(dirname "$0")/../.." && pwd); here=$root/dev/e2e
-kind=$1; n=$2; lat=$3; secs=$4; tag=$5
-[ -n "$tag" ] || { sed -n 2,7p "$0"; exit 2; }
+root=$(cd "$(dirname "$0")/../.." && pwd); runs=$root/target/e2e
+report() { (cd "$root" && clojure -M:e2e-report "$@"); }
+case $1 in
+  ""|-*) sed -n 2,14p "$0"; exit 2;;
+  report) report "$runs/$2"; exit;;
+  compare) report compare "$runs/$2" "$runs/$3"; exit;;
+esac
+tag=$1; shift
+lasers=4 lat=50 secs=60 warm=15 headless= simopts=
+while [ $# -gt 0 ]; do case $1 in
+  --lasers) lasers=$2; shift 2;; --latency-ms) lat=$2; shift 2;; --seconds) secs=$2; shift 2;;
+  --warm-up) warm=$2; shift 2;; --headless) headless=1; shift;; --sim-opts) simopts=$2; shift 2;;
+  *) echo "Unknown option: $1"; exit 2;; esac; done
 app=$(cd "${LASER_SHOW:-$root/../laser-idn-project}" && pwd)
-case $kind in stages) rx=e2e-receiver; tx=e2e-sender;; soak) rx=soak-receiver; tx=soak-sender;; *) exit 2;; esac
 case $(uname -sm) in Linux*) p=linux;; "Darwin arm64") p=mac-arm;; *) p=mac;; esac
-out=$root/target/e2e; mkdir -p "$out/addons"; rm -f "$out/$tag.stop" "$out/$tag"-*
-deps() { echo "{:aliases {:e2e {:extra-paths [\"$here\"] :main-opts [\"-m\" \"$1\"]}}}"; }
-gc() { echo "-J-Xlog:gc*,safepoint:file=$out/$tag-$1.log:uptimenanos:filecount=0"; }
-head=(); [ -z "$HEADLESS" ] || head=(-J-Dglass.platform=headless -J-Dprism.order=sw)
-(cd "$root" && exec clojure "$(gc gcr)" ${head[@]+"${head[@]}"} -Sdeps "$(deps $rx)" -M:$p:sim:e2e "$here/scene$n.edn" "$lat" $((secs+120)) "$out/$tag") > "$out/$tag-receiver.log" 2>&1 &
-receiver=$!
+dir=$runs/$tag; rm -rf "$dir"; mkdir -p "$dir/addons"
+commit() { echo "$(git -C "$1" rev-parse --short=9 HEAD 2>/dev/null || echo none)$([ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ] || echo +changes)"; }
+load() { uptime | sed 's/.*load average[s]*: //; s/,/ /g; s/  */ /g'; }
+# 2 GB on disk: Flight Recorder drops the oldest past 250 MB by default
+record() { echo "-J-XX:StartFlightRecording:name=e2e,settings=default,maxsize=2g,jdk.GCPhasePause#threshold=0ms"; }
+before=$(load)
+head=(); [ -z "$headless" ] || head=(-J-Dglass.platform=headless -J-Dprism.order=sw)
+(cd "$root" && exec clojure "$(record)" $simopts ${head[@]+"${head[@]}"} \
+  -Sdeps '{:aliases {:e2e {:extra-paths ["dev"] :main-opts ["-m" "e2e.sim"]}}}' \
+  -M:$p:sim:e2e "$dir" --scene "$root/dev/e2e/scene$lasers.edn" --host 127.0.0.1 --latency-ms "$lat") > "$dir/sim.log" 2>&1 &
+sim=$!
+trap 'kill $sim 2>/dev/null || true' EXIT
 for _ in $(seq 240); do
-  grep -q listening "$out/$tag-receiver.log" && break
-  kill -0 $receiver 2>/dev/null || { cat "$out/$tag-receiver.log"; exit 1; }
+  grep -q "listening on 127.0.0.1:$((7299 + lasers))" "$dir/sim.log" && break
+  kill -0 $sim 2>/dev/null || { cat "$dir/sim.log"; exit 1; }
   sleep 0.5
 done
-(cd "$app" && exec clojure "$(gc gcs)" -J-Dlaser-show.rig-file="$out/rig.edn" -J-Dlaser-show.addons-dir="$out/addons" \
-  -Sdeps "$(deps $tx)" -M:$p:laser-show:test-ui-headless:e2e "$n" "$secs" "$out/$tag") > "$out/$tag-sender.log" 2>&1 || true
-touch "$out/$tag.stop"; wait $receiver || true
-grep -q SENDER-DONE "$out/$tag-sender.log" && grep -q RECEIVER-DONE "$out/$tag-receiver.log" || { tail -5 "$out/$tag"-{sender,receiver}.log; exit 1; }
-if [ $kind = stages ]; then python3 "$here/stages.py" "$out" 15 "$tag"; else python3 "$here/soak.py" "$out" "$tag" "$lat" 30; fi
+(cd "$app" && exec clojure "$(record)" -J-Dlaser-show.rig-file="$dir/rig.edn" -J-Dlaser-show.addons-dir="$dir/addons" \
+  -Sdeps "{:aliases {:e2e {:extra-paths [\"$root/dev\"] :main-opts [\"-m\" \"e2e.app\"]}}}" \
+  -M:$p:laser-show:test-ui-headless:e2e "$lasers" "$((secs + warm))" "$dir") > "$dir/app.log" 2>&1 || true
+touch "$dir/stop"; wait $sim || true
+for f in app sim; do [ -s "$dir/$f.jfr" ] || { echo "No $f.jfr:"; tail -20 "$dir/$f.log"; exit 1; }; done
+java=$(java -version 2>&1 | sed -n 's/.*version "\(.*\)".*/\1/p')
+cat > "$dir/run.edn" <<END
+{:tag "$tag" :date "$(date -u +%FT%TZ)" :lasers $lasers :latency-ms $lat :warm-up-s $warm :sim-opts "$simopts" :headless? $([ -n "$headless" ] && echo true || echo false)
+ :machine "$(uname -nsm)" :java "$java" :load-before "$before" :load-after "$(load)"
+ :app-commit "$(commit "$app")" :mock-commit "$(commit "$root")"}
+END
+report "$dir"

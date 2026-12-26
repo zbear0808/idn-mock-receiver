@@ -47,7 +47,8 @@
   ;; clj -M:<platform>:test:interop:dev:snapshot out.png
   :snapshot {:main-opts ["-m" "snapshot"]}
 
-  :test {:extra-paths ["test"]
+  ;; dev/ too: e2e.report-test tests the end-to-end report
+  :test {:extra-paths ["test" "dev"]
          :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
          :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
                     "--enable-native-access=ALL-UNNAMED"
@@ -103,6 +104,12 @@
             :jvm-opts ["-Djavafx.enablePreview=true" "--enable-native-access=ALL-UNNAMED"
                        "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
             :main-opts ["-m" "latency"]}
+
+  ;; Where a frame's time went, from the recordings of dev/e2e/run.sh, which
+  ;; calls it: clojure -M:e2e-report DIR, or compare DIR DIR
+  :e2e-report {:extra-paths ["dev"]
+               :jvm-opts ["-Xmx6g"]
+               :main-opts ["-m" "e2e.report"]}
 
   ;; A show to record without laser-show (dev/demo_show.clj):
   ;; clj -M:demo [scene] [seconds] [host]

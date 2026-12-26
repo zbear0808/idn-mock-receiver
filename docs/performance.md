@@ -200,15 +200,27 @@ build.yml's installers); the scorecard counts with compact headers.
 
 ## End to end
 
-`dev/e2e/run.sh` runs laser-show and `sim preview` on one machine and times
-a frame from the show clock's tick to the GPU submit that draws it. The
-probes wrap both programs' functions as they start, so neither's code
-changes; a renamed function breaks them.
+`dev/e2e/run.sh` runs laser-show and `sim preview` on one machine and says
+where a frame's time went, from the show clock's tick to the GPU having it.
+Both programs write Flight Recorder events (`idn-mock.trace`; laser-show's
+`docs/PROFILING.md`), and the JVMs' own garbage collection is in the same
+files, so each late moment is named with what was going on, and with how
+often that would be so by chance.
 
 ```bash
-dev/e2e/run.sh stages 4 50 45 mytag     # 4 lasers, --latency-ms 50, 45 s: each stage
-dev/e2e/run.sh soak   4 50 3630 mytag   # an hour: how much of --latency-ms is used
+dev/e2e/run.sh before --latency-ms 30 --seconds 3600   # run, record, report
+dev/e2e/run.sh after  --latency-ms 30 --seconds 3600 --sim-opts "-J-XX:+UseZGC"
+dev/e2e/run.sh compare before after
 ```
+
+A run's recordings, `run.edn` (commits, machine, load) and `summary.edn` are
+in `target/e2e/TAG/`. The report joins a packet to its arrival by its ports
+and sequence number, and drops nothing silently: lost frames, and those
+replaced before they were scanned, are counted. The report (`e2e.report`)
+against the probes it replaced, over the same 60 s with 4 lasers on an M1:
+14,242 frames drawn in both (of 14,252 and 14,260 counted as sent), the total's p50 68.68 ms in both, p99 84.83 in both.
+
+The numbers below are from those probes, before the recorder.
 
 Linux, i7-7700HQ (4C/8T), GTX 1060, JDK 27.0.1.1, both on loopback, the
 machine's Docker services running. laser-show `44fe6794`, the mock
