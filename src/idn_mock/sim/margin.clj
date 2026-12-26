@@ -11,20 +11,20 @@
 (defn- second-of ^long [now-ns] (quot (long now-ns) 1000000000))
 
 (defn add
-  "margins (from {}) with frames whose times left, in ns, are lefts, at
-   now-ns. Seconds over a minute old go."
-  [margins now-ns lefts]
-  (if (empty? lefts)
+  "margins (from {}) with frames found at now-ns, film/margins' {:left-ns
+   :late?}. Seconds over a minute old go."
+  [margins now-ns frames]
+  (if (empty? frames)
     margins
     (let [s (second-of now-ns)
           margins (if (contains? margins s)
                     margins
                     (into {} (remove (fn [[k]] (<= (long k) (- s (long seconds))))) margins))]
       (update margins s (fn [[least late]]
-                          (reduce (fn [[least late] left]
-                                    [(min (long least) (long left)) (if (neg? (long left)) (inc (long late)) late)])
+                          (reduce (fn [[least late] {:keys [left-ns late?]}]
+                                    [(min (long least) (long left-ns)) (if late? (inc (long late)) late)])
                                   [(or least Long/MAX_VALUE) (or late 0)]
-                                  lefts))))))
+                                  frames))))))
 
 (defn worst
   "[least-ns late-frames] of the minute before now-ns, or nil with no frame

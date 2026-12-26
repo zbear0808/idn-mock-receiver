@@ -65,26 +65,31 @@
                             trs (get-in film [:scene :projectors]))))))
 
 (defn margins
-  "What feeding events to film now would find: [projector-name arrival-ns
-   left-ns] for each frame of a projector whose scanner is playing, left-ns
-   being how long before the scanner needs it (negative: late)."
+  "What feeding events to film now would find: for each frame {:fixture :ns
+   :playing?}, and of a scanner that is scanning, :left-ns, how long before
+   what it has already worked out the frame arrived (negative: past it), and
+   :late?, whether the scan it could have been in has begun. Between the two
+   the frame isn't late: a scanner takes a new one only as a scan ends.
+   :left-ns doesn't count the projector's own :latency-ms, which is on top."
   [film events]
   (let [by (replay/by-fixture events)]
     (into [] (mapcat (fn [[tr p]]
-                       (let [{:keys [mode t opts]} (:tl tr)]
-                         (when (and (= :playing mode) t)
-                           (for [e (get by (fixture p)) :when (= :frame (:type e))]
-                             [(:name p) (:ns e) (- (+ (long (:ns e)) (long (:latency-ns opts))) (long t))])))))
+                       (let [{:keys [mode t t0 opts]} (:tl tr)
+                             playing? (and (= :playing mode) (some? t))]
+                         (for [e (get by (fixture p)) :when (= :frame (:type e))
+                               :let [ns (long (:ns e))]]
+                           (cond-> {:fixture (fixture p) :ns ns :playing? playing?}
+                             playing? (assoc :left-ns (- ns (long t))
+                                             :late? (<= (+ ns (long (:latency-ns opts))) (long t0))))))))
           (map vector (:tracks film) (get-in film [:scene :projectors])))))
 
 (defn take-begun
   "[film' begun]: the frames whose first scan has started since the last
-   take, as [projector-name arrival-ns scan-start-ns]; none without
-   :trace?."
+   take, as [fixture arrival-ns scan-start-ns]; none without :trace?."
   [film]
   (let [taken (mapv (fn [tr] (timeline/take-begun (:tl tr))) (:tracks film))]
     [(assoc film :tracks (mapv (fn [tr [tl]] (assoc tr :tl tl)) (:tracks film) taken))
-     (into [] (mapcat (fn [[p [_ begun]]] (map (fn [[ns t0]] [(:name p) ns t0]) begun)))
+     (into [] (mapcat (fn [[p [_ begun]]] (map (fn [[ns t0]] [(fixture p) ns t0]) begun)))
            (map vector (get-in film [:scene :projectors]) taken))]))
 
 (defn with-scene

@@ -119,10 +119,10 @@
   [{:keys [*margins *logged-ns latency-ms]} film events]
   (let [now (System/nanoTime)
         found (film/margins film events)
-        margins (swap! *margins margin/add now (map peek found))]
+        margins (swap! *margins margin/add now (filter :playing? found))]
     (when (trace/on? trace/fed-event)
-      (doseq [[projector arrived left] found]
-        (trace/emit! trace/fed-event [(str projector) (long arrived) now (long left)])))
+      (doseq [{:keys [fixture ns playing? left-ns late?]} found]
+        (trace/emit! trace/fed-event [(trace/fixture-text fixture) (long ns) now (if playing? 1 0) (long (or left-ns 0)) (if late? 1 0)])))
     (when (>= (- now (long @*logged-ns)) 60000000000)
       (vreset! *logged-ns now)
       (when-let [w (margin/worst margins now)]
@@ -134,8 +134,8 @@
   [film]
   (let [[film begun] (film/take-begun film)]
     (when (and (seq begun) (trace/on? trace/scan-event))
-      (doseq [[projector arrived scan] begun]
-        (trace/emit! trace/scan-event [(str projector) (long arrived) (long scan)])))
+      (doseq [[fixture arrived scan] begun]
+        (trace/emit! trace/scan-event [(trace/fixture-text fixture) (long arrived) (long scan)])))
     film))
 
 (defn- render-loop!

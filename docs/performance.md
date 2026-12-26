@@ -216,7 +216,8 @@ dev/e2e/run.sh compare before after
 A run's recordings, `run.edn` (commits, machine, load) and `summary.edn` are
 in `target/e2e/TAG/`. The report joins a packet to its arrival by its ports
 and sequence number, and drops nothing silently: lost frames, and those
-replaced before they were scanned, are counted. The report (`e2e.report`)
+replaced before they were scanned, are counted. A frame is late when the
+scan it could have been in had begun. The report (`e2e.report`)
 against the probes it replaced, over the same 60 s with 4 lasers on an M1:
 14,242 frames drawn in both (of 14,252 and 14,260 counted as sent), the total's p50 68.68 ms in both, p99 84.83 in both.
 

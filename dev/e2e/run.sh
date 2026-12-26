@@ -31,7 +31,7 @@ commit() { echo "$(git -C "$1" rev-parse --short=9 HEAD 2>/dev/null || echo none
 load() { uptime | sed 's/.*load average[s]*: //; s/,/ /g; s/  */ /g'; }
 # 2 GB on disk: Flight Recorder drops the oldest past 250 MB by default
 record() { echo "-J-XX:StartFlightRecording:name=e2e,settings=default,maxsize=2g,jdk.GCPhasePause#threshold=0ms"; }
-before=$(load)
+before=$(load); app_commit=$(commit "$app"); mock_commit=$(commit "$root"); ready=
 head=(); [ -z "$headless" ] || head=(-J-Dglass.platform=headless -J-Dprism.order=sw)
 (cd "$root" && exec clojure "$(record)" $simopts ${head[@]+"${head[@]}"} \
   -Sdeps '{:aliases {:e2e {:extra-paths ["dev"] :main-opts ["-m" "e2e.sim"]}}}' \
@@ -39,10 +39,11 @@ head=(); [ -z "$headless" ] || head=(-J-Dglass.platform=headless -J-Dprism.order
 sim=$!
 trap 'kill $sim 2>/dev/null || true' EXIT
 for _ in $(seq 240); do
-  grep -q "listening on 127.0.0.1:$((7299 + lasers))" "$dir/sim.log" && break
+  grep -q "listening on 127.0.0.1:$((7299 + lasers))" "$dir/sim.log" && { ready=1; break; }
   kill -0 $sim 2>/dev/null || { cat "$dir/sim.log"; exit 1; }
   sleep 0.5
 done
+[ -n "$ready" ] || { echo "The preview wasn't listening after 2 minutes:"; tail -20 "$dir/sim.log"; exit 1; }
 (cd "$app" && exec clojure "$(record)" -J-Dlaser-show.rig-file="$dir/rig.edn" -J-Dlaser-show.addons-dir="$dir/addons" \
   -Sdeps "{:aliases {:e2e {:extra-paths [\"$root/dev\"] :main-opts [\"-m\" \"e2e.app\"]}}}" \
   -M:$p:laser-show:test-ui-headless:e2e "$lasers" "$((secs + warm))" "$dir") > "$dir/app.log" 2>&1 || true
@@ -52,6 +53,6 @@ java=$(java -version 2>&1 | sed -n 's/.*version "\(.*\)".*/\1/p')
 cat > "$dir/run.edn" <<END
 {:tag "$tag" :date "$(date -u +%FT%TZ)" :lasers $lasers :latency-ms $lat :warm-up-s $warm :sim-opts "$simopts" :headless? $([ -n "$headless" ] && echo true || echo false)
  :machine "$(uname -nsm)" :java "$java" :load-before "$before" :load-after "$(load)"
- :app-commit "$(commit "$app")" :mock-commit "$(commit "$root")"}
+ :app-commit "$app_commit" :mock-commit "$mock_commit"}
 END
 report "$dir"

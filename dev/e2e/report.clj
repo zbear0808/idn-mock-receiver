@@ -14,7 +14,7 @@
             [clojure.string :as str])
   (:import [java.nio.file Path]
            [java.time Instant]
-           [java.util ArrayList Arrays]
+           [java.util ArrayList Arrays Random]
            [jdk.jfr.consumer RecordedEvent RecordingFile]))
 
 (set! *warn-on-reflection* true)
@@ -28,9 +28,9 @@
 (defrecord Render [renderNs points])
 (defrecord Send [projector tick takenNs sentNs])
 (defrecord Packet [projector tick fromPort sequence encodeNs socketNs sentNs])
-(defrecord Arrival [unit fromPort sequence arrivedNs decodedNs])
-(defrecord Fed [projector arrivedNs takenNs leftNs])
-(defrecord Scan [projector arrivedNs scanNs])
+(defrecord Arrival [fixture fromPort sequence points arrivedNs decodedNs])
+(defrecord Fed [fixture arrivedNs takenNs playing leftNs late])
+(defrecord Scan [fixture arrivedNs scanNs])
 (defrecord Drawn [render startNs windowEndNs geometryNs gpuStartNs submittedNs imageNs])
 (defrecord Shown [render shownNs])
 
@@ -107,13 +107,15 @@
   "Each frame laser-show sent, once per tick and projector, from its tick to
    its image: [row …], a row {:tick :packet :arrival :fed :scan :drawn} with
    what was found of it. A frame lost, replaced before it was scanned, or
-   not drawn yet lacks the rest."
+   not drawn yet lacks the rest. Two lasers' frames may arrive at one ns, so
+   a frame is known by its fixture and its arrival."
   [{:keys [ticks packets]} {:keys [arrivals fed scans drawn]}]
   (let [tick-of (into {} (map (juxt :tick identity)) ticks)
         arrived (update-vals (group-by (juxt :fromPort :sequence) arrivals)
                              (fn [as] [(long-array (map :arrivedNs as)) as]))
-        fed-of (into {} (map (juxt :arrivedNs identity)) fed)
-        scan-of (into {} (map (juxt :arrivedNs identity)) scans)
+        its (juxt :fixture :arrivedNs)
+        fed-of (into {} (map (juxt its identity)) fed)
+        scan-of (into {} (map (juxt its identity)) scans)
         window-ends (long-array (map :windowEndNs drawn))
         seen (volatile! (transient #{}))]
     (into []
@@ -125,8 +127,8 @@
                             i (if times (first-at-or-after times socketNs) 0)
                             a (when (and times (< i (alength times)) (< (- (aget times i) (long socketNs)) (long trip-ns)))
                                 (nth as i))
-                            f (when a (fed-of (:arrivedNs a)))
-                            scan (when f (scan-of (:arrivedNs a)))
+                            f (when a (fed-of (its a)))
+                            scan (when f (scan-of (its a)))
                             ;; The first image whose shutter closed after the scan started
                             j (if scan (first-at-or-after window-ends (inc (long (:scanNs scan)))) 0)
                             d (when (and scan (< j (count drawn))) (nth drawn j))]
@@ -203,8 +205,10 @@
 
 (def ^:private chance-shifts
   ;; The same question asked of other times in the run: how often would a
-  ;; cause be there with nothing to do with it
-  (map #(* 1000000000 (long %)) [-13 -7 -5 5 7 11]))
+  ;; cause be there with nothing to do with it. Many, and none a round
+  ;; number: what recurs in step with the frames would be met always or never
+  (let [r (Random. 1)]
+    (vec (repeatedly 200 #(* (if (.nextBoolean r) 1 -1) (+ 1000000000 (long (* 14e9 (.nextDouble r)))))))))
 
 (defn- paused?
   [index from to]
@@ -229,36 +233,40 @@
   "ms (moments, each with :from-ns and :to-ns, when it lost its time) with a
    :cause each. causes is [[cause (moment → truthy)] …], the first that holds
    named; :unknown when none does. Returns {:moments :counts :chance},
-   :chance how many the first cause would explain at other times of run,
-   [from-ns to-ns]."
+   :chance {cause n}: how many of as many moments at other times of run,
+   [from-ns to-ns], would be given that cause; nil when the run is too short
+   to say."
   [ms [run-from run-to] causes]
   (let [cause-of (fn [m] (or (some (fn [[cause holds?]] (when (holds? m) cause)) causes) :unknown))
         found (mapv #(assoc % :cause (cause-of %)) ms)
-        [first-cause holds?] (first causes)
-        shifted (for [d chance-shifts m ms
+        ;; About 20 of the moments are asked about, 200 times each
+        shifted (for [m (take-nth (max 1 (quot (count ms) 20)) ms) d chance-shifts
                       :let [m (-> m (update :from-ns + d) (update :to-ns + d))]
                       :when (and (<= run-from (:from-ns m)) (<= (:to-ns m) run-to))]
-                  m)]
+                  m)
+        asked (count shifted)]
     {:moments found
      :counts (frequencies (map :cause found))
-     :chance {:cause first-cause
-              :count (when (seq shifted)
-                       (/ (Math/round (* 10.0 (count ms) (/ (count (filter holds? shifted)) (double (count shifted))))) 10.0))}}))
+     :chance (when (pos? asked)
+               (update-vals (frequencies (map cause-of shifted))
+                            (fn [n] (/ (Math/round (* 10.0 (count ms) (/ n (double asked)))) 10.0))))}))
 
 (defn buffer-spikes
   "The moments a frame reached its scanner with more than threshold-ns of the
    buffer used, and why."
   [fed arrivals drawn sim-pauses run latency-ns threshold-ns]
-  (let [decoded (into {} (map (juxt :arrivedNs :decodedNs)) arrivals)
+  (let [slow (long-array (sort (map :arrivedNs (filter #(> (- (:decodedNs %) (:arrivedNs %)) 2000000) arrivals))))
         starts (long-array (sort (map :startNs drawn)))
         usual (long (* 1e6 (double (or (:p50 (dist (map (fn [[a b]] (- (long b) (long a))) (gaps starts)))) 0))))
-        ms (moments (for [{:keys [arrivedNs takenNs leftNs projector]} fed]
-                      {:at-ns arrivedNs :ns (- (long latency-ns) (long leftNs)) :projector projector
+        ms (moments (for [{:keys [arrivedNs takenNs leftNs fixture]} fed]
+                      {:at-ns arrivedNs :ns (- (long latency-ns) (long leftNs)) :fixture fixture
                        :from-ns (- (long arrivedNs) (long near-ns)) :to-ns takenNs})
                     threshold-ns)]
     (explain ms run
              [[:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]
-              [:decode-late (fn [{:keys [at-ns]}] (when-let [d (decoded at-ns)] (> (- (long d) (long at-ns)) 2000000)))]
+              [:decode-late (fn [{:keys [from-ns to-ns]}]
+                              (let [i (first-at-or-after slow from-ns)]
+                                (and (< i (alength slow)) (<= (aget slow i) (long to-ns)))))]
               [:render-late (fn [{:keys [from-ns to-ns]}]
                               (let [i (first-at-or-after starts from-ns)]
                                 (some (fn [^long j] (and (< 0 j (alength starts)) (<= (aget starts (dec j)) (long to-ns))
@@ -269,7 +277,7 @@
   "The gaps between a projector's packets longer than one and a half of the
    usual, as the mock got them, and why. No buffer covers them."
   [arrivals ticks sends app-pauses sim-pauses run]
-  (let [by (vals (group-by (juxt :unit :fromPort) arrivals))
+  (let [by (vals (group-by (juxt :fixture :fromPort) arrivals))
         spans (mapcat (fn [as] (map (fn [[a b]] {:at-ns b :ns (- (long b) (long a)) :from-ns a :to-ns b}) (gaps (map :arrivedNs as)))) by)
         usual (long (* 1e6 (double (or (:p50 (dist (map :ns spans))) 0))))
         late? (fn [times] (let [times (long-array (sort times))]
@@ -290,14 +298,24 @@
               [:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]])))
 
 (defn image-spikes
-  "The gaps between images longer than twice the usual, and why."
+  "The gaps between images longer than one and a half of the usual, and
+   why."
   [drawn sim-pauses run]
   (let [spans (map (fn [[a b]] {:at-ns b :ns (- (long b) (long a)) :from-ns a :to-ns b}) (gaps (sort (map :imageNs drawn))))
         usual (long (* 1e6 (double (or (:p50 (dist (map :ns spans))) 0))))]
-    (explain (moments spans (* 2 usual)) run
+    (explain (moments spans (long (* 1.5 usual))) run
              [[:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]])))
 
 ;; The report
+
+(defn missed
+  "How many are missing from gaps, in ns: a gap of three of the usual is
+   two."
+  [gap-ns]
+  (let [usual (* 1e6 (double (or (:p50 (dist gap-ns)) 0)))]
+    (if (pos? usual)
+      (reduce + (map #(max 0 (dec (Math/round (/ (double %) usual)))) gap-ns))
+      0)))
 
 (defn- since [k from-ns to-ns rows]
   (filterv #(<= (long from-ns) (long (k %)) (long to-ns)) rows))
@@ -311,7 +329,7 @@
         packets (since :socketNs from to (:packets app))
         rows (with-sends (follow (assoc app :packets packets) sim) (:sends app))
         drawn-rows (filterv :drawn rows)
-        fed (since :arrivedNs from to (:fed sim))
+        fed (filterv #(= 1 (:playing %)) (since :arrivedNs from to (:fed sim)))
         arrivals (since :arrivedNs from to (:arrivals sim))
         images (since :startNs from to (:drawn sim))
         ticks (since :startNs from to (:ticks app))
@@ -320,6 +338,11 @@
         used (map #(- latency-ns (long (:leftNs %))) fed)
         sim-pauses (since :start-ns from to (:pauses sim)) app-pauses (since :start-ns from to (:pauses app))
         sim-index (pause-index (:pauses sim)) app-index (pause-index (:pauses app))
+        between (fn [times] (map (fn [[a b]] (- (long b) (long a))) (gaps times)))
+        arrival-gaps (mapcat (fn [as] (between (map :arrivedNs as))) (vals (group-by (juxt :fixture :fromPort) arrivals)))
+        image-gaps (between (sort (map :imageNs images)))
+        undrawn (filter #(and (:arrival %) (not (:drawn %))) rows)
+        empty-frame? (fn [row] (< (long (:points (:arrival row))) 2))
         shown (into {} (map (juxt :render :shownNs)) (:shown sim))
         spike (fn [{:keys [moments] :as e}]
                 (-> (assoc e :count (count moments)
@@ -333,19 +356,17 @@
     (assoc meta
            :minutes (/ (Math/round (/ (- to from) 6e8)) 100.0)
            :frames {:sent (count rows) :lost (count (remove :arrival rows)) :drawn (count drawn-rows)
-                    :not-drawn (count (filter #(and (:arrival %) (not (:drawn %))) rows))}
+                    :empty (count (filter empty-frame? undrawn)) :not-drawn (count (remove empty-frame? undrawn))}
            :total (dist (map total-of drawn-rows))
            :stages (mapv (fn [[label f]] [label (dist (map f drawn-rows))]) stages)
            :after {:image (dist (map (fn [{:keys [drawn]}] (- (long (:imageNs drawn)) (long (:submittedNs drawn)))) drawn-rows))
                    :window (dist (keep (fn [{:keys [render imageNs]}] (when-let [s (shown render)] (- (long s) (long imageNs)))) images))}
            :buffer {:left (dist (map :leftNs fed)) :used (dist used)
-                    :late (count (filter #(neg? (long (:leftNs %))) fed))
-                    :late-at (into (sorted-map) (map (fn [ms] [ms (count (filter #(> (long %) (* 1000000 (long ms))) used))]))
+                    :late (count (filter #(= 1 (:late %)) fed))
+                    :needed-more-than (into (sorted-map) (map (fn [ms] [ms (count (filter #(> (long %) (* 1000000 (long ms))) used))]))
                                    [5 8 10 12 15 20 25 30 40])}
-           :gaps {:ticks (dist (map (fn [[a b]] (- (long b) (long a))) (gaps (map :startNs ticks))))
-                  :arrivals (dist (mapcat (fn [as] (map (fn [[a b]] (- (long b) (long a))) (gaps (map :arrivedNs as))))
-                                          (vals (group-by (juxt :unit :fromPort) arrivals))))
-                  :images (dist (map (fn [[a b]] (- (long b) (long a))) (gaps (sort (map :imageNs images)))))}
+           :gaps {:ticks (dist (between (map :startNs ticks))) :arrivals (dist arrival-gaps) :images (dist image-gaps)}
+           :missed {:arrivals (missed arrival-gaps) :images (missed image-gaps)}
            :spikes {:buffer (spike (buffer-spikes fed arrivals images sim-index [from to] latency-ns 8000000))
                     :arrivals (spike (arrival-spikes arrivals ticks sends app-index sim-index [from to]))
                     :images (spike (image-spikes images sim-index [from to]))}
@@ -360,19 +381,20 @@
 (defn- spikes-text [title {:keys [count counts chance worst]}]
   (str title ": " count
        (when (pos? (long count))
-         (str "\n  cause: " (str/join ", " (map (fn [[c n]] (str (name c) " " n)) (sort-by (comp - val) counts)))
-              (when-let [n (:count chance)] (format "; %s would be there by chance for %.1f" (name (:cause chance)) (double n)))
+         (str "\n  cause (and how many by chance): "
+              (str/join ", " (map (fn [[c n]] (str (name c) " " n (when (and chance (not= :unknown c)) (format " (%.1f)" (double (get chance c 0.0))))))
+                                  (sort-by (comp - val) counts)))
               "\n  worst: " (str/join ", " (map (fn [{:keys [at-min ms cause]}] (format "%.1f ms @ %.2f min (%s)" ms at-min (name cause))) (take 6 worst)))))))
 
 (defn text
   "A summary as lines to read."
-  [{:keys [frames total stages after buffer gaps spikes pauses minutes latency-ms] :as s}]
+  [{:keys [frames total stages after buffer gaps missed spikes pauses minutes latency-ms] :as s}]
   (str/join "\n"
             (concat
              [(str "\n" (:tag s) ": " (:lasers s) " laser(s), --latency-ms " latency-ms ", " minutes " min measured after "
                    (:warm-up-s s) " s of warm-up")
               (str "Frames: " (:sent frames) " sent, " (:lost frames) " lost, " (:drawn frames) " drawn, "
-                   (:not-drawn frames) " replaced or never drawn")
+                   (:empty frames) " empty, " (:not-drawn frames) " replaced or never drawn")
               (str (format "\n%-38s" "Tick to GPU, ms") (str/join (map #(format "%9s" (name %)) columns)))]
              (map (fn [[label d]] (line label d)) stages)
              [(line "TOTAL" total)
@@ -380,14 +402,16 @@
               (line "then: image into the window" (:window after))
               (str "\nBuffer, ms (" latency-ms " set)")
               (line "used when a frame reaches its scanner" (:used buffer))
-              (str "  least left " (get-in buffer [:left :min]) ", late " (:late buffer) " of " (get-in buffer [:used :n])
-                   "; late had it been: " (str/join ", " (map (fn [[ms n]] (str ms " ms " n)) (:late-at buffer))))
+              (str "  least left " (get-in buffer [:left :min]) "; " (:late buffer) " of " (get-in buffer [:used :n]) " came too late for their scan")
+              (str "  frames that used more than: " (str/join ", " (map (fn [[ms n]] (str ms " ms " n)) (:needed-more-than buffer))))
               "\nTime between, ms"
               (line "ticks" (:ticks gaps)) (line "a laser's packets arriving" (:arrivals gaps)) (line "images" (:images gaps))
               ""
               (spikes-text "Moments over 8 ms of the buffer used" (:buffer spikes))
-              (spikes-text "Late packets (no buffer covers these)" (:arrivals spikes))
-              (spikes-text "Images missed" (:images spikes))
+              (str "Packets late by a frame or more, which no buffer covers: " (:arrivals missed))
+              (spikes-text "Moments with a packet late by half a frame" (:arrivals spikes))
+              (str "Images missed: " (:images missed))
+              (spikes-text "Moments with an image late by half a frame" (:images spikes))
               "\nGarbage collection pauses, ms"]
              (for [[who ps] pauses {:keys [why pauses]} ps]
                (format "  %-4s %6d × p50 %.2f, max %.2f  %s" (name who) (:n pauses) (:p50 pauses) (:max pauses) why)))))
@@ -400,7 +424,7 @@
               (str (format "%-38s" label)
                    (str/join (for [k ks] (format "%9s → %-8s" (if x (format "%.2f" (double (k x))) "-") (if y (format "%.2f" (double (k y))) "-"))))))
         plain (fn [label x y] (format "%-38s%9s → %s" label x y))
-        settings (fn [s] (select-keys s [:lasers :latency-ms :minutes :machine :java :app-commit :mock-commit :sim-opts]))
+        settings (fn [s] (select-keys s [:lasers :latency-ms :minutes :warm-up-s :machine :java :app-commit :mock-commit :sim-opts :headless?]))
         [sa sb] (map settings [a b])]
     (str/join "\n"
               (concat
@@ -414,7 +438,8 @@
                 (row "time between images" (get-in a [:gaps :images]) (get-in b [:gaps :images]))
                 (plain "late frames" (get-in a [:buffer :late]) (get-in b [:buffer :late]))
                 (plain "moments over 8 ms of buffer" (get-in a [:spikes :buffer :count]) (get-in b [:spikes :buffer :count]))
-                (plain "images missed" (get-in a [:spikes :images :count]) (get-in b [:spikes :images :count]))
+                (plain "packets late by a frame or more" (get-in a [:missed :arrivals]) (get-in b [:missed :arrivals]))
+                (plain "images missed" (get-in a [:missed :images]) (get-in b [:missed :images]))
                 (plain "the simulator's GC pauses" (reduce + (map (comp :n :pauses) (get-in a [:pauses :sim])))
                        (reduce + (map (comp :n :pauses) (get-in b [:pauses :sim]))))]))))
 
