@@ -10,7 +10,8 @@
    each fixture's events stay in order. The units' :on-record only queues
    (hook), so they're never held up."
   (:require [idn-mock.kinds :as kinds]
-            [idn-mock.sim.playback :as playback])
+            [idn-mock.sim.playback :as playback]
+            [idn-mock.trace :as trace])
   (:import [java.util.concurrent ConcurrentHashMap LinkedBlockingQueue TimeUnit]
            [java.util.function Function]))
 
@@ -71,6 +72,14 @@
       (min every (long d))
       every)))
 
+(defn- trace-arrivals!
+  "An Arrival for each frame among evs, decoded from item."
+  [unit item evs]
+  (let [now (System/nanoTime)]
+    (doseq [e evs :when (= :frame (:type e))]
+      (trace/emit! trace/arrival-event [(str (:name unit)) (long (or (:port item) -1)) (long (or (:seq e) -1))
+                                        (long (:ns e)) now]))))
+
 (defn- worker [f i {:keys [step idle due]} unit events errors]
   (let [q (queue f i)]
     (fn []
@@ -85,6 +94,7 @@
             (when-not (= ::stop item)
               (let [[state evs] (if item (run-unit state #(step % unit item) errors unit) [state []])
                     _ (when (seq evs) (swap! events into evs))
+                    _ (when (and item (seq evs) (trace/on? trace/arrival-event)) (trace-arrivals! unit item evs))
                     now (System/nanoTime)]
                 (if (and (not= ::failed state) (>= now (due-ns due state checked)))
                   (let [[state evs] (run-unit state #(idle % now) errors unit)]

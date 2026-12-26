@@ -12,7 +12,8 @@
 
    An event is one of
      {:type :frame :fixture f :ns arrival :points [[x y r g b] ...]
-      :duration-us d :once? bool :channel [[address port] channel]}
+      :duration-us d :once? bool :channel [[address port] channel]
+      :seq the datagram's sequence number}
      {:type :dark :fixture f :ns when}
    :dark when the channel closes, or its link times out a second after the
    last packet (Hello §6.2.2, §7.2)."
@@ -86,7 +87,8 @@
                                :points (or (wire/points msg) [])
                                :duration-us (:duration-us msg)
                                :once? (boolean (:once? msg))
-                               :channel [sender ch]})
+                               :channel [sender ch]
+                               :seq (:seq msg)})
                  events)]
     (if (and (seq (:closed-channels msg)) (not (:timed-out? msg)))
       (darken ustate events sender (:closed-channels msg) ns)

@@ -15,9 +15,11 @@
             [clojure.string :as str]
             [idn-mock.sim.film :as film]
             [idn-mock.sim.live :as live]
+            [idn-mock.sim.margin :as margin]
             [idn-mock.sim.optics :as optics]
             [idn-mock.sim.render :as render]
             [idn-mock.sim.scene :as scene]
+            [idn-mock.trace :as trace]
             [idn-mock.units :as units])
   (:import [java.io File]
            [java.nio.file FileSystems Path StandardWatchEventKinds WatchEvent WatchService]
@@ -111,12 +113,37 @@
 
 ;; Rendering
 
+(defn- note-margins!
+  "What frames events bring found left of the buffer: kept for the status
+   line, traced, and once a minute printed when it ran low."
+  [{:keys [*margins *logged-ns latency-ms]} film events]
+  (let [now (System/nanoTime)
+        found (film/margins film events)
+        margins (swap! *margins margin/add now (map peek found))]
+    (when (trace/on? trace/fed-event)
+      (doseq [[projector arrived left] found]
+        (trace/emit! trace/fed-event [(str projector) (long arrived) now (long left)])))
+    (when (>= (- now (long @*logged-ns)) 60000000000)
+      (vreset! *logged-ns now)
+      (when-let [w (margin/worst margins now)]
+        (when (margin/low? w)
+          (binding [*out* *err*] (println "Preview" (margin/text w latency-ms))))))))
+
+(defn- trace-scans!
+  "film with the scans it began traced."
+  [film]
+  (let [[film begun] (film/take-begun film)]
+    (when (and (seq begun) (trace/on? trace/scan-event))
+      (doseq [[projector arrived scan] begun]
+        (trace/emit! trace/scan-event [(str projector) (long arrived) (long scan)])))
+    film))
+
 (defn- render-loop!
   "Render the live film into frame (an atom) until running stops, at most
    max-fps frames a second (0: as fast as it goes). One frame is in flight:
    the scanners and steps of the next run while the GPU draws this one,
    and the GPU's thread puts each frame in the atom as soon as it's done."
-  [{:keys [r feed *film *scene-next *orbit *use-orbit? *frame running latency-ns width height max-fps]}]
+  [{:keys [r feed *film *scene-next *orbit *use-orbit? *frame running latency-ns width height max-fps] :as ctx}]
   (let [budget-ns (if (pos? (long max-fps)) (quot 1000000000 (long max-fps)) 0)]
     (loop [k 0 ^java.util.concurrent.Future in-flight nil]
       (when @running
@@ -126,7 +153,9 @@
                 (when-let [s @*scene-next]
                   (reset! *scene-next nil)
                   (swap! *film film/with-scene s))
-                (swap! *film film/feed (live/take-events! feed))
+                (let [events (live/take-events! feed)]
+                  (when (seq events) (note-margins! ctx @*film events))
+                  (swap! *film film/feed events))
                 (let [f @*film
                       base (get-in f [:scene :camera])
                       cam (cond-> (assoc base :resolution [width height])
@@ -135,12 +164,16 @@
                       t1 (- (System/nanoTime) (long latency-ns))
                       t0 (- t1 (film/shutter-ns cam))
                       [f job] (film/frame-at f t0 t1 k)
-                      cpu-ms (/ (- (System/nanoTime) started) 1e6)]
-                  (swap! *film assoc :tracks (:tracks f))
+                      geometry (System/nanoTime)
+                      cpu-ms (/ (- geometry started) 1e6)]
+                  (swap! *film assoc :tracks (:tracks (trace-scans! f)))
                   (when in-flight (.get in-flight))
-                  (render/submit-frame! r job (fn [bgra gpu-ms]
-                                                (reset! *frame {:bgra bgra :camera cam :k k
-                                                                :cpu-ms cpu-ms :gpu-ms gpu-ms}))))
+                  (render/submit-frame! r job
+                                        (fn [bgra {:keys [started-ns submitted-ns image-ns]}]
+                                          (when (trace/on? trace/drawn-event)
+                                            (trace/emit! trace/drawn-event [k started t1 geometry started-ns submitted-ns image-ns]))
+                                          (reset! *frame {:bgra bgra :camera cam :k k :cpu-ms cpu-ms
+                                                          :gpu-ms (/ (- (long image-ns) (long started-ns)) 1e6)}))))
                 (catch Throwable t
                   (reset! *frame {:error (str (if (instance? java.util.concurrent.ExecutionException t) (.getCause t) t))})
                   (Thread/sleep 500)
@@ -193,7 +226,9 @@
                         (when (and bgra (not= k @shown))
                           (vreset! shown k)
                           (.setPixels (.getPixelWriter img) 0 0 (int width) (int height)
-                                      (PixelFormat/getByteBgraPreInstance) bgra 0 (int (* 4 (long width))))))))))
+                                      (PixelFormat/getByteBgraPreInstance) bgra 0 (int (* 4 (long width))))
+                          (when (trace/on? trace/shown-event)
+                            (trace/emit! trace/shown-event [k (System/nanoTime)]))))))))
 
 (defn- start-overlay! [^Canvas canvas {:keys [*frame *film *overlay? *ui]}]
   (on-pulse! canvas (fn []
@@ -203,21 +238,24 @@
                           (.clearRect (.getGraphicsContext2D canvas) 0 0 (.getWidth canvas) (.getHeight canvas)))))))
 
 (defn status-line
-  "The status line: the units, the render, the scene's problems."
-  [rxs {:keys [cpu-ms gpu-ms error]} problems]
+  "The status line: the units, the render, the buffer (margin/text, or nil),
+   the scene's problems."
+  [rxs {:keys [cpu-ms gpu-ms error]} buffer problems]
   (str (str/join "   " (for [rx rxs]
                          (str (get-in rx [:unit :name]) " " (units/brief rx))))
        (when gpu-ms
          (format "   %.1f ms a frame (scanners %.1f, GPU %.1f)"
                  (+ (double cpu-ms) (double gpu-ms)) (double cpu-ms) (double gpu-ms)))
+       (when buffer (str "   " buffer))
        (when error (str "   render failed: " error))
        (when (seq problems)
          (str "   scene: " (count problems) (if (= 1 (count problems)) " problem: " " problems, first: ")
               (pr-str (:path (first problems))) " " (:detail (first problems))))))
 
-(defn- start-status! [^Label label {:keys [units *frame *ui]}]
+(defn- start-status! [^Label label {:keys [units *frame *ui *margins latency-ms]}]
   (on-pulse! label (fn []
-                     (let [t (status-line units @*frame (:problems @*ui))]
+                     (let [t (status-line units @*frame (some-> (margin/worst @*margins (System/nanoTime)) (margin/text latency-ms))
+                                          (:problems @*ui))]
                        (when-not (= t (.getText label)) (.setText label t))))))
 
 (defn- root [{:keys [ctx showing on-close projectors selected]}]
@@ -299,12 +337,16 @@
                                                      :support-sigmas :method :strips?])))
         ctx {:r r :feed feed :units (:units units) :width width :height height
              :latency-ns (* 1000000 (long latency-ms))
+             :latency-ms (long latency-ms)
+             ;; What was left of it when frames came, a second each
+             :*margins (atom {})
+             :*logged-ns (volatile! (System/nanoTime))
              :max-fps max-fps
              ;; The scanner looks ahead no further than the latency: frames
              ;; that come later than that start late, not at a time gone by
              ;; Steps 1.5 px apart, not 0.75: +16% at 540p with 64
              ;; projectors (09-performance.md), and a preview hardly shows it
-             :*film (atom (assoc (film/film s [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms))})
+             :*film (atom (assoc (film/film s [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms)) :trace? true})
                                  :step-px 1.5))
              :*scene-next (atom nil)
              :*orbit (atom (orbit-of (:camera s)))

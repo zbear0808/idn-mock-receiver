@@ -269,9 +269,13 @@ turn records into the simulator's events:
 
 ```clojure
 {:type :frame :fixture [unit-name service-id] :ns arrival
- :points [[x y r g b] …] :duration-us d :once? false :channel key}
+ :points [[x y r g b] …] :duration-us d :once? false :channel key
+ :seq n}
 {:type :dark :fixture [unit-name service-id] :ns when}
 ```
+
+`:seq` is optional: the packet's sequence number, a long, when the protocol
+has one. A trace (`idn-mock.trace`) matches the frame to its sender with it.
 
 | Function | What |
 |---|---|

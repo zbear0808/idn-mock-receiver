@@ -31,21 +31,23 @@
     (* eye-ms 1000000)
     (long (/ (* 1e9 (/ (double shutter-deg) 360.0)) (double fps)))))
 
-(defn- scanner-opts [{:keys [scanner latency-ms]}]
-  {:latency-ns (long (* 1e6 (double latency-ms)))
+(defn- scanner-opts [{:keys [scanner latency-ms]} {:keys [trace?]}]
+  {:trace? (boolean trace?)
+   :latency-ns (long (* 1e6 (double latency-ms)))
    :blank-ns (long (* 1e3 (double (:blank-move-us scanner))))
    :sample-ns (long (/ 1e6 (double (:kpps scanner))))})
 
 (defn- fixture [p] [(get-in p [:unit :name]) (get-in p [:unit :service])])
 
 (defn- new-track [p events track-opts]
-  (track/track (timeline/feed (timeline/timeline (scanner-opts p)) events)
+  (track/track (timeline/feed (timeline/timeline (scanner-opts p track-opts)) events)
                (merge {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))} track-opts)))
 
 (defn film
   "A film of scene from events (playback/events, every fixture's), its time 0
    at start-ns. Projectors no event feeds stay dark. track-opts go to each
-   projector's track (track/track)."
+   projector's track (track/track); with :trace? true the film says when
+   frames' scans start (take-begun)."
   ([scene events start-ns] (film scene events start-ns {}))
   ([scene events start-ns track-opts]
    (let [by (replay/by-fixture events)]
@@ -61,6 +63,29 @@
     (update film :tracks
             (fn [trs] (mapv (fn [tr p] (if-let [evs (get by (fixture p))] (track/feed tr evs) tr))
                             trs (get-in film [:scene :projectors]))))))
+
+(defn margins
+  "What feeding events to film now would find: [projector-name arrival-ns
+   left-ns] for each frame of a projector whose scanner is playing, left-ns
+   being how long before the scanner needs it (negative: late)."
+  [film events]
+  (let [by (replay/by-fixture events)]
+    (into [] (mapcat (fn [[tr p]]
+                       (let [{:keys [mode t opts]} (:tl tr)]
+                         (when (and (= :playing mode) t)
+                           (for [e (get by (fixture p)) :when (= :frame (:type e))]
+                             [(:name p) (:ns e) (- (+ (long (:ns e)) (long (:latency-ns opts))) (long t))])))))
+          (map vector (:tracks film) (get-in film [:scene :projectors])))))
+
+(defn take-begun
+  "[film' begun]: the frames whose first scan has started since the last
+   take, as [projector-name arrival-ns scan-start-ns]; none without
+   :trace?."
+  [film]
+  (let [taken (mapv (fn [tr] (timeline/take-begun (:tl tr))) (:tracks film))]
+    [(assoc film :tracks (mapv (fn [tr [tl]] (assoc tr :tl tl)) (:tracks film) taken))
+     (into [] (mapcat (fn [[p [_ begun]]] (map (fn [[ns t0]] [(:name p) ns t0]) begun)))
+           (map vector (get-in film [:scene :projectors]) taken))]))
 
 (defn with-scene
   "film showing scene instead: a projector fed by the same unit and service

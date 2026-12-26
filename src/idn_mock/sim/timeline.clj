@@ -44,7 +44,8 @@
    - :latency-ns - from arrival to available (default 0)
    - :blank-ns - a hidden movement's time (default 100 us)
    - :sample-ns - a sample's time when a frame gives no duration (default
-     1/30000 s)"
+     1/30000 s)
+   - :trace? - keep when each new frame's first scan starts, for take-begun"
   ([] (timeline {}))
   ([opts]
    {:opts (merge {:latency-ns 0 :blank-ns 100000 :sample-ns 33333} opts)
@@ -67,6 +68,7 @@
                           (let [a (frame-arrays points)
                                 n (quot (alength a) 5)]
                             {:avail avail
+                             :ns ns
                              :points a
                              :n n
                              :duration-ns (if (and duration-us (pos? (long duration-us)))
@@ -124,7 +126,9 @@
     (assoc tl :mode :idle :frame nil :t t)
     (let [moved? (not= (:pos tl) (start-pos f))
           t0 (if moved? (+ t (long (get-in tl [:opts :blank-ns]))) t)]
-      (assoc tl :mode :playing :frame f :t0 t0 :i 0 :t t))))
+      (cond-> (assoc tl :mode :playing :frame f :t0 t0 :i 0 :t t)
+        (and (:trace? (:opts tl)) (not (identical? f (:frame tl))))
+        (update :begun (fnil conj []) [(:ns f) t0])))))
 
 (defn- take-newest
   "[newest pending'] of the frames in pending available by t (dropping the
@@ -206,6 +210,12 @@
                           :pending (loop [p (:pending tl)]
                                      (if (:dark? (peek p)) (pop p) (recur (pop p)))))))
           [(play tl t1 o) @o])))))
+
+(defn take-begun
+  "[tl' begun]: the frames whose first scan has started since the last take,
+   as [arrival-ns scan-start-ns], when tl has :trace?."
+  [tl]
+  [(dissoc tl :begun) (:begun tl)])
 
 (defn samples-of
   "The samples a timeline draws from events, from its start up to t1 (for

@@ -12,6 +12,8 @@
             [idn-mock.sim.preview :as preview]
             [idn-mock.sim.scene :as scene])
   (:import [java.io File]
+           [jdk.jfr Recording]
+           [jdk.jfr.consumer RecordedEvent RecordingFile]
            [java.net DatagramPacket DatagramSocket InetAddress]
            [javafx.scene.canvas Canvas]
            [javafx.scene.control Label]
@@ -91,6 +93,45 @@
         (stop)
         (close)
         (sim/stop-live! l)))))
+
+(deftest a-recording-follows-a-frame-to-the-window-test
+  (let [file (doto (File/createTempFile "idn-mock-scene" ".edn") (.deleteOnExit))
+        jfr (doto (File/createTempFile "idn-mock-trace" ".jfr") (.deleteOnExit))
+        _ (spit file (scene-text "{:pan 90}"))
+        recording (doto (Recording.) (.start))
+        l (sim/start-live! (str file) "127.0.0.1" nil)
+        close (preview/show! (str file) (:units l) (:feed l) (fn []) {:size [320 180] :latency-ms 30})
+        stop (streaming! (:port (first (:units (:units l)))))]
+    (try
+      (is (rx/wait-for! #(some-> ^Label (lookup "#status") .getText (str/includes? " of 30 ms left at worst")) 5000)
+          "the status line says what is left of the buffer")
+      (finally
+        (stop)
+        (close)
+        (sim/stop-live! l)
+        (.stop recording)
+        (.dump recording (.toPath jfr))
+        (.close recording)))
+    (let [events (group-by #(.getName (.getEventType ^RecordedEvent %)) (RecordingFile/readAllEvents (.toPath jfr)))
+          of (fn [event k] (into {} (map (fn [^RecordedEvent e] [(.getLong e k) e])) (events event)))
+          arrivals (of "idn_mock.Arrival" "arrivedNs")
+          scans (of "idn_mock.Scan" "arrivedNs")
+          drawn (sort-by key (of "idn_mock.Drawn" "windowEndNs"))
+          shown (of "idn_mock.Shown" "render")
+          followed (for [[arrived ^RecordedEvent fed] (of "idn_mock.Fed" "arrivedNs")
+                         :let [^RecordedEvent a (arrivals arrived)
+                               ^RecordedEvent scan (scans arrived)
+                               ^RecordedEvent d (when scan (some (fn [[end d]] (when (> (long end) (.getLong scan "scanNs")) d)) drawn))]
+                         :when (and a d)]
+                     [arrived (.getLong a "decodedNs") (.getLong fed "takenNs") (.getLong d "geometryNs") (.getLong d "gpuStartNs")
+                      (.getLong d "submittedNs") (.getLong d "imageNs")])]
+      (is (< 3 (count followed)) (pr-str (update-vals events count)))
+      (is (every? #(apply <= %) followed) "each step after the one before")
+      (is (seq shown) "the window took an image")
+      (is (every? (fn [[_ ^RecordedEvent d]] (if-let [^RecordedEvent w (shown (.getLong d "render"))]
+                                               (<= (.getLong d "imageNs") (.getLong w "shownNs"))
+                                               true))
+                  drawn)))))
 
 (deftest orbit-test
   (let [cam {:position [0 3 10] :look-at [0 3 0] :fov-deg 60 :resolution [320 180]}
