@@ -13,13 +13,19 @@
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
 
-(defn- factory ^EventFactory [^String event-name texts numbers]
-  (EventFactory/create [(AnnotationElement. Name event-name)
-                        (AnnotationElement. Category (into-array String ["IDN Mock"]))
-                        (AnnotationElement. StackTrace false)]
-                       (-> [(ValueDescriptor. Long/TYPE "emittedNs")]
-                           (into (map (fn [^String f] (ValueDescriptor. String f))) texts)
-                           (into (map (fn [^String f] (ValueDescriptor. Long/TYPE f))) numbers))))
+(defn- factory
+  "An event's factory; nil, said once, when the JVM can't make it."
+  [^String event-name texts numbers]
+  (try
+    (EventFactory/create [(AnnotationElement. Name event-name)
+                          (AnnotationElement. Category (into-array String ["IDN Mock"]))
+                          (AnnotationElement. StackTrace false)]
+                         (-> [(ValueDescriptor. Long/TYPE "emittedNs")]
+                             (into (map (fn [^String f] (ValueDescriptor. String f))) texts)
+                             (into (map (fn [^String f] (ValueDescriptor. Long/TYPE f))) numbers)))
+    (catch Throwable t
+      (binding [*out* *err*] (println "Flight Recorder has no" event-name "events:" (str t)))
+      nil)))
 
 (defonce ^{:doc "A frame decoded for the preview: the sender's port and sequence number (-1 when its kind gives none)."}
   arrival-event
@@ -42,10 +48,12 @@
   (delay (factory "idn_mock.Shown" [] ["render" "shownNs"])))
 
 (defn on?
-  "Is a recording taking event (one of the vars above) now?"
+  "Is a recording taking event (one of the vars above) now? Never
+   throws: one that can't be made is off."
   [event]
-  (and (FlightRecorder/isInitialized)
-       (.isEnabled (.getEventType ^EventFactory @event))))
+  (boolean (and (FlightRecorder/isInitialized)
+                (when-some [^EventFactory f @event]
+                  (.isEnabled (.getEventType f))))))
 
 (defonce ^:private failed? (atom false))
 
