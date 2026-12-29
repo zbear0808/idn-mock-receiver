@@ -192,6 +192,7 @@ failing test is no reason to move the pin, and a deliberate move carries an
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
 | `idn-mock.buffer` | A channel's buffer, in ms: how much is in it, how often it runs dry | new |
 | `idn-mock.units` | Several units as one rig, on consecutive ports | new |
+| `idn-mock.rig` | The units while the app runs: added, changed and removed one at a time ([the plan](docs/plans/window/00-overview.md)); the window doesn't use it yet | new |
 | `idn-mock.unit.api`, `idn-mock.kinds`, `idn-mock.idn` | Unit kinds: the contract add-ons write to, the registry, the built-in `:idn` | new |
 | `idn-mock.addons` | Add-on jars: the add-ons folder, `--addon`, the classpath ([docs/ADDONS.md](docs/ADDONS.md)) | new |
 | `idn-mock.record` | The recording file: every unit's stream datagrams, as they arrived | new |
