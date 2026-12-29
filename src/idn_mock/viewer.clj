@@ -43,8 +43,9 @@
 ;; Captions
 
 (def ^:private ^:const caption-width
-  "Characters on a caption line before it wraps, for the settings' width."
-  40)
+  "Characters on a caption line before it wraps; Details wraps it again to
+   its own width."
+  54)
 
 (defn- wrap-line [^String s]
   (if (<= (count s) caption-width)
