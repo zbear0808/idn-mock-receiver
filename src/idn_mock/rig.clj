@@ -137,13 +137,15 @@
 (defn- start-entry
   "entry with its unit started, or its :error."
   [rig {:keys [opts tap] :as entry}]
-  (let [entry (dissoc entry :unit :error ::taken?)]
+  (let [entry (dissoc entry :unit :error :port-taken?)]
     (set-tap! rig entry)
     (try
       (assoc entry :unit (units/start-unit! (assoc opts :on-record (fn [d] (when-let [f @tap] (f d))))))
       ;; A kind may assert on its options, and that isn't an Exception
       (catch Throwable t
-        (assoc entry :error (why t) ::taken? (boolean (port-taken? t)))))))
+        (let [taken? (boolean (port-taken? t))]
+          (assoc entry :port-taken? taken?
+                 :error (if taken? (str "Another program has port " (:port opts) " (" (why t) ")") (why t))))))))
 
 (defn- stop-entry! [{:keys [unit]}]
   (when unit
@@ -211,7 +213,7 @@
           entry (new-entry rig opts)
           entry (loop [[p & more] ports]
                   (let [e (start-entry rig (assoc-in entry [:opts :port] p))]
-                    (if (and (::taken? e) more (not= p (:port base)))
+                    (if (and (:port-taken? e) more (not= p (:port base)))
                       (recur more)
                       e)))]
       (swap! entries conj entry)

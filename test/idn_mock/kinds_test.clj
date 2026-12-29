@@ -87,7 +87,7 @@
         (is (= [[-0.5 -0.5 0.0 0.0 0.0] [0.5 -0.5 1.0 0.0 0.0]] (-> @(:streams b) first val :points))))
       (testing "the status line is the kind's"
         (is (str/starts-with? (units/status b) "Toy on 127.0.0.1:"))
-        (is (str/includes? (viewer/units-status (:units u)) "2 units   0 Hello requests answered   1 stream datagrams")))
+        (is (str/includes? (units/totals (:units u)) "2 units   0 Hello requests answered   1 stream datagrams")))
       (testing "a caption's first line is the kind's"
         (let [[k st] (first @(:streams b))]
           (is (str/starts-with? (first (viewer/caption (:stream-label toy/kind) k st)) "toy from 127.0.0.1:"))
@@ -141,8 +141,10 @@
         (send! s b (toy/datagram square))
         (is (rx/wait-for! #(some (fn [[k _]] (and (vector? k) (= "Bench" (first k)) (second k))) (ui/canvases)) 3000)
             "the toy's stream gets a canvas under its unit")
-        (testing "each unit's status line is its kind's"
-          (is (rx/wait-for! #(some (fn [t] (str/starts-with? t "Toy on 127.0.0.1:")) (ui/unit-status-texts)) 3000)))
+        (testing "its details are its kind's"
+          (ui/select! "Bench")
+          (ui/press! "details-toggle")
+          (is (rx/wait-for! #(some-> (ui/text "details") (str/starts-with? "Toy on 127.0.0.1:")) 3000)))
         (finally (.close s))))))
 
 (deftest add-problems-keeps-the-last-20-test
@@ -293,7 +295,7 @@
           (is (api/wait-for! #(seq @(:streams unit)) 2000))
           (units/status unit)
           (units/brief unit)
-          (viewer/units-status [unit])
+          (units/totals [unit])
           (let [[sk st] (first @(:streams unit))]
             ((#'viewer/stream-label (kinds/of unit)) sk st))
           (finally (.close s) (units/stop! u) (record/close! rec))))

@@ -16,8 +16,12 @@ the layout and commands. Always add a platform alias (`:mac`, `:mac-arm`, `:win`
   own constants, as the specs give them, never laser-show's. That keeps the mock
   an independent check on laser-show's encoder. `:interop` may require
   laser-show; `src/` and `test/` never do.
-- **The viewer** reads the receiver's `:streams` atom on the FX pulse; cljfx
-  state holds only which streams exist. Don't put frames through cljfx state.
+- **The window** (`idn-mock.viewer`) shows an `idn-mock.session`, which holds
+  the rig, the scene and the recording without any UI: put behaviour there,
+  and test it there. It reads each unit's `:streams` atom on the FX pulse;
+  cljfx state holds the units, the scene and which streams exist. Don't put
+  frames through cljfx state, and call what waits for threads (starting and
+  stopping units) with `session/do!`, never on the FX thread.
 - **Tests** on loopback, free ports, waits bounded by deadlines (`wait-for!`,
   `quiet?`), never fixed sleeps. The viewer is checked with the `:snapshot` PNG.
 - **Comments** say why, not what.

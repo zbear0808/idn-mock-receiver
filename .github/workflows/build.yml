@@ -72,7 +72,15 @@ jobs:
         run: clojure -T:build uber :platform :${{ matrix.platform }}
 
       - name: Smoke-test the JAR
-        run: java -jar target/idn-mock-receiver-${APP_VERSION}-standalone.jar --help
+        run: |
+          java -jar target/idn-mock-receiver-${APP_VERSION}-standalone.jar --help
+          # The 3D view's binding, both its folders (build.clj, restore-case!);
+          # there's no GPU here to open it on
+          jar tf target/idn-mock-receiver-${APP_VERSION}-standalone.jar > entries.txt
+          grep -q '^com/github/xpenatan/jparser/runtime/RuntimeLoader.class' entries.txt
+          grep -q '^com/github/xpenatan/jParser/' entries.txt
+          grep -q '^native/wgpu/' entries.txt
+          grep -q '^idn_mock/sim/preview.clj' entries.txt
 
       - name: Package the app (jpackage)
         run: |

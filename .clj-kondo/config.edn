@@ -7,4 +7,7 @@
            :used-underscored-binding {:level :warning}}
  :lint-as {idn-mock.fx/with-viewer clojure.core/let
            idn-mock.fx/with-units-viewer clojure.core/let
-           idn-mock.rig-test/with-rig clojure.core/let}}
+           idn-mock.fx/with-window clojure.core/let
+           idn-mock.rig-test/with-rig clojure.core/let
+           idn-mock.session-test/with-session clojure.core/let
+           idn-mock.window-test/with-3d clojure.core/let}}

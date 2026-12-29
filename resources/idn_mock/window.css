@@ -1,0 +1,52 @@
+.root {
+    -fx-base: #232326;
+    -fx-background: #161618;
+    -fx-control-inner-background: #1e1e21;
+    -fx-accent: #3a6ea5;
+    -fx-focus-color: #4a86c5;
+    -fx-faint-focus-color: transparent;
+    -fx-font-size: 13px;
+}
+.text-input { -fx-prompt-text-fill: #77777c; }
+.side { -fx-background-color: #1c1c1f; }
+.bar { -fx-background-color: #1c1c1f; -fx-padding: 8 10 8 10; -fx-spacing: 8; -fx-alignment: center-left; }
+.stage-area { -fx-background-color: #0c0c0d; }
+.scope, .scope > .viewport { -fx-background-color: #0c0c0d; -fx-background: #0c0c0d; }
+.scope-tiles { -fx-background-color: #0c0c0d; }
+
+.label { -fx-text-fill: #d6d6d8; }
+.heading { -fx-font-weight: bold; }
+.quiet { -fx-text-fill: #8e8e93; }
+.error-text { -fx-text-fill: #ff8a80; }
+.details { -fx-text-fill: #a5a5aa; -fx-font-size: 12px; }
+
+.button { -fx-background-radius: 6; -fx-background-insets: 0; -fx-background-color: #2c2c30; -fx-text-fill: #d6d6d8; -fx-padding: 5 11 5 11; }
+.button:hover { -fx-background-color: #37373c; }
+.button:focused { -fx-background-color: #4a86c5, #2c2c30; -fx-background-insets: 0, 1.5; }
+.button:disabled { -fx-opacity: 0.45; }
+.flat { -fx-background-color: transparent; }
+.flat:hover { -fx-background-color: #2c2c30; }
+
+.row { -fx-background-color: transparent; -fx-padding: 7 10 7 10; -fx-alignment: center-left; }
+.row:hover { -fx-background-color: #26262a; }
+.row.selected { -fx-background-color: #2f3e50; }
+
+.segment { -fx-background-radius: 0; -fx-pref-width: 74; }
+.segment.first { -fx-background-radius: 6 0 0 6; }
+.segment.last { -fx-background-radius: 0 6 6 0; }
+.segment.on, .button.on { -fx-background-color: #3a6ea5; -fx-text-fill: white; }
+
+.dot { -fx-background-radius: 5; -fx-min-width: 9; -fx-min-height: 9; -fx-max-width: 9; -fx-max-height: 9; -fx-background-color: #5a5a60; }
+.dot.live { -fx-background-color: #34c759; }
+.dot.problem { -fx-background-color: #ffb340; }
+.dot.failed { -fx-background-color: #ff5a4f; }
+
+.record.on { -fx-background-color: #a8322b; }
+.problem-count { -fx-text-fill: #ffb340; }
+.notice { -fx-background-color: #26333f; }
+.notice.error { -fx-background-color: #4a2623; }
+.menu-button { -fx-background-color: transparent; -fx-background-radius: 6; }
+.menu-button:hover, .menu-button:showing { -fx-background-color: #2c2c30; }
+.menu-button > .arrow-button { -fx-padding: 0; }
+.menu-button > .arrow-button > .arrow { -fx-padding: 0; -fx-shape: null; }
+.scroll-pane { -fx-background-color: transparent; -fx-background: transparent; -fx-padding: 0; }

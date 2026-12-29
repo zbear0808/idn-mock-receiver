@@ -17,9 +17,9 @@
                    second); keep it cheap
      optional:
      :defaults     options a unit has when its spec doesn't give them
-     :stream-label (fn [key state] string): a canvas caption's first line
+     :stream-label (fn [key state] string): the first line about a stream
      :brief        (fn [unit] string): a short status (the preview's line)
-     :totals       (fn [units] string): the window's top line, for this
+     :totals       (fn [units] string): --headless's first line, for this
                    kind's units together
      :waiting      the text on an empty canvas
      :options      the kind's own options the window shows, in order:

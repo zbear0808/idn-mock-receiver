@@ -27,7 +27,15 @@
   ;; The last two flags are the shipped ones (build.yml's jpackage), chosen by
   ;; docs/performance.md's run: ZGC for its short pauses,
   ;; smaller points, an earlier JIT
-  :run {:jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+  ;; With the 3D view: gpu/ and :sim's jWebGPU, the same here as there. The
+  ;; build takes the deps from :sim (build.clj)
+  :run {:extra-paths ["gpu"]
+        :extra-deps {com.github.xpenatan.jWebGPU/webgpu-desktop-ffm {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_arm64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
+        :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
                    "--enable-native-access=ALL-UNNAMED"
                    "-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
         :main-opts ["-m" "idn-mock.main"]}

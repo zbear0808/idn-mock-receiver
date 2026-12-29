@@ -133,8 +133,9 @@
       (finally (.close s) (rx/stop! r)))))
 
 (deftest the-window's-control-test
-  (ui/with-viewer [r {:buffer-ms 20}]
-    (let [spinner (fn [] (some-> (ui/stage) .getScene (.lookup ".buffer-size")))]
+  (ui/with-viewer [r {:name "Bench" :buffer-ms 20}]
+    (ui/select! "Bench")
+    (let [spinner (fn [] (ui/control "buffer-ms"))]
       (is (rx/wait-for! spinner 3000))
       (let [^Spinner sp (spinner)]
         (is (= 20 (ui/fx! #(.getValue sp))))

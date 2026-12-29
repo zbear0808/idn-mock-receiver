@@ -1,11 +1,11 @@
 # IDN Mock Receiver
 
-A mock ILDA Digital Network (IDN) laser DAC in Clojure. It answers IDN-Hello
-discovery like a real unit, receives IDN-RT streams, checks them against the
-IDN-Hello and IDN-Stream rules, and shows each channel's newest frame in a
-window.
+A mock ILDA Digital Network (IDN) laser DAC in Clojure, or a whole rig of
+them. It answers IDN-Hello discovery like a real unit, receives IDN-RT
+streams, checks them against the IDN-Hello and IDN-Stream rules, and shows
+what each DAC draws: in 3D, as beams in haze, or flat, as a scope.
 
-![The viewer: two channels from one sender, after a scan](docs/images/viewer.png)
+![The window in 3D: three DACs, one selected](docs/images/window-3d.png)
 
 It grew out of [laser-idn-project](https://github.com/zbear0808/laser-idn-project)'s
 loopback fake DAC (`test/laser_show/idn/fake_dac.clj`).
@@ -25,13 +25,39 @@ time.
 ## Run
 
 ```bash
-clj -M:<platform>:run                       # 0.0.0.0:7255, a window per channel
-clj -M:<platform>:run --name "Bench" --services Left,Right
+clj -M:<platform>:run                       # the window, with the DACs it had last time
 clj -M:<platform>:run --headless            # no window: a status line a second
 ```
 
 `<platform>` is `mac`, `mac-arm`, `win` or `linux` (the JavaFX build). The
 packaged app takes the same options.
+
+### The window
+
+- **DACs, on the left.** `+` adds one, of any kind that's loaded, on the next
+  free port. Click one for its settings. Cmd/Ctrl-D duplicates it, Delete
+  removes it. The dot is grey while it waits, green while it receives, amber
+  when the sender breaks a rule, red when it couldn't start (its settings
+  say why).
+- **Settings, on the right.** The buffer changes at once. A name, a port or
+  outputs apply with Enter, and restart that DAC only. Projector places it in
+  the 3D view; Details has the counts, formats and rule breaks.
+- **3D or Scope.** Every output has a projector in 3D, in a row to begin with.
+  Drag one to move it, with Alt along the floor, with the right button to aim
+  it; Cmd/Ctrl-Z undoes. Drag anywhere else to orbit, with Shift to pan, and
+  scroll to zoom. It draws as many frames as the GPU can, up to 60 a
+  second. Without a GPU it can use, the window shows Scope. In Scope,
+  double-click a picture to see it alone.
+- **Record** writes what the DACs receive to `~/IdnMock/recordings`, and then
+  offers to render it to a video from where the 3D view looks (with ffmpeg;
+  PNGs without). The DACs are fixed while it records.
+
+The window keeps its DACs, projectors and haze in `~/IdnMock/rig.edn`, a
+[scene file](docs/scenes/example.edn) with the units added; "⋯" opens and
+saves others. The options below that say which units there are, or change
+them, are for one run and leave that file alone.
+
+![Scope: two units, one with two channels](docs/images/viewer-units.png)
 
 ### Several units
 
@@ -50,13 +76,10 @@ so a broadcast scan finds the unit on 7255 only. laser-show's Scan asks port
 address and port. Its Check address (laser-idn-project `533c273e`,
 `hello/check-unit`) unicasts the scan and service map requests to the
 projector's own port, so a unit on another port does get Hello requests
-once it is added. The viewer shows each unit's channels under its own
-status line.
+once it is added.
 
-![Two units, one with two channels](docs/images/viewer-units.png)
-
-A unit won't share a port: if another program has it, the mock says so and
-stops.
+A unit won't share a port: if another program has it, the unit says so in
+the window and the others go on; `--headless` stops.
 
 ### Buffer
 
@@ -64,10 +87,10 @@ stops.
 clj -M:<platform>:run --buffer 20
 ```
 
-gives each IDN channel a buffer of 20 ms, as a DAC would have, and shows on
-its canvas (and with `--headless`) how much was left when the last frame
+gives each IDN channel a buffer of 20 ms, as a DAC would have, and shows in
+its Details (and with `--headless`) how much was left when the last frame
 came, how often it has run dry, the share of the time it was dry, and the
-frames dropped because it was full. The window's Buffer control changes the
+frames dropped because it was full. The window's Buffer field changes the
 size while a sender streams, and the counts start over;
 `--unit-options '{:buffer-ms 50}'` sets one unit's.
 
@@ -131,7 +154,7 @@ and [IDN-Stream](docs/ILDA-IDN-Stream-rev002.md) (revision 002; the PDFs sit bes
 - **Checks:** every datagram against the rules: sequence numbers, sizes,
   timestamps, configuration presence, resend and change rate, SDM/SCM, chunk
   types per service mode, fragments, frame contents and reserved bits
-  (`idn-mock.wire/check`). The viewer shows each channel's last problems.
+  (`idn-mock.wire/check`). The window shows each channel's last problems.
 - **Queries for tests:** the decoded messages, the frames, the senders and
   which of them closed gracefully (`idn-mock.receiver/closed-senders`), and
   the violations, each optionally since a time.
@@ -193,12 +216,14 @@ failing test is no reason to move the pin, and a deliberate move carries an
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
 | `idn-mock.buffer` | A channel's buffer, in ms: how much is in it, how often it runs dry | new |
 | `idn-mock.units` | Several units as one rig, on consecutive ports | new |
-| `idn-mock.rig` | The units while the app runs: added, changed and removed one at a time ([the plan](docs/plans/window/00-overview.md)); the window doesn't use it yet | new |
+| `idn-mock.rig` | The units while the app runs: added, changed and removed one at a time | new |
+| `idn-mock.session` | What the window works on: the rig, its projectors, the recording, the kept setup ([the plan](docs/plans/window/00-overview.md)) | new |
 | `idn-mock.unit.api`, `idn-mock.kinds`, `idn-mock.idn` | Unit kinds: the contract add-ons write to, the registry, the built-in `:idn` | new |
 | `idn-mock.addons` | Add-on jars: the add-ons folder, `--addon`, the classpath ([docs/ADDONS.md](docs/ADDONS.md)) | new |
 | `idn-mock.record` | The recording file: every unit's stream datagrams, as they arrived | new |
 | `idn-mock.sim.replay`, `idn-mock.sim.playback` | An IDN unit's records back into each projector's frames, routed as the units routed them; a whole recording through each unit's kind | new |
 | `idn-mock.sim.scene` | The simulator's scene file: haze, camera, projectors and the units that feed them | new |
+| `idn-mock.sim.gizmo` | Taking hold of projectors in the 3D view | new |
 | `idn-mock.sim.optics` | A sample's beam: zone, scan angles, pose; the camera's matrices | new |
 | `idn-mock.sim.track`, `idn-mock.sim.beams` | Each shutter window's samples, cut into beam steps with their light | new |
 | `idn-mock.sim.film` | A recording and a scene to each video frame's beams | new |
@@ -208,7 +233,7 @@ failing test is no reason to move the pin, and a deliberate move carries an
 | `idn-mock.sim.video`, `idn-mock.sim.preview`, `idn-mock.sim.main` (`gpu/`) | Frames to ffmpeg or PNGs; the live preview; `sim render`, `sim preview` | new |
 | `idn-mock.sim.timeline` | A projector's scanner: which point it draws when (Stream §3.3, §6.2) | new |
 | `idn-mock.render` | Draw a frame on a JavaFX Canvas | `src/laser_show/views/components/preview.clj` (`draw-preview`) |
-| `idn-mock.viewer` | The cljfx window, a canvas per channel on the FX pulse | after `views/components/clock_view.clj` |
+| `idn-mock.viewer` | The cljfx window: the DACs, 3D or a canvas per channel on the FX pulse, the settings | after `views/components/clock_view.clj` |
 | `idn-mock.main` | The command line | new |
 
 ## Simulator (in progress)
@@ -225,7 +250,8 @@ clj -M:<platform>:sim:gpu-test                # the GPU's tests, on this machine
 
 ![Four projectors drawing circles: cones in the haze](docs/images/sim-cones.png)
 
-To place projectors, watch them live while a sender streams:
+The window's 3D view is the same renderer. To follow a scene file as you
+edit it instead, watch it live while a sender streams:
 
 ```bash
 clj -M:<platform>:sim preview --scene docs/scenes/example.edn --host 127.0.0.1

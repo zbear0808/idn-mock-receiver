@@ -6,9 +6,8 @@
             [idn-mock.fx :as ui]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
+            [idn-mock.session :as session]
             [idn-mock.viewer :as viewer]))
-
-(def ^:private side 420)
 
 (def ^:private red-square
   "A dark move to a corner, then a square drawn in red."
@@ -16,9 +15,9 @@
         (map (fn [[x y]] [x y 1.0 0.0 0.0]) [[-0.5 -0.5] [0.5 -0.5] [0.5 0.5] [-0.5 0.5] [-0.5 -0.5]])))
 
 (defn- bottom-edge
-  "The middle of the square's bottom edge, on the canvas."
-  []
-  (ui/canvas-xy 0.0 -0.5 side))
+  "The colour of the square's bottom edge on canvas, beside the axis."
+  [canvas]
+  (ui/at canvas 0.1 -0.5))
 
 (defn- red? [[r g b]] (and (> (double r) 0.6) (< (double g) 0.3) (< (double b) 0.3)))
 
@@ -31,8 +30,11 @@
   (ui/with-viewer [r {:name "Bench"}]
     (testing "one placeholder canvas"
       (is (rx/wait-for! #(= [nil] (keys (ui/canvases))) 3000)))
-    (testing "the status line names the address and the unit"
-      (is (rx/wait-for! #(some-> (ui/status-text) (str/starts-with? (str "Listening on 127.0.0.1:" (:port r) " as \"Bench\""))) 3000)))))
+    (testing "its details name the address and the unit"
+      (ui/select! "Bench")
+      (ui/press! "details-toggle")
+      (is (rx/wait-for! #(some-> (ui/text "details") (str/replace #"\n *" " ") (str/starts-with? (str "Listening on 127.0.0.1:" (:port r) " as \"Bench\""))) 3000)
+          (ui/text "details")))))
 
 (deftest a-frame-is-drawn-test
   (ui/with-viewer [r {}]
@@ -44,9 +46,9 @@
           (is canvas "the channel's canvas replaces the placeholder")
           (is (not (contains? (ui/canvases) nil)))
           (testing "the square's edge is red where the laser draws it"
-            (is (rx/wait-for! #(red? (apply ui/pixel canvas (bottom-edge))) 3000)))
+            (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000)))
           (testing "inside the square, off its edges and the axes, is black"
-            (is (black? (ui/pixel canvas (* 0.3 side) (* 0.3 side))))))
+            (is (black? (ui/at canvas -0.4 0.4)))))
         (finally (.close s))))))
 
 (deftest a-canvas-per-channel-test
@@ -67,9 +69,9 @@
       (try
         (ui/send! s r (p/frame-packet 1 0 0 red-square))
         (let [canvas (channel-canvas k)]
-          (is (rx/wait-for! #(red? (apply ui/pixel canvas (bottom-edge))) 3000))
+          (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000))
           (ui/send! s r (p/packet 0x44 2))
-          (is (rx/wait-for! #(black? (apply ui/pixel canvas (bottom-edge))) 3000)
+          (is (rx/wait-for! #(black? (bottom-edge canvas)) 3000)
               "Hello §6.2.2: the close stops its output"))
         (finally (.close s))))))
 
@@ -80,19 +82,21 @@
       (try
         (ui/send! s r (p/frame-packet 1 0 0 red-square))
         (let [canvas (channel-canvas k)]
-          (is (rx/wait-for! #(red? (apply ui/pixel canvas (bottom-edge))) 3000))
-          (is (rx/wait-for! #(black? (apply ui/pixel canvas (bottom-edge))) 3000)
+          (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000))
+          (is (rx/wait-for! #(black? (bottom-edge canvas)) 3000)
               "Hello §7.2: a second without a packet closes the connection"))
         (finally (.close s))))))
 
-(deftest the-status-line-counts-test
-  (ui/with-viewer [r {}]
+(deftest the-details-count-test
+  (ui/with-viewer [r {:name "Bench"}]
     (let [s (ui/sender)]
       (try
+        (ui/select! "Bench")
+        (ui/press! "details-toggle")
         (ui/send! s r (byte-array [0x10 0 0 1]))
         (ui/send! s r (p/frame-packet 1 0 0 red-square))
-        (is (rx/wait-for! #(some-> (ui/status-text) (str/includes? "1 Hello requests answered   1 stream datagrams")) 3000)
-            (ui/status-text))
+        (is (rx/wait-for! #(some-> (ui/text "details") (str/replace #"\s+" " ") (str/includes? "1 Hello requests answered 1 stream datagrams")) 3000)
+            (ui/text "details"))
         (finally (.close s))))))
 
 (deftest several-units-test
@@ -101,19 +105,14 @@
           s (ui/sender)
           k ["127.0.0.1" (.getLocalPort s) 0]]
       (try
-        (testing "a placeholder under each unit's own status line"
+        (testing "each is in the list, with a placeholder"
           (is (rx/wait-for! #(= #{["Left" nil] ["Right" nil]} (set (keys (ui/canvases)))) 3000))
-          (is (rx/wait-for! #(= [(str "Listening on 127.0.0.1:" (:port l) " as \"Left\"")
-                                 (str "Listening on 127.0.0.1:" (:port r) " as \"Right\"")]
-                                (map (fn [t] (re-find #"^[^\"]*\"[^\"]*\"" t)) (ui/unit-status-texts)))
-                            3000)))
-        (testing "the status line counts every unit"
-          (is (rx/wait-for! #(some-> (ui/status-text) (str/starts-with? "2 units")) 3000)))
+          (is (= ["Left" "Right"] (ui/unit-rows))))
         (ui/send! s r (p/frame-packet 1 0 0 red-square))
-        (testing "a frame sent to one unit is drawn under it, and only there"
+        (testing "a frame sent to one unit is drawn as its own, and only there"
           (let [canvas (rx/wait-for! #(get (ui/canvases) ["Right" k]) 3000)]
             (is canvas)
-            (is (rx/wait-for! #(red? (apply ui/pixel canvas (bottom-edge))) 3000)))
+            (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000)))
           (is (contains? (ui/canvases) ["Left" nil]) "the other unit still waits"))
         (ui/send! s l (p/frame-packet 1 0 0 red-square))
         (testing "then one to the other unit gets a canvas of its own"
@@ -132,3 +131,93 @@
         (close)
         (rx/wait-for! #(nil? (ui/stage)) 5000)
         (rx/stop! r)))))
+
+(def ^:private local {:host "127.0.0.1" :port 0 :name "Mock"})
+
+(defn- opts-of [s unit-name]
+  (some #(when (= unit-name (get-in % [:opts :name])) (:opts %)) @(:entries (:rig s))))
+
+(deftest running-the-rig-from-the-window-test
+  (ui/with-window [s (session/start! [{}] local)]
+    (testing "+ adds one, and shows its settings"
+      (ui/add-kind! "IDN")
+      (is (rx/wait-for! #(= ["Mock" "Mock 2"] (ui/unit-rows)) 3000))
+      (is (rx/wait-for! #(= "Mock 2" (ui/text "name")) 3000)))
+    (testing "Enter applies a name and outputs"
+      (ui/enter! "name" "Right")
+      (is (rx/wait-for! #(= ["Mock" "Right"] (ui/unit-rows)) 3000))
+      (ui/enter! "outputs" "Beam, Graphics")
+      (is (rx/wait-for! #(= ["Beam" "Graphics"] (map :name (:services (opts-of s "Right")))) 3000)))
+    (testing "what can't be is said, and changes nothing"
+      (ui/enter! "name" "Mock")
+      (is (rx/wait-for! #(some-> (ui/text "notice-text") (str/includes? "already a unit named")) 3000))
+      (ui/enter! "port" "none")
+      (is (rx/wait-for! #(some-> (ui/text "notice-text") (str/includes? "A port is")) 3000))
+      (is (= ["Mock" "Right"] (ui/unit-rows))))
+    (testing "its projector's numbers"
+      (ui/press! "projector-toggle")
+      (ui/enter! "position-0" "2.5")
+      (is (rx/wait-for! #(some (fn [p] (= 2.5 (first (:position p)))) (:projectors @(:*scene s))) 3000)))
+    (testing "duplicate and remove"
+      (ui/press! "duplicate")
+      (is (rx/wait-for! #(= ["Mock" "Right" "Right 2"] (ui/unit-rows)) 3000))
+      (is (rx/wait-for! #(= "Right 2" (ui/text "name")) 3000))
+      (ui/press! "remove")
+      (is (rx/wait-for! #(= ["Mock" "Right"] (ui/unit-rows)) 3000))
+      (is (rx/wait-for! #(nil? (ui/control "settings")) 3000) "its settings go with it"))))
+
+(deftest a-unit-that-didnt-start-test
+  (let [held (ui/sender)]
+    (ui/with-window [s (session/start! [{:name "Left" :port (.getLocalPort held)}] local)]
+      (ui/select! "Left")
+      (is (rx/wait-for! #(seq (ui/text "error")) 3000) "its settings say why")
+      (.close held)
+      (ui/press! "retry")
+      (is (rx/wait-for! #(:unit (first @(:entries (:rig s)))) 3000))
+      (is (rx/wait-for! #(nil? (ui/control "error")) 3000)))))
+
+(deftest a-restarted-unit-is-followed-test
+  (ui/with-window [s (session/start! [{:name "Left"}] local)]
+    (let [sock (ui/sender)
+          k ["127.0.0.1" (.getLocalPort sock) 0]
+          send! #(ui/send! sock (:unit (first @(:entries (:rig s)))) (p/frame-packet 1 0 0 red-square))]
+      (try
+        (send!)
+        (is (channel-canvas k))
+        (is (deref (session/do! s #(session/change! s 1 {:name "Right"})) 3000 nil))
+        (is (rx/wait-for! #(= [nil] (keys (ui/canvases))) 3000) "it starts again with no streams")
+        (send!)
+        (let [canvas (channel-canvas k)]
+          (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000)))
+        (finally (.close sock))))))
+
+(deftest no-gpu-code-test
+  (testing "without gpu/ on the classpath, 3D says so and Scope shows"
+    (let [s (session/start! [{}] local)
+          close (viewer/show! s (fn []) {:view :3d})]
+      (try
+        (is (rx/wait-for! #(some-> (ui/text "notice-text") (str/includes? "no GPU code")) 5000))
+        (is (rx/wait-for! #(= [nil] (keys (ui/canvases))) 3000))
+        (is (let [b (ui/control "3d")] (ui/fx! #(.isDisabled b))))
+        (finally (close) (session/close! s))))))
+
+(deftest a-small-buffer-freezes-the-picture-test
+  (ui/with-viewer [r {:buffer-ms 400}]
+    (let [s (ui/sender)
+          blue-square (mapv (fn [[x y r _ _]] [x y 0.0 0.0 r]) red-square)
+          frame (fn [sq ts pts] (ui/send! s r (p/frame-packet sq 0 ts pts)))]
+      (try
+        (frame 1 0 red-square)
+        (let [canvas (channel-canvas ["127.0.0.1" (.getLocalPort s) 0])]
+          (is (not (red? (bottom-edge canvas))) "nothing until the buffer has filled")
+          (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000))
+          (frame 2 600000 blue-square)
+          (is (rx/wait-for! #(= 2 (some-> @(:streams r) first val :frames)) 3000))
+          (is (red? (bottom-edge canvas)) "the last frame stays until the next is due")
+          (is (rx/wait-for! #(let [[r _ b] (bottom-edge canvas)] (and (> (double b) 0.6) (< (double r) 0.3))) 900)))
+        (finally (.close s))))))
+
+(deftest tile-side-test
+  (is (= 580 (viewer/tile-side 1000 626 1)))
+  (is (= 485 (viewer/tile-side 1000 626 2)) "side by side")
+  (is (= 200 (viewer/tile-side 1000 626 40)) "then they scroll"))

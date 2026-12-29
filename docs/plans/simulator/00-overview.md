@@ -36,7 +36,8 @@ preview and to ffmpeg for the video.
 | 17 | [Camera tracks](17-camera-tracks.md) | The camera follows a track from Blender or a match-mover (`.chan`), with roll and zoom; the preview plays it; the rig exported to Blender |
 
 Steps 1-8 are done (each plan ends with its status); 9-17 are what's
-left.
+left. 13 and 14 are done in the mock's window, not in `sim preview`
+([the window's plan](../window/00-overview.md)).
 
 Each plan says what's done when, and how it's tested.
 

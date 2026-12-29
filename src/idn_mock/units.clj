@@ -13,7 +13,8 @@
 
    Every unit stamps what arrives with the same System/nanoTime, so what
    arrives at different units can be lined up."
-  (:require [idn-mock.kinds :as kinds])
+  (:require [clojure.string :as str]
+            [idn-mock.kinds :as kinds])
   (:import [java.net InetAddress]))
 
 (set! *warn-on-reflection* true)
@@ -132,6 +133,14 @@
   [r]
   (let [k (kinds/of r)]
     (kinds/call-in k (or (:brief k) (:status k)) r)))
+
+(defn totals
+  "A line over several units: their count and each kind's :totals."
+  [rs]
+  (str/join "   " (cons (str (count rs) " units")
+                        (for [[k us] (group-by kinds/of rs)
+                              :when (:totals k)]
+                          (kinds/call-in k (:totals k) us)))))
 
 (defn unit
   "The unit named name, or nil."

@@ -25,7 +25,7 @@ now most of it is launch options, and the simulator is a second program.
 | 5 | A kind's options | Add-on kinds describe theirs, so FB4 and FB3 units get fields for them |
 | 6 | Record, placing, video | A Record button; [placing projectors](../simulator/14-placing-projectors.md); rendering a recording from the window |
 
-Steps 1 and 3 are done (3 shows in Scope with step 2).
+All six are done; what was done otherwise is under Status.
 
 ## Decisions
 
@@ -79,3 +79,25 @@ Steps 1 and 3 are done (3 shows in Scope with step 2).
 As now: loopback, free ports, the window on JavaFX's headless platform.
 Step 2 adds clicks (add, select, change, remove) and checks the rig; the 3D
 view's are in `gpu-test/`.
+
+## Status
+
+Done, with these differences:
+
+- **`idn-mock.session`** is the window's model (the rig, the scene, the
+  recording, the kept file), tested without a window; `idn-mock.viewer` is
+  only the window.
+- **The kept file** has the rig's specs under `:units` beside the scene's
+  projectors, as a scene alone can't hold a unit's service names, or no units.
+- **Placing** has no axis handles, no snapping, and no numbers in the list:
+  the settings' fields do for exact values, and Alt keeps a drag on the
+  floor. The left button still orbits, off the markers.
+- **A scene file given with `--scene`** isn't written back: "Save the setup
+  as…" writes a new file. Keeping its comments needs rewrite-clj
+  ([14](../simulator/14-placing-projectors.md), Writing the file).
+- **A resize** stretches the last frame for 0.2 s, until the renderer is
+  made again.
+- **The frame rate**, on an M1 with three DACs at 970 x 674: about 60 a
+  second for beams and short lines; 31 to 33 when each draws a full lit
+  circle and is seen from in front, so that every cone covers much of the
+  picture (some 30 ms a frame, the GPU's).

@@ -107,11 +107,11 @@ use more of the mock (§6).
 | `:start!` | yes | Binds the unit's sockets, starts its threads and returns the unit (below). It throws if it can't, for example when a port is taken. The rig then stops the units it has already started and reports `Unit "Bench" didn't start on port 4000: …` |
 | `:stop!` | yes | Closes the unit's sockets and joins its threads, with bounded joins |
 | `:ports` | yes | Every `[:udp n]` or `[:tcp n]` the unit will bind, worked out from its options. The rig checks the whole plan for clashes before anything binds. Port 0 means a free port, which can't clash |
-| `:status` | yes | The unit's line in the window and in `--headless`. The window calls it on every frame it draws (about 60 times a second), `--headless` once a second: keep it cheap, reading atoms, not decoding |
+| `:status` | yes | The unit's line in the window's Details and in `--headless`. The window calls it on every frame it draws while they show (about 60 times a second), `--headless` once a second: keep it cheap, reading atoms, not decoding |
 | `:defaults` | no | The options a unit has when its spec doesn't give them. Give each default once, here |
-| `:stream-label` | no | The first line of a stream's caption. The default is `(pr-str key)` |
+| `:stream-label` | no | The first line about a stream in Details. The default is `(pr-str key)` |
 | `:brief` | no | A shorter status, shown in the simulator preview's line. The default is `:status` |
-| `:totals` | no | `(fn [units] "…")`: your kind's part of the window's top line when there are several units |
+| `:totals` | no | `(fn [units] "…")`: your kind's part of `--headless`'s first line when there are several units |
 | `:waiting` | no | The text on a unit's canvas before any stream arrives. The default is "Waiting for frames" |
 | `:options` | no | Your kind's own options, for the window to show as fields (below). Without it they can still be given in a spec |
 | `:set-option!` | with a `:live?` option | `(fn [unit key value])`: change a `:live?` option of a running unit. Called on the window's thread: set an atom, don't wait |
