@@ -81,15 +81,17 @@
     (fn [k _] (pr-str k))))
 
 (defn- start-canvas! [^Canvas canvas streams k kind]
-  (let [last-drawn (volatile! ::never)
+  (let [last-drawn (volatile! [::never])
         label (stream-label kind)
         waiting (or (:waiting kind) "Waiting for frames")]
     (on-pulse! canvas
                (fn []
-                 (let [s (get @streams k)]
-                   (when-not (identical? s @last-drawn)
-                     (vreset! last-drawn s)
-                     (render/draw-frame canvas (:points s) (cond (nil? k) waiting
+                 (let [s (get @streams k)
+                       points (buffer/shown s (System/nanoTime))
+                       now [s points]]
+                   (when-not (and (identical? s (first @last-drawn)) (identical? points (second @last-drawn)))
+                     (vreset! last-drawn now)
+                     (render/draw-frame canvas points (cond (nil? k) waiting
                                                                  (:closed? s) "Dark"
                                                                  :else "No frame yet"))
                      (when k (render/draw-caption canvas (caption label k s)))))))))

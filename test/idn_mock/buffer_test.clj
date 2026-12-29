@@ -87,6 +87,26 @@
     (is (= 0 (:dry-count (buffer/stop b))) "a close isn't an underrun")
     (is (= 1 (:dry-count (buffer/stop (buffer/advance b (ms 3000))))) "silence is")))
 
+(deftest play-at-test
+  (let [at (fn [size arrivals] (mapv (fn [n] (/ (:play-at (play size 5 (take n arrivals))) 1e6)) (range 1 (inc (count arrivals)))))]
+    (testing "a steady sender's frames play one after another, the size after they came"
+      (is (= [10.0 30.0 50.0 70.0] (at 10 (steady 4 (constantly 0))))))
+    (testing "one that is late, but within the size, plays on time"
+      (is (= [10.0 30.0 50.0 70.0 90.0] (at 10 (steady 5 #(if (= 3 %) 8 0))))))
+    (testing "one later than that finds it dry, and plays once it has waited the size again"
+      (is (= [10.0 30.0 50.0 95.0] (at 10 (steady 4 #(if (= 3 %) 25 0))))))
+    (testing "one that finds it full doesn't play"
+      (is (some neg? (at 60 (concat (steady 50 (constantly 0)) (for [i (range 10)] [981 (+ 1000 (* 20 i))]))))))))
+
+(deftest shown-test
+  (let [frames (reduce (fn [q [at p]] (buffer/queued q (ms at) p (ms (- at 25)))) buffer/no-frames [[10 :a] [30 :b] [50 :c]])
+        at (fn [t] (buffer/shown {:points :newest :queued frames} (ms t)))]
+    (is (= [:a :a :b :c :c] (map at [20 29.9 30 50 5000])) "the latest that is due, repeated until the next")
+    (is (nil? (buffer/shown {:points :newest :queued (buffer/queued buffer/no-frames (ms 10) :a 0)} (ms 5)))
+        "nothing before the first")
+    (is (= :newest (buffer/shown {:points :newest} 0)) "without a buffer, as it arrives")
+    (is (= [:c :d] (map :points (buffer/queued frames (ms 70) :d (ms 60)))) "those that are over go")))
+
 (deftest a-receiver's-buffer-test
   (let [r (rx/start! {:buffer-ms 20})
         s (ui/sender)

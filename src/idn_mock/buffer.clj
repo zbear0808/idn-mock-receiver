@@ -1,8 +1,8 @@
 (ns idn-mock.buffer
   "A channel's buffer, as a DAC with one would have it: how much time is in
-   it, and how often it runs dry. Pure bookkeeping on arrival times, no
-   thread or timer: the mock shows a frame when it arrives either way, and
-   this says what a buffer of so many milliseconds would have done.
+   it, when each frame plays, and how often it runs dry. Pure bookkeeping on
+   arrival times, no thread or timer: whoever draws takes the latest frame
+   that is due (shown; idn-mock.sim.live gives the 3D view's their times).
 
    Its size is a time, not a number of frames: what it is for, a late frame,
    is late by a time, whatever the frame rate, and the size is the delay it
@@ -41,7 +41,8 @@
                    ^long period ^long intervals ^long gaps ; the usual interval, how many it's from, long ones in a row
                    ^long owed    ; the last long interval's time over the usual, until frames catch up
                    ^long last-ts ^long last-ns
-                   ^long dry-count ^long dropped ^long dry-ns ^long active-ns])
+                   ^long dry-count ^long dropped ^long dry-ns ^long active-ns
+                   ^long play-at]) ; when the last frame plays, -1 when it was dropped
 
 (defn valid-ms? [n]
   (and (int? n) (<= 0 (long n)) (<= (long n) (long max-ms))))
@@ -49,7 +50,7 @@
 (defn buffer
   "An empty buffer of ms milliseconds."
   [ms]
-  (Buffer. (* 1000000 (long ms)) 0 0 0 0 0 0 0 0 -1 -1 0 0 0 0))
+  (Buffer. (* 1000000 (long ms)) 0 0 0 0 0 0 0 0 -1 -1 0 0 0 0 -1))
 
 (defn size-ms ^long [^Buffer b] (quot (.-size b) 1000000))
 
@@ -68,7 +69,7 @@
              (.-period b) (.-intervals b) (.-gaps b) (.-owed b) (.-last-ts b) now
              (if runs-dry? (inc (.-dry-count b)) (.-dry-count b)) (.-dropped b)
              (+ (.-dry-ns b) refilling (- now dry-from))
-             (+ (.-active-ns b) (- now from)))))
+             (+ (.-active-ns b) (- now from)) (.-play-at b))))
 
 (defn- interval
   "Time since the frame before, ns: by the timestamps (µs, wrapping at 32
@@ -121,14 +122,42 @@
              (cond (= 2 mode) (+ now size) fresh? 0 :else (.-resume a))
              spare period intervals (if restart? 0 gaps) owed ts now
              (.-dry-count a) (if full? (inc (.-dropped a)) (.-dropped a))
-             (.-dry-ns a) (.-active-ns a))))
+             (.-dry-ns a) (.-active-ns a)
+             (cond fresh? (+ now size) full? -1 :else end))))
 
 (defn stop
   "b when its channel closed: emptied, its counts kept. What a closing
    sender leaves to play out isn't an underrun."
   ^Buffer [^Buffer b]
   (Buffer. (.-size b) 0 0 0 0 0 0 0 0 -1 -1
-           (.-dry-count b) (.-dropped b) (.-dry-ns b) (.-active-ns b)))
+           (.-dry-count b) (.-dropped b) (.-dry-ns b) (.-active-ns b) -1))
+
+;; The frames waiting to play: a queue of Queued, in order
+
+(defrecord Queued [^long at points])
+
+(def no-frames clojure.lang.PersistentQueue/EMPTY)
+
+(defn queued
+  "queue with a frame of points that plays at `at`, less those that were
+   over by now: the one showing stays, as it is repeated until the next."
+  [queue at points now]
+  (let [now (long now)]
+    (loop [^clojure.lang.PersistentQueue q (conj queue (->Queued at points))]
+      (let [^Queued after (second q)]
+        (if (and after (<= (.-at after) now))
+          (recur (pop q))
+          q)))))
+
+(defn shown
+  "The points a stream's state shows at now (ns): the latest frame that is
+   due of those in its buffer (nil before the first is), or without a buffer
+   the newest one."
+  [state now]
+  (if-let [q (:queued state)]
+    (let [now (long now)]
+      (reduce (fn [points ^Queued f] (if (<= (.-at f) now) (.-points f) (reduced points))) nil q))
+    (:points state)))
 
 (defn lines
   "b's caption lines: what was left in it when the last frame came, and how

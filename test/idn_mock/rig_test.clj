@@ -131,6 +131,32 @@
           (is (:unit (rig/change! r (:id l) {:services [{:id 1 :name "A" :default? true}]})) "until they're put right"))
         (finally (.close s))))))
 
+(deftest a-kinds-own-options-test
+  (kinds/register! (assoc toy/kind :id :toy/numbered :name "Numbered"
+                          :options [{:key :serial :label "Serial" :type :int :min 1 :default 700 :unique? true}
+                                    {:key :mode :label "Mode" :type :choice :choices ["a" "b"]}])
+                   :test)
+  (try
+    (with-rig [r (start! [] {})]
+      (let [a (rig/add! r {:kind :toy/numbered})
+            b (rig/add! r {:kind :toy/numbered})
+            c (rig/duplicate! r (:id b))]
+        (is (= [nil 701 702] (map #(get-in % [:opts :serial]) [a b c])) "each unit has a serial of its own")
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Serial is 1 or more, not 0" (rig/change! r (:id a) {:serial 0})))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Mode is one of a, b" (rig/change! r (:id a) {:mode "c"})))
+        (is (= "b" (get-in (rig/change! r (:id a) {:mode "b"}) [:opts :mode])))))
+    (finally (kinds/unregister! :toy/numbered))))
+
+(deftest a-rig-from-another-run-test
+  (let [port (free-run 2)]
+    (with-rig [r (rig/restore! [{:name "Left" :port port} {:name "Gone" :kind :acme/none} {:name "Left" :port (inc port)}]
+                               {:host "127.0.0.1"})]
+      (is (= [nil true true] (map #(when (:error %) true) @(:entries r))) "what can't start says why, the rest does")
+      (is (= ["Left" "Gone" "Left"] (map :name (rig/specs r))) "and is kept")
+      (is (:unit (rig/add! r {})) "a unit of a kind that isn't loaded doesn't stop others being added")
+      (rig/remove! r (:id (second @(:entries r))))
+      (is (= 3 (count @(:entries r)))))))
+
 (deftest taps-test
   (with-rig [r (start! [{:name "Left"}] {})]
     (let [got (atom {})

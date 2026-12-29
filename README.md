@@ -73,10 +73,11 @@ size while a sender streams, and the counts start over;
 
 The first frame waits that long, then the frames play one after another, so
 a frame may come up to 20 ms late, at any frame rate. When nothing is left
-to play it has run dry, and the next frame waits 20 ms again. This is
-monitoring only (`idn-mock.buffer`): the window, the recording and the
-simulator still get each frame as it arrives, and acknowledgements don't
-report it.
+to play it has run dry, and the next frame waits 20 ms again. The window
+shows what the buffer plays (`idn-mock.buffer`), as a DAC would: too small a
+buffer freezes on a frame and then jumps, one that is big enough is smooth
+and that much later. The recording keeps each frame as it arrived, and
+acknowledgements don't report the buffer.
 
 `clj -M:<platform>:buffer-bench` measures the size a machine or a network
 needs (`dev/buffer_bench.clj`).

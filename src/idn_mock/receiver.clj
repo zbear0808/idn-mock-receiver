@@ -56,21 +56,28 @@
     (if old (+ (* 0.9 (double old)) (* 0.1 now)) now)))
 
 (defn- buffer-frame
-  "Stream state s with a frame put in its buffer of size ms (none at 0).
-   A buffer of another size starts over, its counts too."
-  [s ^long size {:keys [ns timestamp duration-us]}]
+  "Stream state s with a frame put in its buffer of size ms (none at 0),
+   and in :queued until it plays; was is the state before it. A buffer of
+   another size starts over, its counts too, from the frame that shows."
+  [s was ^long size {:keys [ns timestamp duration-us]}]
   (if (zero? size)
-    (if (:buffer s) (dissoc s :buffer) s)
+    (if (:buffer s) (dissoc s :buffer :queued) s)
     (let [^Buffer b (:buffer s)
-          b (if (and b (= size (buffer/size-ms b))) b (buffer/buffer size))]
-      (assoc s :buffer (buffer/frame b ns timestamp duration-us)))))
+          same? (and b (= size (buffer/size-ms b)))
+          ^Buffer b (buffer/frame (if same? b (buffer/buffer size)) ns timestamp duration-us)
+          q (or (when same? (:queued s))
+                (if-let [showing (buffer/shown was ns)]
+                  (conj buffer/no-frames (buffer/->Queued 0 showing))
+                  buffer/no-frames))]
+      (assoc s :buffer b
+             :queued (if (neg? (.-play-at b)) q (buffer/queued q (.-play-at b) (:points s) ns))))))
 
 (defn- dark
   "Stream state s closed for the reason why at ns. A sender that fell silent
    (:timed-out) let its buffer run dry; one that closed didn't."
   [s why ns]
   (let [b (:buffer s)]
-    (cond-> (assoc s :closed? why :points nil)
+    (cond-> (assoc (dissoc s :queued) :closed? why :points nil)
       b (assoc :buffer (buffer/stop (if (= :timed-out why) (buffer/advance b ns) b))))))
 
 (defn- close-streams [streams address port channels why ns]
@@ -102,7 +109,7 @@
                                    :frames (inc (long (:frames s 0)))
                                    :last-ns ns
                                    :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns)))))
-                            frame? (buffer-frame buffer-size msg))]
+                            frame? (buffer-frame (get streams k) buffer-size msg))]
                     (assoc streams k s))
                   streams)]
     (if (and (seq closed-channels) (not timed-out?))
@@ -147,7 +154,8 @@
    - :services - [{:id :name :default?}] in service map replies (default
      one laser service, ID 1)
    - :buffer-ms - each channel's buffer (idn-mock.buffer), 0 to 1000
-     ms; its monitoring is the stream's :buffer (default 0, none)
+     ms (default 0, none); its account is the stream's :buffer, and
+     buffer/shown gives the frame it plays (:points is the newest arrival)
    - :respond? - answer Hello requests and acknowledge (default true)
    - :on-datagram - (fn [d]) called on the receiver thread with each stream
      datagram as :received keeps it, before it is decoded; it must not

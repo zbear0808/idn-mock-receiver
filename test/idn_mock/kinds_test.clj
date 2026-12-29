@@ -4,6 +4,7 @@
    of their wire."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [idn-mock.buffer :as buffer]
             [idn-mock.fx :as ui]
             [idn-mock.kinds :as kinds]
             [idn-mock.packets :as p]
@@ -41,6 +42,10 @@
     (is (some #{"missing :start!"} (api/kind-problems (dissoc toy/kind :start!))))
     (is (some #{":id must be a qualified keyword"} (api/kind-problems (assoc toy/kind :id :points))))
     (is (some #{"missing :replay :finish"} (api/kind-problems (update toy/kind :replay dissoc :finish)))))
+  (testing "options that couldn't be shown"
+    (is (= [] (api/kind-problems (assoc toy/kind :options [{:key :serial :label "Serial" :type :int}]))))
+    (is (= ["option :a's :type is :float, not one of [:bool :choice :file :int :text]" "option :b is :live?, but there's no :set-option!"]
+           (api/kind-problems (assoc toy/kind :options [{:key :a :label "A" :type :float} {:key :b :label "B" :type :int :live? true}])))))
   (testing "an id is taken once"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already taken by :test" (kinds/register! toy/kind :other)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already taken by a built-in" (kinds/register! (assoc toy/kind :id :idn) :other))))
@@ -174,6 +179,43 @@
       (finally
         (kinds/unregister! :toy/throws)
         (kinds/unregister! :toy/notes)))))
+
+(deftest live-plays-the-buffer-out-test
+  (let [ms (fn [n] (long (* 1e6 n)))
+        frame (fn [at ts] {:type :frame :fixture ["U" 1] :channel :c :ns (ms at) :timestamp (* 1000 ts) :duration-us 5000})
+        arrivals [(frame 0 0) (frame 20 20) (frame 85 40) (frame 86 60)]
+        times (fn [size lead evs] (map (fn [e] [(:type e) (/ (:ns e) 1e6)]) (second (live/play-out {} size (ms lead) evs))))]
+    (testing "none: as they came, the same events"
+      (is (identical? arrivals (second (live/play-out {} 0 (ms 50) arrivals)))))
+    (testing "each frame when it plays, a late one after the buffer has filled again"
+      (is (= [[:frame 30.0] [:frame 50.0] [:frame 115.0] [:frame 135.0]] (times 30 0 arrivals))))
+    (testing "the view's own delay isn't on top of it"
+      (is (= [[:frame 0.0] [:frame 20.0]] (take 2 (times 30 50 arrivals)))))
+    (testing "as the receiver's own buffer has it"
+      (is (= (rest (reductions (fn [b e] (buffer/frame b (:ns e) (:timestamp e) 5000)) (buffer/buffer 30) arrivals))
+             (map #(get-in (first (live/play-out {} 30 0 (take % arrivals))) [:c :b]) (range 1 5)))))
+    (testing "another size clears what was still to play"
+      (let [[bufs _] (live/play-out {} 500 0 (take 2 arrivals))]
+        (is (= [:dark :frame] (map :type (second (live/play-out bufs 5 0 [(frame 40 40)])))))
+        (is (= [{} [:dark :frame]] (update (live/play-out bufs 0 0 [(frame 40 40)]) 1 (partial mapv :type))))))))
+
+(deftest live-units-come-and-go-test
+  (let [feed (live/feed)
+        unit {:name "Bench" :kind :toy/points :services [{:id 1}]}
+        d (fn [] {:address "a" :port 1 :ns (System/nanoTime) :bytes (toy/datagram square)})
+        got (atom [])
+        types (fn [n] (rx/wait-for! #(do (swap! got into (live/take-events! feed)) (<= n (count @got))) 3000) (mapv :type @got))]
+    (try
+      ((live/hook feed 7) (d))
+      (live/start-unit! feed 7 unit)
+      (is (= [:frame] (types 1)))
+      (live/stop-unit! feed 7)
+      (is (= [:frame :dark] (types 2)) "its projector goes dark with it")
+      (let [h (live/hook feed 7)]
+        (live/start-unit! feed 7 unit)
+        (h (d))
+        (is (= [:frame :dark :frame] (types 3)) "and the same number again is a new unit"))
+      (finally (live/stop! feed)))))
 
 (deftest dark-reasons-test
   (let [s (api/darken (api/with-frame {} square 1 {}) :closed "stop record")]

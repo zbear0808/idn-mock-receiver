@@ -113,6 +113,8 @@ use more of the mock (§6).
 | `:brief` | no | A shorter status, shown in the simulator preview's line. The default is `:status` |
 | `:totals` | no | `(fn [units] "…")`: your kind's part of the window's top line when there are several units |
 | `:waiting` | no | The text on a unit's canvas before any stream arrives. The default is "Waiting for frames" |
+| `:options` | no | Your kind's own options, for the window to show as fields (below). Without it they can still be given in a spec |
+| `:set-option!` | with a `:live?` option | `(fn [unit key value])`: change a `:live?` option of a running unit. Called on the window's thread: set an atom, don't wait |
 | `:replay` | for recordings | §4. Without it, recordings keep your units' records but replay none of them |
 
 `idn-mock.unit.api/kind-problems` gives what's wrong with a kind map, and
@@ -136,6 +138,24 @@ A spec can carry any other key, such as `:serial`, for your kind to read.
 On the command line they follow the unit, as an EDN map
 (`--unit acme/thing:Bench --unit-options '{:serial 512345}'`); in a scene
 they are the `:unit`'s `:options` (§5).
+
+`:options` describes them, in the order the window shows them:
+
+```clojure
+:options [{:key :serial :label "Serial" :type :int :min 1 :default 391234 :unique? true}
+          {:key :key-table :label "Key table" :type :file :hint "A table file; the mock's own without one"}
+          {:key :timeout-ms :label "Timeout" :type :int :min 1 :unit "ms" :default 1000}]
+```
+
+| Key | What |
+|---|---|
+| `:key`, `:label`, `:type` | Needed. `:type` is `:int`, `:text`, `:bool`, `:choice` (with `:choices`, a vector of strings) or `:file` (a path) |
+| `:min`, `:max` | An `:int`'s bounds. The rig refuses a value outside them |
+| `:default` | What the unit uses when its spec has none; shown in the field |
+| `:unit`, `:hint` | "ms", and a sentence under the pointer |
+| `:unique?` | An `:int` no two units of your kind may share, such as a serial number: a unit added in the window gets the next one free |
+| `:live?` | It can change while the unit runs, through `:set-option!`. Any other option restarts the unit, and its senders have to connect again |
+
 The IDN options (`--port`, `--name`, `--services`) apply only to IDN units.
 Of the IDN options, only `--host` reaches your units.
 
@@ -272,6 +292,9 @@ turn records into the simulator's events:
  :points [[x y r g b] …] :duration-us d :once? false :channel key}
 {:type :dark :fixture [unit-name service-id] :ns when}
 ```
+
+(`:idn`'s frames have a `:timestamp` too, for its buffer. Yours needn't: a
+device with a FIFO of its own gives `:ns` as when the frame plays.)
 
 | Function | What |
 |---|---|

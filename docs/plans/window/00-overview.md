@@ -25,7 +25,7 @@ now most of it is launch options, and the simulator is a second program.
 | 5 | A kind's options | Add-on kinds describe theirs, so FB4 and FB3 units get fields for them |
 | 6 | Record, placing, video | A Record button; [placing projectors](../simulator/14-placing-projectors.md); rendering a recording from the window |
 
-Step 1 is done.
+Steps 1 and 3 are done (3 shows in Scope with step 2).
 
 ## Decisions
 
