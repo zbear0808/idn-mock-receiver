@@ -18,6 +18,7 @@
    key]."
   (:require [cljfx.api :as fx]
             [clojure.string :as str]
+            [idn-mock.buffer :as buffer]
             [idn-mock.idn :as idn]
             [idn-mock.kinds :as kinds]
             [idn-mock.render :as render]
@@ -50,6 +51,7 @@
    (->> (cond-> [(label k s)
                 (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " (or frames 0) " frames"
                      (when fragmented? "  (fragmented)"))]
+         (:buffer s) (into (buffer/lines (:buffer s)))
          depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
          (= :closed closed?) (conj (str "closed" (when-let [why (:dark-reason s)] (str ": " why))))
          (= :timed-out closed?) (conj (str "timed out: " (or (:dark-reason s) "nothing for 1 s")))
@@ -125,6 +127,26 @@
            (= :status id-or-class) (assoc :id "status")
            (= :unit-status id-or-class) (assoc :style-class ["unit-status"]))})
 
+(defn- status-row
+  "A status line, and for a unit with a buffer the control that sets
+   its size in ms (style class buffer-size; 0 for none)."
+  [label buffer-size]
+  (if buffer-size
+    {:fx/type :h-box
+     :alignment :center-left
+     :children [label
+                {:fx/type :label :text "Buffer (ms, 0 = off)"
+                 :style "-fx-text-fill: #aaaaaa; -fx-padding: 6 6 6 12;"
+                 :min-width :use-pref-size}
+                {:fx/type :spinner
+                 :style-class ["spinner" "buffer-size"]
+                 :pref-width 80
+                 :min-width :use-pref-size
+                 :value-factory {:fx/type :integer-spinner-value-factory
+                                 :min 0 :max buffer/max-ms :amount-to-step-by 5 :value @buffer-size}
+                 :on-value-changed #(reset! buffer-size (long %))}]}
+    label))
+
 (defn- canvases
   "The flow of canvases for one receiver's channels. A canvas's user data is
    the stream key, or [unit-name key] when unit-name is given."
@@ -149,10 +171,12 @@
              :fill "#121212"
              :root {:fx/type :border-pane
                     :style "-fx-background-color: #121212;"
-                    :top (status-label :status (if several?
+                    :top (status-row
+                          (status-label :status (if several?
                                                  (let [by-kind (group-by kinds/of rxs)]
                                                    #(units-status rxs by-kind))
                                                  #(units/status (first rxs))))
+                          (when-not several? (:buffer-size (first rxs))))
                     :center {:fx/type :scroll-pane
                              :fit-to-width true
                              :style "-fx-background: #121212; -fx-background-color: #121212;"
@@ -160,7 +184,7 @@
                                         {:fx/type :v-box
                                          :style "-fx-background-color: #121212;"
                                          :children (vec (mapcat (fn [rx keys]
-                                                                  [(status-label :unit-status #(units/status rx))
+                                                                  [(status-row (status-label :unit-status #(units/status rx)) (:buffer-size rx))
                                                                    (canvases rx (get-in rx [:unit :name]) keys)])
                                                                 rxs stream-keys))}
                                         (canvases (first rxs) nil (first stream-keys)))}}}}))

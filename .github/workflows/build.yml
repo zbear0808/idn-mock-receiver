@@ -92,6 +92,7 @@ jobs:
             --java-options "-Djavafx.enablePreview=true"
             --java-options "-Djavafx.suppressPreviewWarning=true"
             --java-options "--enable-native-access=ALL-UNNAMED"
+            --java-options "-XX:+UseZGC"
             --java-options "-XX:+UseCompactObjectHeaders"
             --java-options "-XX:CompileThresholdScaling=0.1"
           )

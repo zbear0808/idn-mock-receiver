@@ -658,8 +658,9 @@ To see *where* a path allocates or boxes, the mock's `:perf` alias
 :alloc} …)`) and clj-java-decompiler (`(decompile (defn …))` shows a
 `Numbers.num` or `.invoke` where you expected primitives).
 
-The mock runs with `-XX:+UseCompactObjectHeaders` and
+The mock runs with `-XX:+UseZGC -XX:+UseCompactObjectHeaders` and
 `-XX:CompileThresholdScaling=0.1` (deps.edn `:run`, and the installers):
 a point's vector, array and boxed doubles are smaller, a fifth less
-garbage for §7's kind. It stays on G1: ZGC halved the frames a second a
-unit takes ([performance.md](performance.md)).
+garbage for §7's kind. ZGC keeps its pauses under 2 ms, where G1's made
+frames up to 20 ms late, for 40 to 50% fewer frames a second at most
+([performance.md](performance.md#zgc-after-all)).

@@ -25,10 +25,11 @@
 
   ;; clj -M:<platform>:run [--port 7255] [--host 0.0.0.0] [--name Mock] [--headless]
   ;; The last two flags are the shipped ones (build.yml's jpackage), chosen by
-  ;; docs/performance.md's run: smaller points, an earlier JIT; G1, not ZGC
+  ;; docs/performance.md's run: ZGC for its short pauses,
+  ;; smaller points, an earlier JIT
   :run {:jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
                    "--enable-native-access=ALL-UNNAMED"
-                   "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
+                   "-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
         :main-opts ["-m" "idn-mock.main"]}
 
   :dev {:extra-paths ["dev"]}
@@ -101,8 +102,14 @@
   ;; (dev/latency.clj): clj -M:<platform>:latency [--seconds S] [--points N]
   :latency {:extra-paths ["dev" "test"]
             :jvm-opts ["-Djavafx.enablePreview=true" "--enable-native-access=ALL-UNNAMED"
-                       "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
+                       "-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
             :main-opts ["-m" "latency"]}
+
+  ;; How often buffers of several sizes run dry (dev/buffer_bench.clj), on one
+  ;; machine or from another: clj -M:<platform>:buffer-bench [--fps 30,60,120]
+  :buffer-bench {:extra-paths ["dev" "test"]
+                 :jvm-opts ["-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]
+                 :main-opts ["-m" "buffer-bench"]}
 
   ;; A show to record without laser-show (dev/demo_show.clj):
   ;; clj -M:demo [scene] [seconds] [host]

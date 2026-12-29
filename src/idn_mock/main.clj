@@ -4,6 +4,7 @@
   (:require [clojure.edn]
             [clojure.string :as str]
             [idn-mock.addons :as addons]
+            [idn-mock.buffer :as buffer]
             [idn-mock.hello :as hello]
             [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]
@@ -20,6 +21,9 @@
   --port N         UDP port (default 7255, where IDN-Hello servers listen)
   --name NAME      the unit's name in scan replies (default \"IDN Mock\")
   --services A,B   one laser service per name (default one, \"Laser\")
+  --buffer N       give each IDN channel a buffer of N ms (0-1000; default 0,
+                   none), and show how often it runs dry; the
+                   window can change it
   --units N        N units on consecutive ports from --port, named
                    \"<name> 1\" ... \"<name> N\", each with --services
   --unit [KIND:]NAME[@PORT][=A,B]
@@ -67,6 +71,9 @@ finds the one on 7255, and a sender reaches the others by their port.")
       "--port" (recur more (assoc opts :port (parse-long b)))
       "--name" (recur more (assoc opts :name b))
       "--services" (recur more (assoc opts :services (services b)))
+      "--buffer" (let [n (parse-long (str b))]
+                   (when-not (buffer/valid-ms? n) (fail! "--buffer takes 0 to 1000 ms, not" b))
+                   (recur more (assoc opts :buffer-ms n)))
       "--units" (let [n (parse-long (str b))]
                   (when-not (and n (<= 1 (long n)) (<= (long n) 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
@@ -106,7 +113,9 @@ finds the one on 7255, and a sender reaches the others by their port.")
                        (if-let [label (:stream-label kind)] (kinds/call-in kind label k s) (pr-str k)))
                      (count points) (double (or fps 0.0))
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
-                     (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))))
+                     (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))
+    (when-let [b (:buffer s)]
+      (println (str "    " (str/join "; " (buffer/lines b)))))))
 
 (defn -main [& args]
   (let [opts (parse-args args)
@@ -115,7 +124,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
         u (try (units/start! (cond->> (unit-specs opts)
                                rec (map-indexed (fn [i spec] (assoc spec :on-record (record/hook rec i)))))
                              ;; The app reads only :streams: a few datagrams are kept
-                             (merge {:keep 64} (select-keys opts [:host :port :name :services])))
+                             (merge {:keep 64} (select-keys opts [:host :port :name :services :buffer-ms])))
                (catch Exception e
                  (println (.getMessage e))
                  (System/exit 1)))

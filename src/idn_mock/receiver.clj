@@ -15,9 +15,11 @@
    channels go dark (Hello §7.2).
 
    Waits are bounded by deadlines (wait-for!, quiet?), never fixed sleeps."
-  (:require [idn-mock.hello :as hello]
+  (:require [idn-mock.buffer :as buffer]
+            [idn-mock.hello :as hello]
             [idn-mock.wire :as wire])
   (:import [clojure.lang APersistentVector$SubVector]
+           [idn_mock.buffer Buffer]
            [java.net DatagramPacket DatagramSocket InetAddress InetSocketAddress
             SocketException SocketTimeoutException]
            [java.util Arrays]))
@@ -53,20 +55,39 @@
   (let [now (if (pos? (long dt-ns)) (/ 1e9 (double dt-ns)) 0.0)]
     (if old (+ (* 0.9 (double old)) (* 0.1 now)) now)))
 
-(defn- close-streams [streams address port channels why]
+(defn- buffer-frame
+  "Stream state s with a frame put in its buffer of size ms (none at 0).
+   A buffer of another size starts over, its counts too."
+  [s ^long size {:keys [ns timestamp duration-us]}]
+  (if (zero? size)
+    (if (:buffer s) (dissoc s :buffer) s)
+    (let [^Buffer b (:buffer s)
+          b (if (and b (= size (buffer/size-ms b))) b (buffer/buffer size))]
+      (assoc s :buffer (buffer/frame b ns timestamp duration-us)))))
+
+(defn- dark
+  "Stream state s closed for the reason why at ns. A sender that fell silent
+   (:timed-out) let its buffer run dry; one that closed didn't."
+  [s why ns]
+  (let [b (:buffer s)]
+    (cond-> (assoc s :closed? why :points nil)
+      b (assoc :buffer (buffer/stop (if (= :timed-out why) (buffer/advance b ns) b))))))
+
+(defn- close-streams [streams address port channels why ns]
   (reduce (fn [m ch]
             (let [k [address port ch]]
               (if (contains? m k)
-                (update m k assoc :closed? why :points nil)
+                (update m k dark why ns)
                 m)))
           streams channels))
 
 (defn- stream-update
   "streams ({[address port channel] state}) after decoded message msg. A
-   closed channel shows nothing: its output stops (Hello §6.2.2, §7.2)."
-  [streams {:keys [address port channel-id frame? closed-channels timed-out? ns problems] :as msg}]
+   closed channel shows nothing: its output stops (Hello §6.2.2, §7.2).
+   buffer-size is the buffer's, in ms (idn-mock.buffer), 0 for none."
+  [streams {:keys [address port channel-id frame? closed-channels timed-out? ns problems] :as msg} buffer-size]
   (let [streams (cond-> streams
-                  timed-out? (close-streams address port closed-channels :timed-out))
+                  timed-out? (close-streams address port closed-channels :timed-out ns))
         k [address port channel-id]
         streams (if (and channel-id (:cmd msg))
                   (let [{:keys [last-ns fps] :as s} (get streams k)
@@ -80,11 +101,12 @@
                                    :duration-us (:duration-us msg)
                                    :frames (inc (long (:frames s 0)))
                                    :last-ns ns
-                                   :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns))))))]
+                                   :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns)))))
+                            frame? (buffer-frame buffer-size msg))]
                     (assoc streams k s))
                   streams)]
     (if (and (seq closed-channels) (not timed-out?))
-      (close-streams streams address port closed-channels :closed)
+      (close-streams streams address port closed-channels :closed ns)
       streams)))
 
 (defn- answer-hello!
@@ -112,7 +134,9 @@
    arrival order), :arrived (a count of them), :streams (an atom
    {[address port channel] {:points :fps :frames :closed? :problems …}}, the
    newest frame of each), :hellos (the Hello requests answered) and :acks
-   (how many acknowledgements were sent). Stop it with stop!.
+   (how many acknowledgements were sent) and :buffer-size (an atom, the
+   buffer's size in ms: reset! it to change it while running). Stop it with
+   stop!.
 
    opts:
    - :host - the address to bind (default 127.0.0.1)
@@ -122,14 +146,17 @@
    - :unit-id - 16 octets; default one made from the name and the port
    - :services - [{:id :name :default?}] in service map replies (default
      one laser service, ID 1)
+   - :buffer-ms - each channel's buffer (idn-mock.buffer), 0 to 1000
+     ms; its monitoring is the stream's :buffer (default 0, none)
    - :respond? - answer Hello requests and acknowledge (default true)
    - :on-datagram - (fn [d]) called on the receiver thread with each stream
      datagram as :received keeps it, before it is decoded; it must not
      block (idn-mock.record queues them)"
   ([] (start! {}))
-  ([{:keys [host port respond? on-datagram] keep-n :keep unit-name :name :as opts
-     :or {port 0 unit-name "IDN Mock" respond? true}}]
+  ([{:keys [host port respond? on-datagram buffer-ms] keep-n :keep unit-name :name :as opts
+     :or {port 0 unit-name "IDN Mock" respond? true buffer-ms 0}}]
    {:pre [(or (nil? keep-n) (pos-int? keep-n))
+          (buffer/valid-ms? buffer-ms)
           (or (nil? (:services opts)) (hello/valid-services? (:services opts)))
           (or (nil? (:unit-id opts)) (= 16 (alength ^bytes (:unit-id opts))))]}
    (let [address (if host (InetAddress/getByName host) (InetAddress/getLoopbackAddress))
@@ -155,15 +182,17 @@
          streams (atom {})
          hellos (atom [])
          acks (atom 0)
+         buffer-size (atom buffer-ms)
          errors (atom [])
          state (volatile! {})
          expire! (fn []
-                   (let [[st gone] (wire/expire @state (System/nanoTime))]
+                   (let [now (System/nanoTime)
+                         [st gone] (wire/expire @state now)]
                      (when (seq gone)
                        (vreset! state st)
                        (swap! streams (fn [m]
                                         (reduce-kv (fn [m [a p _ :as k] v]
-                                                     (if (some #{[a p]} gone) (assoc m k (assoc v :closed? :timed-out :points nil)) m))
+                                                     (if (some #{[a p]} gone) (assoc m k (dark v :timed-out now)) m))
                                                    m m))))))
          thread (doto (Thread.
                        (fn []
@@ -190,7 +219,7 @@
                                      (vreset! state st)
                                      (when respond?
                                        (ack! socket pkt msg bytes acks))
-                                     (swap! streams stream-update msg)))
+                                     (swap! streams stream-update msg @buffer-size)))
                                  (expire!))
                                (catch SocketTimeoutException _ (expire!))
                                (catch SocketException _)
@@ -203,7 +232,8 @@
                   (.start))]
      {:host (.getHostAddress address) :port (.getLocalPort socket) :unit unit
       :socket socket :thread thread
-      :received received :arrived arrived :streams streams :hellos hellos :acks acks :errors errors})))
+      :received received :arrived arrived :streams streams :hellos hellos :acks acks :errors errors
+      :buffer-size buffer-size})))
 
 (defn stop!
   "Close the socket and wait for the receiver thread to end."

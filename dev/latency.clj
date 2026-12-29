@@ -6,7 +6,8 @@
    frame in flight) for latency, then a blast for throughput, with the
    receiving threads' allocation.
 
-   clj -M:<platform>:latency [--seconds S] [--points N] [--units N]"
+   clj -M:<platform>:latency [--seconds S] [--points N] [--units N]
+   [--buffer MS]: --buffer gives the IDN unit a buffer to keep account of"
   (:require [idn-mock.kinds :as kinds]
             [idn-mock.packets :as p]
             [idn-mock.sim.live :as live]
@@ -60,11 +61,12 @@
              b)
       :toy/points (template toy/datagram))))
 
-(defn- run [k {:keys [seconds points]}]
+(defn- run [k {:keys [seconds points buffer]}]
   (let [file (doto (File/createTempFile "latency" ".idnrec") (.deleteOnExit))
         rec (record/recorder file)
         feed (live/feed)
         u (units/start! [(cond-> {:name "U" :host "127.0.0.1" :port 0 :keep 64
+                                  :buffer-ms (long (or buffer 0))
                                   :on-record (let [a (record/hook rec 0) b (live/hook feed 0)] (fn [d] (a d) (b d)))}
                            (not= :idn k) (assoc :kind k))])
         r (first (:units u))

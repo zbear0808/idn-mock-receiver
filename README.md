@@ -58,6 +58,29 @@ status line.
 A unit won't share a port: if another program has it, the mock says so and
 stops.
 
+### Buffer
+
+```bash
+clj -M:<platform>:run --buffer 20
+```
+
+gives each IDN channel a buffer of 20 ms, as a DAC would have, and shows on
+its canvas (and with `--headless`) how much was left when the last frame
+came, how often it has run dry, the share of the time it was dry, and the
+frames dropped because it was full. The window's Buffer control changes the
+size while a sender streams, and the counts start over;
+`--unit-options '{:buffer-ms 50}'` sets one unit's.
+
+The first frame waits that long, then the frames play one after another, so
+a frame may come up to 20 ms late, at any frame rate. When nothing is left
+to play it has run dry, and the next frame waits 20 ms again. This is
+monitoring only (`idn-mock.buffer`): the window, the recording and the
+simulator still get each frame as it arrives, and acknowledgements don't
+report it.
+
+`clj -M:<platform>:buffer-bench` measures the size a machine or a network
+needs (`dev/buffer_bench.clj`).
+
 ### Recording
 
 ```bash
@@ -167,6 +190,7 @@ failing test is no reason to move the pin, and a deliberate move carries an
 | `idn-mock.wire` | IDN-RT and IDN-Stream decoding, connections and channels, the rules, `points` → `[x y r g b]` | grew from `test/laser_show/idn/fake_dac.clj` |
 | `idn-mock.hello` | Ping, client group, scan, service map and acknowledgement replies | new: the app has only the client side |
 | `idn-mock.receiver` | The UDP socket, the replies, the link timeout, the newest frame per `[address port channel]` | `fake_dac.clj` (receiver, waits), extended |
+| `idn-mock.buffer` | A channel's buffer, in ms: how much is in it, how often it runs dry | new |
 | `idn-mock.units` | Several units as one rig, on consecutive ports | new |
 | `idn-mock.unit.api`, `idn-mock.kinds`, `idn-mock.idn` | Unit kinds: the contract add-ons write to, the registry, the built-in `:idn` | new |
 | `idn-mock.addons` | Add-on jars: the add-ons folder, `--addon`, the classpath ([docs/ADDONS.md](docs/ADDONS.md)) | new |

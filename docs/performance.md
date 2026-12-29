@@ -189,14 +189,48 @@ ZGC cost the mock half its throughput, more on the add-on kind: its load
 barriers on a path that only allocates and reads small objects, and its
 concurrent threads beside the sender's. Its p99.9 is no better than G1's
 here, and the mock usually shares a machine with the sender. So the mock
-ships G1 with the other two flags (deps.edn `:run`, `:sim`, `:latency`,
-build.yml's installers); the scorecard counts with compact headers.
+shipped G1 with the other two flags (deps.edn `:run`, `:sim`, `:latency`,
+build.yml's installers), until the next section; the scorecard counts
+with compact headers.
 
 | Scorecard | Before | After |
 |---|---|---|
 | `idn-decode` | 45,474 B | 40,065 B |
 | `idn-receive`, `idn-ack`, `idn-replay` | 47–48 KB | 41–43 KB |
 | `toy-receive`, `toy-replay` | 42.9, 42.2 KB | 33.1, 32.4 KB |
+
+## ZGC after all
+
+The runs above were too short to catch what a G1 pause does to a show: a
+frame that comes during one is late by what is left of it. `clj
+-M:linux:buffer-bench --seconds 900` on an i7-7700HQ (Linux, JDK 25, 500
+points, sender and receiver in one JVM, each frame rate for 15 minutes, no
+frame lost), one run each, with the other two flags on both:
+
+| | G1 | ZGC |
+|---|---|---|
+| Latest frame at 30 / 60 / 120 fps | 20.2 / 9.1 / 9.1 ms | 3.7 / 5.5 / 6.0 ms |
+| 99.9% of frames within | 1.0 / 1.1 / 1.1 ms | 1.0 / 0.8 / 0.9 ms |
+| Longest pause | 22.9 ms | 1.8 ms |
+| Times a 5 ms buffer ran dry in 45 minutes | 3 | 1 |
+
+The 15 worst G1 spikes looked up in its log were each within 0.06 s of a
+pause, and about as long. On the M1, 5 minutes each at 60 and 120 fps, it
+was mixed: the latest frame 32.3 and 21.7 ms with G1, 17.3 and 23.1 with
+ZGC, whose longest pause there was 0.08 ms. What is left is the sender's
+sleep waking late, which no collector changes.
+
+It costs throughput and memory. `:latency --buffer 20` on the M1, twice
+each: 16.0 and 17.4k frames a second with G1, 9.4 and 10.0k with ZGC; the
+slowest of 5,000 frames 12 to 13 ms with G1, 0.6 to 1.3 with ZGC. On the i7: 10.7 and 10.4k frames a second
+with G1, 6.3 and 5.3k with ZGC; the slowest frame 26 to 28 ms with G1, 3.6
+and 14.9 with ZGC, but the p99 0.2 to 0.3 ms with G1 and 1.1 to 1.2 with ZGC,
+when frames come back to back. Two units
+receiving the demo show for a minute held 305 MB with G1 and 991 with ZGC.
+A channel at 120 fps is 1 to 2% of what a unit takes with ZGC, so pauses
+matter more than the most it can take. `:run`, `:latency`, `:buffer-bench`
+and the installers use ZGC. `:sim` stays on G1: the renderer wasn't
+measured. `java -jar` takes the JVM's defaults; add the flags to it.
 
 ## Left alone
 
