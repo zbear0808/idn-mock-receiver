@@ -96,10 +96,10 @@
               (is (every? #(< (abs %) 1.5) (map - (marker s (projector s 0)) [(+ x 60) (- y 30)])) "it's under the mouse")
               (testing "the right button aims it"
                 (drag! MouseButton/SECONDARY (marker s (projector s 0)) [40 0])
-                (is (= 10.0 (double (get-in (projector s 0) [:rotation :pan])))))
+                (is (= (+ 10.0 (get-in p [:rotation :pan])) (double (get-in (projector s 0) [:rotation :pan])))))
               (testing "each is one undo"
                 (session/undo! s)
-                (is (= 0.0 (double (get-in (projector s 0) [:rotation :pan]))))
+                (is (= (get-in p [:rotation :pan]) (get-in (projector s 0) [:rotation :pan])))
                 (session/undo! s)
                 (is (= (:position p) (:position (projector s 0)))))))
           (testing "a drag beside them turns the camera"

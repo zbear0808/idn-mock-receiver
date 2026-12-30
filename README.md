@@ -34,6 +34,10 @@ packaged app takes the same options.
 
 ### The window
 
+The first time, it has eight IDN lasers, "Laser 1" to "Laser 8" on ports 7255
+to 7262, in a row that is the same left and right. A broadcast scan finds
+Laser 1 only (below); add the others in the sender by address and port.
+
 - **DACs, on the left.** `+` adds one, of any kind that's loaded, on the next
   free port. Click one for its settings. Cmd/Ctrl-D duplicates it, Delete
   removes it. The dot is grey while it waits, green while it receives, amber
@@ -42,7 +46,8 @@ packaged app takes the same options.
 - **Settings, on the right.** The buffer changes at once. A name, a port or
   outputs apply with Enter, and restart that DAC only. Projector places it in
   the 3D view; Details has the counts, formats and rule breaks.
-- **3D or Scope.** Every output has a projector in 3D, in a row to begin with.
+- **3D or Scope.** Every output has a projector in 3D, in a row turned in
+  towards the middle to begin with.
   Drag one to move it, with Alt along the floor, with the right button to aim
   it; Cmd/Ctrl-Z undoes. Drag anywhere else to orbit, with Shift to pan, and
   scroll to zoom. It draws as many frames as the GPU can, up to 60 a

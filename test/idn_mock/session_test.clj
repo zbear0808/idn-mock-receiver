@@ -57,7 +57,14 @@
   (let [file (temp ".edn")
         saved (fn [pred] (rx/wait-for! #(when (.exists file) (pred (session/read-setup file))) 3000))]
     (with-session [s (session/restore! file local)]
-      (is (= 1 (count (entries s))) "one IDN unit to begin with")
+      (testing "eight IDN lasers to begin with, the right half the left's mirror image"
+        (is (= (map #(str "Laser " %) (range 1 9)) (names s)))
+        (is (every? #(= :idn (:kind (:unit %))) (entries s)))
+        (is (= [-7.0 -5.0 -3.0 -1.0 1.0 3.0 5.0 7.0] (map #(first (:position %)) (projectors s))))
+        (let [pans (map #(get-in % [:rotation :pan]) (projectors s))]
+          (is (= [14.0 10.0 6.0 2.0] (take 4 pans)) "turned in")
+          (is (= pans (map - (reverse pans))))))
+      (doseq [{:keys [id]} (rest (entries s))] (session/remove! s id))
       (session/change! s (:id (first (entries s))) {:name "Left" :buffer-ms 20
                                                     :services [{:id 1 :name "Beam" :default? true} {:id 2 :name "Graphics"}]})
       (session/place! s (session/fixture (second (projectors s))) #(assoc % :position [1.5 2 3]))
@@ -80,7 +87,7 @@
     (testing "one that can't be read is put aside"
       (spit file "{:projectors [")
       (with-session [s (session/restore! file local)]
-        (is (= 1 (count (entries s))))
+        (is (= 8 (count (entries s))))
         (is (:error? @(:*notice s))))
       (is (= "{:projectors [" (slurp (str file ".bad"))))
       (io/delete-file (str file ".bad")))

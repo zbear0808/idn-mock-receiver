@@ -65,15 +65,20 @@
       (seq own) (assoc :options own))))
 
 (defn- placed
-  "ps with those that are :auto placed in a row along the front."
+  "ps with those that are :auto placed in a row along the front, the same to
+   the left and the right of the middle, and turned in towards it by 2
+   degrees a metre. Eight are 2 m apart; the scene's camera sees them all."
   [ps]
   (let [n (count (filter #(contains? (:auto %) :place) ps))
-        gap (min 4.0 (/ 24.0 (max 1 (dec n))))]
+        gaps (max 1 (dec n))
+        gap (min 4.0 (/ (min 24.0 (max 14.0 (* 2.0 gaps))) gaps))]
     (loop [[p & more] ps i 0 out []]
       (cond
         (nil? p) out
         (contains? (:auto p) :place)
-        (recur more (inc i) (conj out (assoc p :position [(* gap (- i (/ (dec n) 2.0))) 3.0 0.0])))
+        (let [x (* gap (- i (/ (dec n) 2.0)))]
+          (recur more (inc i) (conj out (assoc p :position [x 3.0 0.0]
+                                               :rotation {:pan (- 0.0 (* 2.0 x)) :tilt 10 :roll 0}))))
         :else (recur more i (conj out p))))))
 
 (defn- named
@@ -99,7 +104,7 @@
                     {service :id :as s} (outputs opts)]
                 [(assoc (or (get by-id [id service])
                             (get by-name [(:name opts) service])
-                            (assoc scene/projector-defaults :auto #{:name :place} :rotation {:pan 0 :tilt 10 :roll 0}))
+                            (assoc scene/projector-defaults :auto #{:name :place}))
                         ::unit id :unit (unit-ref e service))
                  (if (next (outputs opts)) (str (:name opts) " " (:name s)) (:name opts))])]
     (named (placed (mapv first found)) (map second found))))
@@ -187,9 +192,13 @@
   [us]
   (assoc (of-rig (rig/of-units us) nil nil) :no-3d "These units were started without a tap for the 3D view"))
 
+(def first-specs
+  "The units there are before anyone has set any up: eight IDN DACs, a
+   laser each."
+  (vec (for [i (range 1 9)] {:name (str "Laser " i)})))
+
 (defn restore!
-  "The session kept in file, or one with a single IDN unit when there is
-   none, saved there as it changes. A file that can't be read is
+  "The session kept in file, or one of first-specs when there is none, saved there as it changes. A file that can't be read is
    put aside, as FILE.bad."
   [file defaults]
   (let [^File file (io/file file)
@@ -199,7 +208,7 @@
                                  (let [bad (io/file (str file ".bad"))]
                                    (io/copy file bad)
                                    [nil (str "The setup couldn't be read, and is kept as " bad ": " (.getMessage e))]))))
-        s (of-rig (rig/restore! (if setup (:specs setup) [{}]) defaults) (:scene setup) file)]
+        s (of-rig (rig/restore! (if setup (:specs setup) first-specs) defaults) (:scene setup) file)]
     (when problem (reset! (:*notice s) {:error? true :text problem}))
     s))
 

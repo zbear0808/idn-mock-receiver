@@ -45,7 +45,8 @@ All six are done; what was done otherwise is under Status.
   kept as one, `~/IdnMock/rig.edn`. Launch options override it for that run
   and leave the file alone.
 - **Projectors come by themselves.** A unit added in the window gets one
-  for each output, in a row along the front, so 3D needs no scene file.
+  for each output, in a row along the front, so 3D needs no scene file. The
+  first run has eight IDN units.
 
 ## The window (step 2)
 

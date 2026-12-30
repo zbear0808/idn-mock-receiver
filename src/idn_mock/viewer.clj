@@ -28,6 +28,7 @@
   (:import [java.io File]
            [java.util.concurrent Executors ExecutorService ThreadFactory TimeUnit]
            [javafx.animation AnimationTimer]
+           [javafx.application Platform]
            [javafx.beans.value ChangeListener]
            [javafx.event ActionEvent]
            [javafx.scene Node]
@@ -640,7 +641,8 @@
   "Open or close the 3D view to match what the window shows: it holds the GPU,
    and decodes every unit's frames a second time, only while it's seen."
   [{:keys [session *ui ^ExecutorService gpu]}]
-  (.execute gpu
+  (when-not (.isShutdown gpu)
+   (.execute gpu
             (fn []
               (let [{:keys [view rendering showing view-3d no-3d]} @*ui
                     wanted? (and showing (= :3d view) (not rendering) (not no-3d))
@@ -666,7 +668,7 @@
                                     (or (.getMessage root) (str root))))]
                         (binding [*out* *err*] (println "3D isn't available:" why))
                         (swap! *ui assoc :view :scope :no-3d why)
-                        (reset! (:*notice session) {:text (str "3D isn't available: " why)})))))))))
+                        (reset! (:*notice session) {:text (str "3D isn't available: " why)}))))))))))
 
 ;; Opening
 
@@ -746,7 +748,9 @@
                                                 (identical? (:view-3d old) (:view-3d new)))
                                    (show-selection! new))))
     (fx/mount-renderer *ui renderer)
-    (sync-3d! {:session session :*ui *ui :gpu gpu})
+    ;; Once the window is drawn: cljfx requires each control's namespace as it
+    ;; first draws one, and would wait for the 3D view's to load
+    (Platform/runLater #(sync-3d! {:session session :*ui *ui :gpu gpu}))
     (fn []
       (swap! *ui assoc :showing false)
       (sync-3d! {:session session :*ui *ui :gpu gpu})
