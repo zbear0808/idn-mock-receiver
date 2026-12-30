@@ -6,8 +6,8 @@
    frame in flight) for latency, then a blast for throughput, with the
    receiving threads' allocation.
 
-   clj -M:<platform>:latency [--seconds S] [--points N] [--units N]
-   [--buffer MS]: --buffer gives the IDN unit a buffer to keep account of"
+   clj -M:<platform>:latency [--seconds S] [--points N] [--buffer MS]
+   --buffer gives the IDN unit a buffer to keep account of"
   (:require [idn-mock.kinds :as kinds]
             [idn-mock.packets :as p]
             [idn-mock.sim.live :as live]
@@ -52,12 +52,8 @@
                                    ((swap! templates assoc [k n] (build pts)) [k n]))))]
     (case k
       :idn (let [^bytes t (template #(p/frame-packet 1 0 0 %))
-                 b (aclone t)
-                 sq (bit-and (long i) 0xFFFF)
-                 ts (bit-and (* (long i) 1000) 0xFFFFFFFF)]
-             (aset b 2 (unchecked-byte (bit-shift-right sq 8)))
-             (aset b 3 (unchecked-byte sq))
-             (dotimes [j 4] (aset b (+ 8 j) (unchecked-byte (bit-shift-right ts (* 8 (- 3 j))))))
+                 b (aclone t)]
+             (p/stamp! b i (* (long i) 1000))
              b)
       :toy/points (template toy/datagram))))
 
