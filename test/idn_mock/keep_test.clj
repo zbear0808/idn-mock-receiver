@@ -32,14 +32,12 @@
         (dac/stop! fake)))))
 
 (deftest keeps-every-datagram-by-default-test
-  (let [fake (dac/start!)]
-    (try
+  (with-fake {}
+    (fn [fake]
       (send-datagrams! fake 0 5)
       (is (dac/wait-for! #(= 5 (count @(:received fake))) 3000))
       (is (= [0 1 2 3 4] (kept fake)))
-      (is (= 5 @(:arrived fake)))
-      (finally
-        (dac/stop! fake)))))
+      (is (= 5 @(:arrived fake))))))
 
 (deftest keep-holds-only-the-last-n-test
   (with-fake {:keep 3}
