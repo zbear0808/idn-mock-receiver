@@ -64,9 +64,10 @@
 
 (defn -main [& [scene-file seconds host]]
   (let [s (scene/read-scene (or scene-file "docs/scenes/example.edn"))
-        ports (mapv :port (units/plan (scene/unit-specs s) {:port 7255}))
+        specs (scene/unit-specs s)
+        ports (mapv :port (units/plan specs {:port 7255}))
         addr (InetAddress/getByName (or host "127.0.0.1"))
-        units-by-name (zipmap (map :name (scene/unit-specs s)) ports)
+        units-by-name (zipmap (map :name specs) ports)
         targets (mapv (fn [pr] [(units-by-name (get-in pr [:unit :name])) (get-in pr [:unit :service])]) (:projectors s))
         sockets (into {} (for [port (distinct (map first targets))] [port (DatagramSocket.)]))
         seqs (atom {})
@@ -77,10 +78,9 @@
       (let [t (/ k (double fps))]
         (doseq [[i [port svc]] (map-indexed vector targets)]
           (let [sq (get (swap! seqs update port (fnil inc 0)) port)
-                pts (mapv (fn [[x y r g b]] [x y r g b]) (pattern t i))
                 ^bytes b (p/packet 0x40 sq (p/message {:channel (dec svc) :ts (long (* t 1e6)) :duration (quot 1000000 fps)
                                                        :config {:service svc}
-                                                       :data (p/frame-samples (map p/raw pts))}))]
+                                                       :data (p/frame-samples (map p/raw (pattern t i)))}))]
             (.send ^DatagramSocket (sockets port) (DatagramPacket. b (alength b) addr (int port))))))
       ;; Paced by the clock: frame k goes out at k/fps
       (let [due (+ start (long (/ (* 1e9 (inc k)) fps)))
