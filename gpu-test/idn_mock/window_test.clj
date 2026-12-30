@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [idn-mock.fx :as ui]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.session :as session]
@@ -23,13 +24,13 @@
   "Stream a circle to each unit of session s, 60 frames a second, until the
    returned function is called."
   [s]
-  (let [sock (ui/sender)
+  (let [sock (net/sender)
         running (atom true)
         circle (into [[0.5 0 0 0 0]] (for [j (range 101)] (let [t (* 2 Math/PI (/ j 100.0))] [(* 0.5 (Math/cos t)) (* 0.5 (Math/sin t)) 1 1 1])))
         f (future (loop [i 1]
                     (when @running
                       (doseq [{:keys [unit]} @(:entries (:rig s)) :when unit]
-                        (ui/send! sock unit (p/frame-packet i 0 (* i 16667) circle)))
+                        (net/send! sock unit (p/frame-packet i 0 (* i 16667) circle)))
                       (Thread/sleep 16)
                       (recur (inc i)))))]
     (fn [] (reset! running false) @f (.close sock))))

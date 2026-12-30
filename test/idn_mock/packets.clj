@@ -92,6 +92,11 @@
   (packet 0x40 sq (message {:channel channel :ts ts :config {}
                             :data (frame-samples (map raw points))})))
 
+(defn dot
+  "A frame's points: a jump to x on the middle line, then white there."
+  [x]
+  [[x 0.0 0.0 0.0 0.0] [x 0.0 1.0 1.0 1.0]])
+
 (defn stamp!
   "Write sequence number sq (16 bits) and timestamp ts (32, in us) into the
    packet b, octets 2-3 and 8-11, so one frame-packet can be sent over and

@@ -177,7 +177,7 @@
   [s start-ns from to]
   (vec (for [k (range from to)
              [i p] (map-indexed vector (:projectors s))]
-         {:type :frame :fixture [(get-in p [:unit :name]) (get-in p [:unit :service])]
+         {:type :frame :fixture (scene/fixture p)
           :ns (+ (long start-ns) (long (/ (* 1e9 k) scan-fps)))
           :points (projector-points i k) :duration-us (quot 1000000 scan-fps) :once? false})))
 
@@ -280,7 +280,7 @@
         ^doubles pm (optics/projection camera)
         [w h] (:resolution camera)
         w (double w) h (double h)
-        pa (/ (* 2.0 (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))) h)
+        pa (/ (* 2.0 (optics/tan-half-fov camera)) h)
         ;; The room to clip space [x y w]
         clip (fn [[x y z]]
                (let [x (double x) y (double y) z (double z)

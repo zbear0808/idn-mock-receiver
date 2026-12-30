@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [idn-mock.fx :as ui]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.sim.main :as sim]
@@ -41,12 +42,12 @@
   "Stream a still white point to unit, 60 frames a second, until the
    returned function is called."
   [unit]
-  (let [s (ui/sender)
+  (let [s (net/sender)
         running (atom true)
         f (future
             (loop [i 1]
               (when @running
-                (ui/send! s unit (p/frame-packet i 0 (* i 16667) [[0.0 0.0 0.0 0.0 0.0] [0.0 0.0 1.0 1.0 1.0]]))
+                (net/send! s unit (p/frame-packet i 0 (* i 16667) [[0.0 0.0 0.0 0.0 0.0] [0.0 0.0 1.0 1.0 1.0]]))
                 ;; Pacing a sender, not waiting on the receiver
                 (Thread/sleep 16)
                 (recur (inc i)))))]

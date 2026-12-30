@@ -3,12 +3,13 @@
    alias sets -Dglass.platform=headless -Dprism.order=sw): no window on
    screen, no display needed. Not a test namespace."
   (:require [clojure.java.io :as io]
+            [idn-mock.net :as net]
+            [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.session :as session]
             [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
-  (:import [java.net DatagramPacket DatagramSocket InetAddress]
-           [javafx.animation AnimationTimer]
+  (:import [javafx.animation AnimationTimer]
            [javafx.application Platform]
            [javafx.embed.swing SwingFXUtils]
            [javafx.event ActionEvent]
@@ -163,15 +164,10 @@
     (ImageIO/write (SwingFXUtils/fromFXImage img nil) "png" file)
     file))
 
-(defn sender
-  "A UDP socket on loopback, as a sender's."
-  ^DatagramSocket []
-  (doto (DatagramSocket. 0 (InetAddress/getLoopbackAddress)) (.setSoTimeout 1000)))
-
-(defn send!
-  "Send bytes from socket s to receiver r."
-  [^DatagramSocket s r ^bytes b]
-  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port r)))))
+(defn frame!
+  "Send frame sq, a dot, from socket s to the unit of the rig's entry e."
+  [s e sq]
+  (net/send! s (:unit e) (p/frame-packet sq 0 (* 1000 (long sq)) [[0 0 0 0 0] [0.5 0.5 1 0 0]])))
 
 (defn call-with-window
   "(f) with the viewer open on shown, a receiver, units or a session; then

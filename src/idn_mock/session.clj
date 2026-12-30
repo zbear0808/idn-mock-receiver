@@ -99,7 +99,7 @@
    and new ones for outputs without."
   [projectors entries]
   (let [by-id (into {} (comp (filter ::unit) (map (juxt fixture identity))) projectors)
-        by-name (into {} (comp (remove ::unit) (map (juxt (juxt #(get-in % [:unit :name]) #(get-in % [:unit :service])) identity))) projectors)
+        by-name (into {} (comp (remove ::unit) (map (juxt scene/fixture identity))) projectors)
         found (for [{:keys [id opts] :as e} entries
                     {service :id :as s} (outputs opts)]
                 [(assoc (or (get by-id [id service])

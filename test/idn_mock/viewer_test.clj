@@ -4,6 +4,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [idn-mock.fx :as ui]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.session :as session]
@@ -38,10 +39,10 @@
 
 (deftest a-frame-is-drawn-test
   (ui/with-viewer [r {}]
-    (let [s (ui/sender)
+    (let [s (net/sender)
           k ["127.0.0.1" (.getLocalPort s) 0]]
       (try
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
         (let [canvas (channel-canvas k)]
           (is canvas "the channel's canvas replaces the placeholder")
           (is (not (contains? (ui/canvases) nil)))
@@ -53,34 +54,34 @@
 
 (deftest a-canvas-per-channel-test
   (ui/with-viewer [r {}]
-    (let [s (ui/sender)
+    (let [s (net/sender)
           port (.getLocalPort s)]
       (try
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
-        (ui/send! s r (p/frame-packet 2 3 10 red-square))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (p/frame-packet 2 3 10 red-square))
         (is (rx/wait-for! #(= #{["127.0.0.1" port 0] ["127.0.0.1" port 3]} (set (keys (ui/canvases)))) 3000)
             "both appear, though they arrived within a moment of each other")
         (finally (.close s))))))
 
 (deftest a-closed-channel-goes-dark-test
   (ui/with-viewer [r {}]
-    (let [s (ui/sender)
+    (let [s (net/sender)
           k ["127.0.0.1" (.getLocalPort s) 0]]
       (try
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
         (let [canvas (channel-canvas k)]
           (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000))
-          (ui/send! s r (p/packet 0x44 2))
+          (net/send! s r (p/packet 0x44 2))
           (is (rx/wait-for! #(black? (bottom-edge canvas)) 3000)
               "Hello §6.2.2: the close stops its output"))
         (finally (.close s))))))
 
 (deftest a-silent-sender-goes-dark-test
   (ui/with-viewer [r {}]
-    (let [s (ui/sender)
+    (let [s (net/sender)
           k ["127.0.0.1" (.getLocalPort s) 0]]
       (try
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
         (let [canvas (channel-canvas k)]
           (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000))
           (is (rx/wait-for! #(black? (bottom-edge canvas)) 3000)
@@ -89,12 +90,12 @@
 
 (deftest the-details-count-test
   (ui/with-viewer [r {:name "Bench"}]
-    (let [s (ui/sender)]
+    (let [s (net/sender)]
       (try
         (ui/select! "Bench")
         (ui/press! "details-toggle")
-        (ui/send! s r (byte-array [0x10 0 0 1]))
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (byte-array [0x10 0 0 1]))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
         (is (rx/wait-for! #(some-> (ui/text "details") (str/replace #"\s+" " ") (str/includes? "1 Hello requests answered 1 stream datagrams")) 3000)
             (ui/text "details"))
         (finally (.close s))))))
@@ -102,19 +103,19 @@
 (deftest several-units-test
   (ui/with-units-viewer [u [{:name "Left"} {:name "Right"}]]
     (let [[l r] (:units u)
-          s (ui/sender)
+          s (net/sender)
           k ["127.0.0.1" (.getLocalPort s) 0]]
       (try
         (testing "each is in the list, with a placeholder"
           (is (rx/wait-for! #(= #{["Left" nil] ["Right" nil]} (set (keys (ui/canvases)))) 3000))
           (is (= ["Left" "Right"] (ui/unit-rows))))
-        (ui/send! s r (p/frame-packet 1 0 0 red-square))
+        (net/send! s r (p/frame-packet 1 0 0 red-square))
         (testing "a frame sent to one unit is drawn as its own, and only there"
           (let [canvas (rx/wait-for! #(get (ui/canvases) ["Right" k]) 3000)]
             (is canvas)
             (is (rx/wait-for! #(red? (bottom-edge canvas)) 3000)))
           (is (contains? (ui/canvases) ["Left" nil]) "the other unit still waits"))
-        (ui/send! s l (p/frame-packet 1 0 0 red-square))
+        (net/send! s l (p/frame-packet 1 0 0 red-square))
         (testing "then one to the other unit gets a canvas of its own"
           (is (rx/wait-for! #(= #{["Left" k] ["Right" k]} (set (keys (ui/canvases)))) 3000)))
         (finally (.close s))))))
@@ -167,7 +168,7 @@
       (is (rx/wait-for! #(nil? (ui/control "settings")) 3000) "its settings go with it"))))
 
 (deftest a-unit-that-didnt-start-test
-  (let [held (ui/sender)]
+  (let [held (net/sender)]
     (ui/with-window [s (session/start! [{:name "Left" :port (.getLocalPort held)}] local)]
       (ui/select! "Left")
       (is (rx/wait-for! #(seq (ui/text "error")) 3000) "its settings say why")
@@ -178,9 +179,9 @@
 
 (deftest a-restarted-unit-is-followed-test
   (ui/with-window [s (session/start! [{:name "Left"}] local)]
-    (let [sock (ui/sender)
+    (let [sock (net/sender)
           k ["127.0.0.1" (.getLocalPort sock) 0]
-          send! #(ui/send! sock (:unit (first @(:entries (:rig s)))) (p/frame-packet 1 0 0 red-square))]
+          send! #(net/send! sock (:unit (first @(:entries (:rig s)))) (p/frame-packet 1 0 0 red-square))]
       (try
         (send!)
         (is (channel-canvas k))
@@ -203,9 +204,9 @@
 
 (deftest a-small-buffer-freezes-the-picture-test
   (ui/with-viewer [r {:buffer-ms 400}]
-    (let [s (ui/sender)
+    (let [s (net/sender)
           blue-square (mapv (fn [[x y r _ _]] [x y 0.0 0.0 r]) red-square)
-          frame (fn [sq ts pts] (ui/send! s r (p/frame-packet sq 0 ts pts)))]
+          frame (fn [sq ts pts] (net/send! s r (p/frame-packet sq 0 ts pts)))]
       (try
         (frame 1 0 red-square)
         (let [canvas (channel-canvas ["127.0.0.1" (.getLocalPort s) 0])]

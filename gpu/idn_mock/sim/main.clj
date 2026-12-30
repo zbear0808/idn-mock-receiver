@@ -123,7 +123,7 @@ clj -M:<platform>:sim render [options]
   [opts]
   (let [{:keys [scene recording out from to fps resolution ffmpeg progress? on-frame] :as opts}
         (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
-        s (film/with-camera (if (map? scene) scene (film/read-scene scene)) {:fps fps :resolution resolution})
+        s (film/with-camera (if (map? scene) scene (scene/read-scene scene)) {:fps fps :resolution resolution})
         [f length-s] (film/of-recording s recording)
         cam (:camera s)
         [width height] (:resolution cam)

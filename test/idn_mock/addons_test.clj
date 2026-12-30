@@ -7,11 +7,11 @@
             [clojure.test :refer [deftest is testing]]
             [idn-mock.addons :as addons]
             [idn-mock.kinds :as kinds]
+            [idn-mock.net :as net]
             [idn-mock.toy-kind :as toy]
             [idn-mock.unit.api :as api]
             [idn-mock.units :as units])
   (:import [java.io File]
-           [java.net DatagramPacket DatagramSocket InetAddress]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.util.zip ZipEntry ZipOutputStream]))
@@ -87,9 +87,8 @@
           (let [u (units/start! [{:name "Bench" :kind :acme/folder-toy}])
                 r (first (:units u))]
             (try
-              (with-open [s (DatagramSocket. 0 (InetAddress/getLoopbackAddress))]
-                (let [^bytes b (toy/datagram [[0.25 0.0 1.0 1.0 1.0]])]
-                  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port r))))))
+              (with-open [s (net/sender)]
+                (net/send! s r (toy/datagram [[0.25 0.0 1.0 1.0 1.0]])))
               (is (api/wait-for! #(= 0.25 (some-> @(:streams r) first val :points ffirst)) 3000))
               (finally (units/stop! u)))))
         (testing "a kind id another add-on has: the add-on fails"

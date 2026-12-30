@@ -175,5 +175,3 @@
   "scene with camera settings overridden (nil ones left as they are)."
   [scene overrides]
   (update scene :camera merge (into {} (remove (comp nil? val)) overrides)))
-
-(defn read-scene [path] (scene/read-scene path))

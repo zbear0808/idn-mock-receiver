@@ -520,12 +520,12 @@
 (defn- camera-axes
   "The camera's forward, right and up, and the tangents of half its field
    across and up: the rays beams.wgsl's fragments make."
-  [{:keys [position look-at fov-deg resolution]}]
+  [{:keys [position look-at resolution] :as camera}]
   (let [[w h] resolution
         f (unit (v3- look-at position))
         [fx _ fz] f
         right (unit [(- (double fz)) 0.0 fx])
-        t (Math/tan (/ (Math/toRadians (double fov-deg)) 2.0))]
+        t (optics/tan-half-fov camera)]
     {:f f :right right :up (cross3 right f) :tx (* t (/ (double w) (double h))) :ty t}))
 
 (defn- frame-uniform

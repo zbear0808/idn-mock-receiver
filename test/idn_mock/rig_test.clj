@@ -3,7 +3,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [idn-mock.fx :as ui]
             [idn-mock.kinds :as kinds]
-            [idn-mock.packets :as p]
+            [idn-mock.net :as net]
             [idn-mock.receiver :as rx]
             [idn-mock.rig :as rig]
             [idn-mock.toy-kind :as toy])
@@ -37,9 +37,6 @@
 
 (defn- ports [r] (mapv #(get-in % [:unit :port]) @(:entries r)))
 (defn- names [r] (mapv #(get-in % [:opts :name]) @(:entries r)))
-
-(defn- frame! [s e sq]
-  (ui/send! s (:unit e) (p/frame-packet sq 0 (* 1000 (long sq)) [[0 0 0 0 0] [0.5 0.5 1 0 0]])))
 
 (defn- frames [e] (some-> @(:streams (:unit e)) first val :frames))
 
@@ -100,10 +97,10 @@
 (deftest changing-test
   (with-rig [r (start! [{:name "Left"} {:name "Right"}] {})]
     (let [[l rt] @(:entries r)
-          s (ui/sender)]
+          s (net/sender)]
       (try
-        (frame! s l 1)
-        (frame! s rt 1)
+        (ui/frame! s l 1)
+        (ui/frame! s rt 1)
         (is (rx/wait-for! #(= [1 1] (map frames [l rt])) 3000))
         (testing "the buffer changes without a restart"
           (let [e (rig/change! r (:id l) {:buffer-ms 40})]
@@ -117,7 +114,7 @@
             (is (= "Centre" (get-in e [:unit :unit :name])))
             (is (= 40 @(:buffer-size (:unit e))))
             (is (= {} @(:streams (:unit e))))
-            (frame! s rt 2)
+            (ui/frame! s rt 2)
             (is (rx/wait-for! #(= 2 (frames rt)) 3000) "the other kept its connection")))
         (testing "what can't be is refused, and the unit left running"
           (is (thrown? clojure.lang.ExceptionInfo (rig/change! r (:id l) {:name "Right"})))
@@ -161,24 +158,24 @@
   (with-rig [r (start! [{:name "Left"}] {})]
     (let [got (atom {})
           make (fn [k] (fn [{:keys [id]}] (fn [d] (swap! got update [k id] (fnil conj []) (:tag d)))))
-          s (ui/sender)
+          s (net/sender)
           l (first @(:entries r))
           n (fn [k e] (count (get @got [k (:id e)])))]
       (try
         (rig/tap! r :a (make :a))
         (rig/tap! r :b (make :b))
-        (frame! s l 1)
+        (ui/frame! s l 1)
         (is (rx/wait-for! #(= [1 1] [(n :a l) (n :b l)]) 3000) "a running unit's, to both")
         (let [e (rig/add! r {:name "Right"})]
-          (frame! s e 1)
+          (ui/frame! s e 1)
           (is (rx/wait-for! #(= 1 (n :a e)) 3000) "a unit added later too")
           (rig/untap! r :a)
-          (frame! s e 2)
+          (ui/frame! s e 2)
           (is (rx/wait-for! #(= 2 (n :b e)) 3000))
           (is (= 1 (n :a e)) "no more once it's taken off"))
         (testing "a restarted unit's still goes to it"
           (let [e (rig/change! r (:id l) {:name "Centre"})]
-            (frame! s e 1)
+            (ui/frame! s e 1)
             (is (rx/wait-for! #(= 2 (n :b l)) 3000))))
         (finally (.close s))))))
 
