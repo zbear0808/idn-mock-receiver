@@ -3,12 +3,13 @@
    alias sets -Dglass.platform=headless -Dprism.order=sw): no window on
    screen, no display needed. Not a test namespace."
   (:require [clojure.java.io :as io]
+            [idn-mock.net :as net]
+            [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.session :as session]
             [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
-  (:import [java.net DatagramPacket DatagramSocket InetAddress]
-           [javafx.animation AnimationTimer]
+  (:import [javafx.animation AnimationTimer]
            [javafx.application Platform]
            [javafx.embed.swing SwingFXUtils]
            [javafx.event ActionEvent]
@@ -62,15 +63,20 @@
   ^javafx.scene.Parent []
   (some-> (showing-stage) .getScene .getRoot))
 
+(defn- lookup
+  "On the FX thread: the node with id in the window, or nil."
+  ^Node [id]
+  (some-> (scene-root) (.lookup (str "#" id))))
+
 (defn control
   "The control or node with id in the window, or nil."
   ^Node [id]
-  (fx! #(some-> (scene-root) (.lookup (str "#" id)))))
+  (fx! #(lookup id)))
 
 (defn text
   "The text of the label or field with id, or nil."
   [id]
-  (fx! #(let [n (some-> (scene-root) (.lookup (str "#" id)))]
+  (fx! #(let [n (lookup id)]
           (cond (instance? Labeled n) (.getText ^Labeled n)
                 (instance? TextInputControl n) (.getText ^TextInputControl n)))))
 
@@ -78,13 +84,13 @@
   "Press the button with id, once it's there."
   [id]
   (rx/wait-for! #(control id) 3000)
-  (fx! #(.fire ^ButtonBase (.lookup (scene-root) (str "#" id)))))
+  (fx! #(.fire ^ButtonBase (lookup id))))
 
 (defn enter!
   "Type value in the field with id, and press Enter."
   [id value]
   (rx/wait-for! #(control id) 3000)
-  (fx! #(let [^TextField f (.lookup (scene-root) (str "#" id))]
+  (fx! #(let [^TextField f (lookup id)]
           (.setText f (str value))
           (.fireEvent f (ActionEvent.)))))
 
@@ -106,7 +112,7 @@
 (defn add-kind!
   "Choose the kind called kind-name from the + menu."
   [kind-name]
-  (fx! #(let [^MenuButton b (.lookup (scene-root) "#add")]
+  (fx! #(let [^MenuButton b (lookup "add")]
           (.fire ^MenuItem (some (fn [^MenuItem i] (when (= kind-name (.getText i)) i)) (.getItems b))))))
 
 (defn canvases
@@ -158,56 +164,43 @@
     (ImageIO/write (SwingFXUtils/fromFXImage img nil) "png" file)
     file))
 
-(defn sender
-  "A UDP socket on loopback, as a sender's."
-  ^DatagramSocket []
-  (doto (DatagramSocket. 0 (InetAddress/getLoopbackAddress)) (.setSoTimeout 1000)))
+(defn frame!
+  "Send frame sq, a dot, from socket s to the unit of the rig's entry e."
+  [s e sq]
+  (net/send! s (:unit e) (p/frame-packet sq 0 (* 1000 (long sq)) [[0 0 0 0 0] [0.5 0.5 1 0 0]])))
 
-(defn send!
-  "Send bytes from socket s to receiver r."
-  [^DatagramSocket s r ^bytes b]
-  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port r)))))
+(defn call-with-window
+  "(f) with the viewer open on shown, a receiver, units or a session; then
+   closes it and calls (stop! shown). What the with- macros share."
+  [shown stop! f]
+  (let [close (viewer/show! shown (fn []))]
+    (try
+      (rx/wait-for! stage 5000)
+      (f)
+      (finally
+        (close)
+        (rx/wait-for! #(nil? (stage)) 5000)
+        (stop! shown)))))
 
 (defmacro with-viewer
   "Run body with r bound to a receiver started with opts and its viewer
    open. Closes the viewer and stops the receiver after."
   [[r opts] & body]
-  `(let [~r (rx/start! ~opts)
-         close# (viewer/show! ~r (fn []))]
-     (try
-       (rx/wait-for! #(stage) 5000)
-       ~@body
-       (finally
-         (close#)
-         (rx/wait-for! #(nil? (stage)) 5000)
-         (rx/stop! ~r)))))
+  `(let [~r (rx/start! ~opts)]
+     (call-with-window ~r rx/stop! (fn [] ~@body))))
 
 (defmacro with-units-viewer
   "Run body with u bound to units started from specs (on free ports) and
    their viewer open. Closes the viewer and stops the units after."
   [[u specs] & body]
-  `(let [~u (units/start! ~specs)
-         close# (viewer/show! ~u (fn []))]
-     (try
-       (rx/wait-for! #(stage) 5000)
-       ~@body
-       (finally
-         (close#)
-         (rx/wait-for! #(nil? (stage)) 5000)
-         (units/stop! ~u)))))
+  `(let [~u (units/start! ~specs)]
+     (call-with-window ~u units/stop! (fn [] ~@body))))
 
 (defmacro with-window
   "Run body with s bound to a session (idn-mock.session) and its window
    open; both are closed after."
   [[s session] & body]
-  `(let [~s ~session
-         close# (viewer/show! ~s (fn []))]
-     (try
-       (rx/wait-for! #(stage) 5000)
-       ~@body
-       (finally
-         (close#)
-         (rx/wait-for! #(nil? (stage)) 5000)
-         (session/close! ~s)))))
+  `(let [~s ~session]
+     (call-with-window ~s session/close! (fn [] ~@body))))
 
 (Platform/setImplicitExit false)

@@ -37,8 +37,6 @@
    :blank-ns (long (* 1e3 (double (:blank-move-us scanner))))
    :sample-ns (long (/ 1e6 (double (:kpps scanner))))})
 
-(defn- fixture [p] [(get-in p [:unit :name]) (get-in p [:unit :service])])
-
 (defn- new-track [p events track-opts]
   (track/track (timeline/feed (timeline/timeline (scanner-opts p track-opts)) events)
                (merge {:galvo-ns (long (* 1e3 (double (get-in p [:scanner :response-us]))))} track-opts)))
@@ -54,14 +52,14 @@
      {:scene scene
       :start-ns (long start-ns)
       :track-opts track-opts
-      :tracks (mapv (fn [p] (new-track p (get by (fixture p) []) track-opts)) (:projectors scene))})))
+      :tracks (mapv (fn [p] (new-track p (get by (scene/fixture p) []) track-opts)) (:projectors scene))})))
 
 (defn feed
   "film with more events (in time order, after those it has), live."
   [film events]
   (let [by (replay/by-fixture events)]
     (update film :tracks
-            (fn [trs] (mapv (fn [tr p] (if-let [evs (get by (fixture p))] (track/feed tr evs) tr))
+            (fn [trs] (mapv (fn [tr p] (if-let [evs (get by (scene/fixture p))] (track/feed tr evs) tr))
                             trs (get-in film [:scene :projectors]))))))
 
 (defn margins
@@ -78,9 +76,9 @@
     (into [] (mapcat (fn [[tr p]]
                        (let [{:keys [mode t t0 opts]} (:tl tr)
                              playing? (and (= :playing mode) (some? t))]
-                         (for [e (get by (fixture p)) :when (= :frame (:type e))
+                         (for [e (get by (scene/fixture p)) :when (= :frame (:type e))
                                :let [ns (long (:ns e))]]
-                           (cond-> {:fixture (fixture p) :ns (long (or (:arrived-ns e) ns)) :playing? playing?}
+                           (cond-> {:fixture (scene/fixture p) :ns (long (or (:arrived-ns e) ns)) :playing? playing?}
                              playing? (assoc :left-ns (- ns (long t))
                                              :late? (<= (+ ns (long (:latency-ns opts))) (long t0))))))))
           (map vector (:tracks film) (get-in film [:scene :projectors])))))
@@ -91,7 +89,7 @@
   [film]
   (let [taken (mapv (fn [tr] (timeline/take-begun (:tl tr))) (:tracks film))]
     [(assoc film :tracks (mapv (fn [tr [tl]] (assoc tr :tl tl)) (:tracks film) taken))
-     (into [] (mapcat (fn [[p [_ begun]]] (map (fn [[ns t0]] [(fixture p) ns t0]) begun)))
+     (into [] (mapcat (fn [[p [_ begun]]] (map (fn [[ns t0]] [(scene/fixture p) ns t0]) begun)))
            (map vector (get-in film [:scene :projectors]) taken))]))
 
 (defn with-scene
@@ -99,9 +97,9 @@
    as before keeps its scanner, as if it had been moved; the others start
    dark."
   [film scene]
-  (let [old (zipmap (map fixture (get-in film [:scene :projectors])) (:tracks film))]
+  (let [old (zipmap (map scene/fixture (get-in film [:scene :projectors])) (:tracks film))]
     (assoc film :scene scene
-           :tracks (mapv (fn [p] (or (get old (fixture p)) (new-track p [] (:track-opts film))))
+           :tracks (mapv (fn [p] (or (get old (scene/fixture p)) (new-track p [] (:track-opts film))))
                          (:projectors scene)))))
 
 (defn of-recording
@@ -116,7 +114,7 @@
 (defn rolling-ns
   "How much later the bottom row's shutter opens than the top's."
   ^long [{:keys [rolling-shutter-ms]}]
-  (long (* 1e6 (double (or rolling-shutter-ms 0)))))
+  (long (* 1e6 (double rolling-shutter-ms))))
 
 (defn frame-window
   "[t0 t1] of video frame k, in ns, from from-s seconds into the film: from
@@ -177,5 +175,3 @@
   "scene with camera settings overridden (nil ones left as they are)."
   [scene overrides]
   (update scene :camera merge (into {} (remove (comp nil? val)) overrides)))
-
-(defn read-scene [path] (scene/read-scene path))

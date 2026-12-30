@@ -1,6 +1,9 @@
 (ns idn-mock.sim.optics-test
   (:require [clojure.test :refer [deftest is testing]]
-            [idn-mock.sim.optics :as o]))
+            [idn-mock.sim.optics :as o]
+            [idn-mock.sim.scene :as scene]))
+
+(def ^:private plain-zone (:zone scene/projector-defaults))
 
 (defn- close? [a b] (every? #(< (Math/abs (double %)) 1e-9) (map - a b)))
 
@@ -8,7 +11,7 @@
   (Math/toDegrees (Math/acos (min 1.0 (reduce + (map * a b))))))
 
 (def ^:private projector
-  {:rotation {:pan 0 :tilt 0 :roll 0} :scan-deg [60 40] :mapping :galvo :zone {}})
+  {:rotation {:pan 0 :tilt 0 :roll 0} :scan-deg [60 40] :mapping :galvo :zone plain-zone})
 
 (defn- dir [p x y] (vec (take 3 ((o/projector-fn p) x y))))
 
@@ -49,7 +52,7 @@
       (is (close? [(Math/sqrt 0.5) (Math/sqrt 0.5) 0] d) "tilted up, then turned to +x"))))
 
 (deftest zone-test
-  (let [z (fn [zone x y] ((o/zone-fn zone) x y))]
+  (let [z (fn [zone x y] ((o/zone-fn (merge plain-zone zone)) x y))]
     (testing "nothing changes a sample"
       (is (= [0.5 -0.25 true] (z {} 0.5 -0.25))))
     (testing "flip, then scale"
@@ -87,7 +90,7 @@
         rng (java.util.Random. 7)
         out (double-array 3)]
     (doseq [mapping [:galvo :flat]
-            z [{} zone]]
+            z [plain-zone (merge plain-zone zone)]]
       (let [p (assoc projector :mapping mapping :zone z :rotation {:pan 20 :tilt -10 :roll 5})
             slow (o/projector-fn p)
             ^idn_mock.sim.optics.Beam fast (o/beam-fn p)

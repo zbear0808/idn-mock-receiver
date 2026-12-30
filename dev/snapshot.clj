@@ -24,10 +24,11 @@
   (let [r (rx/start!)
         close (viewer/show! r (fn []))
         {:keys [open send-frame! close!]} idn-driver/driver
-        a (open {:host "127.0.0.1" :port (:port r) :channel-id 0 :service-id 1
-                 :output-config output-config/default-config} {:id :a :scan-rate 30000 :fps 60})
-        b (open {:host "127.0.0.1" :port (:port r) :channel-id 1 :service-id 1
-                 :output-config output-config/default-config} {:id :b :scan-rate 30000 :fps 60})
+        connect (fn [channel id]
+                  (open {:host "127.0.0.1" :port (:port r) :channel-id channel :service-id 1
+                         :output-config output-config/default-config} {:id id :scan-rate 30000 :fps 60}))
+        a (connect 0 :a)
+        b (connect 1 :b)
         star (shape 200 (fn [t] [(* 0.8 (Math/cos t) (+ 0.6 (* 0.4 (Math/cos (* 5 t)))))
                                  (* 0.8 (Math/sin t) (+ 0.6 (* 0.4 (Math/cos (* 5 t)))))])
                     [1.0 0.2 0.2])

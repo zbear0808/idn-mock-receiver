@@ -8,13 +8,14 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [idn-mock.gpu :as gpu])
-  (:import [java.awt.image BufferedImage]
+  (:import [com.github.xpenatan.webgpu WGPU WGPUCommandEncoder WGPUComputePassEncoder WGPURenderPassEncoder]
+           [java.awt.image BufferedImage]
            [java.nio ByteBuffer]
            [java.util Random]
            [java.util.concurrent ArrayBlockingQueue CountDownLatch TimeUnit]
            [javafx.animation AnimationTimer]
            [javafx.application Platform]
-           [javafx.scene Scene]
+           [javafx.scene Node Scene]
            [javafx.scene.control Label]
            [javafx.scene.image ImageView PixelFormat WritableImage]
            [javafx.scene.layout VBox]
@@ -27,6 +28,9 @@
 (def height 1080)
 (def quad-octets 32)
 (def max-quads 1000000)
+(def check-quads
+  "How many quads the checks draw; the timing draws other counts too."
+  100000)
 
 (defn- shader-source [file]
   (slurp (io/resource (str "idn_mock/sim/check/" file))))
@@ -148,10 +152,20 @@
      :query-resolve (when timestamps? (gpu/buffer ctx "query resolve" 32 #{:query-resolve :copy-src}))
      :query-readback (when timestamps? (gpu/buffer ctx "query read-back" 32 #{:map-read :copy-dst}))}))
 
+(defn- upload-quads!
+  "The staging buffer's quads to the GPU's."
+  [ctx {:keys [quads staging]}]
+  (gpu/write-buffer! ctx quads 0 staging))
+
+(defn- finest-target
+  "The most precise of the float targets this device can blend into."
+  [{:keys [targets]}]
+  (if (:rgba32float targets) :rgba32float :rgba16float))
+
 (defn- draw-quads! [encoder {:keys [quad-group queries] :as state} fmt n]
   (let [{:keys [view pipeline]} (get-in state [:targets fmt])]
     (gpu/render-pass! encoder {:target view :clear [0 0 0 0] :timestamps (when queries [queries 0 1])}
-                      (fn [^com.github.xpenatan.webgpu.WGPURenderPassEncoder pass]
+                      (fn [^WGPURenderPassEncoder pass]
                         (.setPipeline pass pipeline)
                         (.setBindGroup pass 0 quad-group)
                         (.draw pass 6 (int n) 0 0)))))
@@ -159,7 +173,7 @@
 (defn- tone-map! [encoder {:keys [tone-groups queries] :as state} fmt out]
   (let [{:keys [view pipeline]} (get-in state [:ldr out])]
     (gpu/render-pass! encoder {:target view :timestamps (when queries [queries 2 3])}
-                      (fn [^com.github.xpenatan.webgpu.WGPURenderPassEncoder pass]
+                      (fn [^WGPURenderPassEncoder pass]
                         (.setPipeline pass pipeline)
                         (.setBindGroup pass 0 (tone-groups fmt))
                         (.draw pass 3 1 0 0)))))
@@ -258,14 +272,13 @@
 
 (defn- check-blending [ctx state]
   (report "\n3. 100k additive 32x32 quads into 1920x1080, one in ten stacked on the centre")
-  (let [n 100000
-        expected (fill-check-quads! (:staging state) n)]
-    (gpu/write-buffer! ctx (:quads state) 0 (:staging state))
+  (let [expected (fill-check-quads! (:staging state) check-quads)]
+    (upload-quads! ctx state)
     (doseq [fmt [:rgba32float :rgba16float]]
       (if-not (get-in state [:targets fmt])
         (report "  " (name fmt) ": not blendable here, skipped")
         (do
-          (gpu/submit! ctx #(draw-quads! % state fmt n))
+          (gpu/submit! ctx #(draw-quads! % state fmt check-quads))
           (let [back (read-hdr! ctx state fmt)
                 sums (hdr-sums back fmt)
                 errors (mapv relative-error sums (:total expected))
@@ -281,10 +294,12 @@
               (result! "rgba32float sum within 0.1%" (< (Math/abs (double worst)) 0.001) (pct worst))
               (result! "rgba16float blends (error reported, not judged)" true (pct worst)))))))))
 
-(defn- check-atomics [ctx state]
+(defn- check-atomics
+  "Returns (accumulate! n), which adds up the n quads last uploaded, for the
+  timing."
+  [ctx state]
   (report "\n4. The same quads as fixed point into atomic<u32>, a compute pass")
-  (let [n 100000
-        scale (double (bit-shift-left 1 24))
+  (let [scale (double (bit-shift-left 1 24))
         module (gpu/shader ctx "accumulate.wgsl" (shader-source "accumulate.wgsl"))
         bgl (gpu/bind-group-layout ctx "accumulate" [{:binding 0 :visibility #{:compute} :buffer :read-only-storage}
                                                      {:binding 1 :visibility #{:compute} :buffer :uniform}
@@ -303,45 +318,44 @@
                         (.clear) (.putInt width) (.putInt height) (.putInt n-quads) (.putFloat (float scale))
                         (.putInt (min n-quads 65535)) (.putInt 0) (.putInt 0) (.putInt 0))
                       (gpu/write-buffer! ctx params 0 (.flip params-data))
-                      (gpu/submit! ctx (fn [^com.github.xpenatan.webgpu.WGPUCommandEncoder e]
-                                  (.clearBuffer e accum 0 size)
-                                  (gpu/compute-pass! e {:timestamps (when (:queries state) [(:queries state) 0 1])}
-                                                     (fn [^com.github.xpenatan.webgpu.WGPUComputePassEncoder pass]
-                                                       (.setPipeline pass pipeline)
-                                                       (.setBindGroup pass 0 group)
-                                                       (.setDispatchWorkgroups pass (int (min n-quads 65535))
-                                                                               (int (Math/ceil (/ n-quads 65535.0))) 1)))
-                                  (resolve-times! e state 2)
-                                  (gpu/copy-buffer! e accum readback size))))
-        _ (fill-check-quads! (:staging state) n)
-        _ (gpu/write-buffer! ctx (:quads state) 0 (:staging state))
-        _ (accumulate! n)
+                      (gpu/submit! ctx (fn [^WGPUCommandEncoder e]
+                                         (.clearBuffer e accum 0 size)
+                                         (gpu/compute-pass! e {:timestamps (when (:queries state) [(:queries state) 0 1])}
+                                                            (fn [^WGPUComputePassEncoder pass]
+                                                              (.setPipeline pass pipeline)
+                                                              (.setBindGroup pass 0 group)
+                                                              (.setDispatchWorkgroups pass (int (min n-quads 65535))
+                                                                                      (int (Math/ceil (/ n-quads 65535.0))) 1)))
+                                         (resolve-times! e state 2)
+                                         (gpu/copy-buffer! e accum readback size))))
+        _ (fill-check-quads! (:staging state) check-quads)
+        _ (upload-quads! ctx state)
+        _ (accumulate! check-quads)
         back (gpu/read-buffer! ctx readback size)
         sums (long-array 4)
         _ (dotimes [i (* width height 4)]
             (let [c (bit-and i 3)]
               (aset sums c (+ (aget sums c) (Integer/toUnsignedLong (.getInt back (int (* 4 i))))))))
         units (mapv #(Math/round (* scale (double %))) colour)
-        exact (mapv #(* n quad-size quad-size (long %)) units)
-        true-total (mapv #(* n quad-size quad-size (double %)) colour)]
+        exact (mapv #(* check-quads quad-size quad-size (long %)) units)
+        true-total (mapv #(* check-quads quad-size quad-size (double %)) colour)]
     (report "  fixed point: " (long scale) " units per 1.0, so a pixel holds up to "
             (format "%.1f" (/ 4294967295.0 scale)) " per channel")
     (report "  sums (units) " (str/join " " (vec sums)) ", expected " (str/join " " exact))
     (report "  vs the true sums: " (str/join " " (map #(pct (relative-error (/ (double %1) scale) %2)) (vec sums) true-total))
             " (rounding the per-quad value to whole units)")
     (result! "atomic<u32> sums exact" (= (vec sums) exact))
-    {:module module :pipeline pipeline :group group :accumulate! accumulate! :params params}))
+    accumulate!))
 
 (defn- srgb ^double [^double c]
   (if (<= c 0.0031308) (* 12.92 c) (- (* 1.055 (Math/pow c (/ 1 2.4))) 0.055)))
 
 (defn- check-tone-map [ctx state png]
   (report "\n5. Tone map to rgba8unorm, padded read-back, PNG")
-  (let [fmt (if (get-in state [:targets :rgba32float]) :rgba32float :rgba16float)
-        n 100000]
-    (fill-lissajous-quads! (:staging state) n 0)
-    (gpu/write-buffer! ctx (:quads state) 0 (:staging state))
-    (gpu/submit! ctx (fn [e] (draw-quads! e state fmt n) (tone-map! e state fmt :rgba8unorm)))
+  (let [fmt (finest-target state)]
+    (fill-lissajous-quads! (:staging state) check-quads 0)
+    (upload-quads! ctx state)
+    (gpu/submit! ctx (fn [e] (draw-quads! e state fmt check-quads) (tone-map! e state fmt :rgba8unorm)))
     (let [hdr (read-hdr! ctx state fmt)
           rgba (read-ldr! ctx state :rgba8unorm)
           rnd (Random. 1)
@@ -378,7 +392,7 @@
         readback (gpu/buffer ctx "pattern read-back" (* row h) #{:map-read :copy-dst})
         _ (gpu/submit! ctx (fn [e]
                              (gpu/render-pass! e {:target v}
-                                               (fn [^com.github.xpenatan.webgpu.WGPURenderPassEncoder pass]
+                                               (fn [^WGPURenderPassEncoder pass]
                                                  (.setPipeline pass pipeline) (.draw pass 3 1 0 0)))
                              (gpu/copy-texture-to-buffer! e t readback w h 4)))
         ^bytes packed (gpu/unpad (gpu/read-buffer! ctx readback (* row h)) row (* w 4) h)
@@ -394,7 +408,25 @@
 
 (defn- median [xs] (nth (sort xs) (quot (count xs) 2)))
 
-(defn- check-timing [ctx state atomics]
+(defn- time-frame!
+  "One frame of the `n` quads in the staging buffer, in ms; :draw is the
+  compute pass for :atomic, which has no tone map or read-back."
+  [ctx state accumulate! fmt n]
+  (let [[t-up] (timed (upload-quads! ctx state))]
+    (if (= fmt :atomic)
+      (let [[t-wall [draw]] (timed (accumulate! n) (pass-times ctx state))]
+        {:upload (ms t-up) :draw draw :wall (ms (+ t-up t-wall))})
+      (let [[t-wall [[draw both] t-back]]
+            (timed (gpu/submit! ctx (fn [e]
+                                      (draw-quads! e state fmt n)
+                                      (tone-map! e state fmt :rgba8unorm)
+                                      (resolve-times! e state)))
+                   (let [times (pass-times ctx state)
+                         [t-back] (timed (read-ldr! ctx state :rgba8unorm))]
+                     [times t-back]))]
+        {:upload (ms t-up) :draw draw :tonemap both :back (ms t-back) :wall (ms (+ t-up t-wall))}))))
+
+(defn- check-timing [ctx state accumulate!]
   (report "\n7. Timing per frame, 1920x1080, 32x32 quads (1024 fragments each), median of 9 after 3, ms")
   (report "  upload: writeBuffer of the quads; draw: GPU time of the quad pass; +tonemap: GPU time of both passes;")
   (report "  read-back: copy, map and unpad the 8-bit frame; wall: the whole frame on the CPU's clock")
@@ -403,45 +435,28 @@
           :let [_ (fill-check-quads! (:staging state) n)]
           fmt [:rgba32float :rgba16float :atomic]
           :when (or (= fmt :atomic) (get-in state [:targets fmt]))]
-    (let [frames (for [_ (range 12)]
-                   (let [[t-up] (timed (gpu/write-buffer! ctx (:quads state) 0 (:staging state)))
-                         [t-wall [gpu-times t-back]]
-                         (timed
-                          (if (= fmt :atomic)
-                            (do ((:accumulate! atomics) n)
-                                [(pass-times ctx state) 0])
-                            (do (gpu/submit! ctx (fn [e] (draw-quads! e state fmt n) (tone-map! e state fmt :rgba8unorm)
-                                                   (resolve-times! e state)))
-                                (let [times (pass-times ctx state)
-                                      [t-back] (timed (read-ldr! ctx state :rgba8unorm))]
-                                  [times t-back]))))]
-                     {:upload (ms t-up) :draw (first gpu-times) :tonemap (when-not (= fmt :atomic) (second gpu-times))
-                      :back (when-not (= fmt :atomic) (ms t-back)) :wall (ms (+ t-up t-wall))}))
-          frames (doall (drop 3 frames))
+    (let [frames (doall (drop 3 (repeatedly 12 #(time-frame! ctx state accumulate! fmt n))))
           m (fn [k] (let [xs (keep k frames)] (if (seq xs) (format "%.2f" (median xs)) "-")))]
       (report (format "  %-12s %8d %8s %8s %9s %10s %8s" (name fmt) n (m :upload) (m :draw) (m :tonemap) (m :back) (m :wall)))))
   (report "  (atomic: draw is the compute pass; its wall time includes copying the 33 MB accumulator out)")
   (result! "timed" true))
 
+(defn- thrown
+  "What `(f)` throws, or nil, its message reported on one line after `label`."
+  [label f]
+  (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
+    (report "  " label ": " (some-> e ex-message (str/replace #"\s*\n\s*" " | ")))
+    e))
+
 (defn- check-errors [ctx state]
   (report "\n8. Errors as exceptions")
-  (let [wgsl (try (gpu/shader ctx "broken.wgsl" "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0, oops); }")
-                  nil
-                  (catch clojure.lang.ExceptionInfo e e))
-        _ (report "  WGSL: " (some-> wgsl ex-message (str/replace #"\s*\n\s*" " | ")))
+  (let [wgsl (thrown "WGSL" #(gpu/shader ctx "broken.wgsl" "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0, oops); }"))
         no-storage (gpu/buffer ctx "not storage" 64 #{:uniform})
-        binding (try (gpu/bind-group ctx "wrong usage" (gpu/bind-group-layout ctx "one storage"
-                                                                                 [{:binding 0 :visibility #{:compute} :buffer :storage}])
-                                     [{:binding 0 :buffer no-storage}])
-                     nil
-                     (catch clojure.lang.ExceptionInfo e e))
-        _ (report "  bind group: " (some-> binding ex-message (str/replace #"\s*\n\s*" " | ")))
+        layout (gpu/bind-group-layout ctx "one storage" [{:binding 0 :visibility #{:compute} :buffer :storage}])
+        binding (thrown "bind group" #(gpu/bind-group ctx "wrong usage" layout [{:binding 0 :buffer no-storage}]))
         not-target (gpu/texture ctx "not a target" 64 64 :rgba8unorm #{:copy-src})
         not-target-view (gpu/view ctx not-target)
-        pass (try (gpu/submit! ctx (fn [e] (gpu/render-pass! e {:target not-target-view} (fn [_]))))
-                  nil
-                  (catch clojure.lang.ExceptionInfo e e))
-        _ (report "  render pass: " (some-> pass ex-message (str/replace #"\s*\n\s*" " | ")))
+        pass (thrown "render pass" (fn [] (gpu/submit! ctx (fn [e] (gpu/render-pass! e {:target not-target-view} (fn [_]))))))
         still-works (try (read-ldr! ctx state :rgba8unorm) true (catch Exception _ false))]
     (gpu/release! no-storage not-target-view not-target)
     (result! "WGSL mistake throws, with the line" (boolean (some-> wgsl ex-message (str/includes? "oops"))))
@@ -467,7 +482,7 @@
              view (doto (ImageView. image) (.setFitWidth 960) (.setPreserveRatio true))
              stage (doto (Stage.)
                      (.setTitle "gpu-check")
-                     (.setScene (Scene. (VBox. ^"[Ljavafx.scene.Node;" (into-array javafx.scene.Node [label view]))))
+                     (.setScene (Scene. (VBox. ^"[Ljavafx.scene.Node;" (into-array Node [label view]))))
                      (.show))
              timer (proxy [AnimationTimer] []
                      (handle [now]
@@ -488,7 +503,8 @@
 
 (defn- snapshot!
   "The stage's scene as the FX thread draws it, written to `png`. Returns the
-  share of the image's pixels that aren't black."
+  share of the image's pixels that are neither near black nor near white (the
+  stage's background)."
   [^Stage stage png]
   (let [result (promise)]
     (Platform/runLater #(deliver result (.snapshot (.getScene stage) nil)))
@@ -507,17 +523,16 @@
 
 (defn- check-fx [ctx state {:keys [stage ^ArrayBlockingQueue frames shown gaps]} n-frames png]
   (report "\n6. Beside JavaFX: " n-frames " frames to an ImageView through a WritableImage")
-  (let [fmt (if (get-in state [:targets :rgba32float]) :rgba32float :rgba16float)
-        n 100000
+  (let [fmt (finest-target state)
         latch (CountDownLatch. (int n-frames))
         _ (reset! shown [latch n-frames])
         t0 (System/nanoTime)
         _ (reset! gaps {:last 0 :max 0 :pulses 0})
         offered (doall
                  (for [i (range n-frames)]
-                   (do (fill-lissajous-quads! (:staging state) n i)
-                       (gpu/write-buffer! ctx (:quads state) 0 (:staging state))
-                       (gpu/submit! ctx (fn [e] (draw-quads! e state fmt n) (tone-map! e state fmt :bgra8unorm)))
+                   (do (fill-lissajous-quads! (:staging state) check-quads i)
+                       (upload-quads! ctx state)
+                       (gpu/submit! ctx (fn [e] (draw-quads! e state fmt check-quads) (tone-map! e state fmt :bgra8unorm)))
                        ;; Waits on the FX side's pace, never the other way round.
                        (.offer frames (read-ldr! ctx state :bgra8unorm) 5 TimeUnit/SECONDS))))
         all-shown? (.await latch 5 TimeUnit/SECONDS)
@@ -542,10 +557,10 @@
     (check-adapter ctx)
     (check-features ctx)
     (check-blending ctx state)
-    (let [atomics (check-atomics ctx state)]
+    (let [accumulate! (check-atomics ctx state)]
       (check-tone-map ctx state png)
       (when fx (check-fx ctx state fx 60 (str/replace png #"\.png$" "-fx.png")))
-      (check-timing ctx state atomics))
+      (check-timing ctx state accumulate!))
     (check-errors ctx state)
     (gpu/close ctx)))
 
@@ -572,7 +587,7 @@
                            (try (run-checks (assoc opts :fx fx)) nil
                                 (catch Throwable t t))))
                 "gpu")]
-    (report "gpu-check: " (-> com.github.xpenatan.webgpu.WGPU .getProtectionDomain .getCodeSource .getLocation
+    (report "gpu-check: " (-> WGPU .getProtectionDomain .getCodeSource .getLocation
                               str (str/replace #".*/" ""))
             ", Java " (System/getProperty "java.version") ", " (System/getProperty "os.name") " "
             (System/getProperty "os.arch") (if fx? ", JavaFX stage showing" ", no JavaFX"))

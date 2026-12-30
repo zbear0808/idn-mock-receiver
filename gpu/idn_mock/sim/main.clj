@@ -77,7 +77,10 @@ clj -M:<platform>:sim render [options]
 (defn- parse-args [args]
   (loop [[a b & more] args
          opts {}]
-    (let [num (fn [] (or (parse-double (str b)) (fail! a "takes a number, not" b)))]
+    (let [num (fn [] (or (parse-double (str b)) (fail! a "takes a number, not" b)))
+          size (fn [] (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! a "is WxH, not" b))]
+                        [(parse-long w) (parse-long h)]))
+          on? (fn [] (case b "on" true "off" false (fail! a "is on or off, not" b)))]
       (case a
         nil opts
         "--scene" (recur more (assoc opts :scene b))
@@ -86,27 +89,26 @@ clj -M:<platform>:sim render [options]
         "--from" (recur more (assoc opts :from (num)))
         "--to" (recur more (assoc opts :to (num)))
         "--fps" (recur more (assoc opts :fps (num)))
-        "--resolution" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--resolution is WxH, not" b))]
-                         (recur more (assoc opts :resolution [(parse-long w) (parse-long h)])))
+        "--resolution" (recur more (assoc opts :resolution (size)))
         "--audio" (recur more (assoc opts :audio b))
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
         "--lowres-sweep-px" (recur more (assoc opts :lowres-sweep-px (num)))
         "--along-pieces" (recur more (assoc opts :along-pieces (long (num))))
         "--along-pieces-half" (recur more (assoc opts :along-pieces-half (long (num))))
-        "--pass-lists" (recur more (assoc opts :pass-lists? (case b "on" true "off" false (fail! "--pass-lists is on or off, not" b))))
+        "--pass-lists" (recur more (assoc opts :pass-lists? (on?)))
         "--support-sigmas" (recur more (assoc opts :support-sigmas (num)))
         "--method" (recur more (assoc opts :method (or (#{:scatter :gather} (keyword b)) (fail! "--method is scatter or gather, not" b))))
-        "--strips" (recur more (assoc opts :strips? (case b "on" true "off" false (fail! "--strips is on or off, not" b))))
+        "--strips" (recur more (assoc opts :strips? (on?)))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
         "--bitrate" (recur more (assoc opts :bitrate b))
         "--ffmpeg" (recur more (assoc opts :ffmpeg b))
         "--record" (recur more (assoc opts :record b))
-        "--addon" (recur more (update opts :addons (fnil conj []) b))
+        ;; load-addons! has read these
+        "--addon" (recur more opts)
         "--host" (recur more (assoc opts :host b))
-        "--size" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--size is WxH, not" b))]
-                   (recur more (assoc opts :size [(parse-long w) (parse-long h)])))
+        "--size" (recur more (assoc opts :size (size)))
         "--latency-ms" (recur more (assoc opts :latency-ms (long (num))))
         "--max-fps" (recur more (assoc opts :max-fps (long (num))))
         "--snapshot" (recur more (assoc opts :snapshot b))
@@ -121,7 +123,7 @@ clj -M:<platform>:sim render [options]
   [opts]
   (let [{:keys [scene recording out from to fps resolution ffmpeg progress? on-frame] :as opts}
         (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
-        s (film/with-camera (if (map? scene) scene (film/read-scene scene)) {:fps fps :resolution resolution})
+        s (film/with-camera (if (map? scene) scene (scene/read-scene scene)) {:fps fps :resolution resolution})
         [f length-s] (film/of-recording s recording)
         cam (:camera s)
         [width height] (:resolution cam)
@@ -137,8 +139,7 @@ clj -M:<platform>:sim render [options]
         ;; the lens (09-performance.md, "Both approximations")
         ;; And strips: 09-performance.md, "Strips"
         r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
-                                  (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                     :support-sigmas :method :strips?])))
+                                  (select-keys opts render/drawing-options)))
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -216,9 +217,7 @@ clj -M:<platform>:sim render [options]
                 (doseq [r (:units (:units l))]
                   (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
-                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
-                                                                                                   :lowres-sweep-px :along-pieces
-                                                                                                   :along-pieces-half :pass-lists? :support-sigmas :method :strips?]))]
+                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts (into [:size :latency-ms :max-fps :snapshot :after-s] render/drawing-options)))]
                   @done
                   (close)
                   (stop-live! l)))

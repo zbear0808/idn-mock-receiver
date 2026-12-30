@@ -295,11 +295,11 @@ fn light_of(p: Projector, s: Step) -> vec3f {
 
 // Wide sweeps go to the half-size target, the rest to the full one
 // (render.clj, :lowres-sweep-px), in every vertex shader (vs_main has its
-// own copy). Wide: the end
-// lines farther apart than that at either end, which in a big rig is nearly
-// every sweep, near the camera if nowhere else. Squared, so that the two
-// passes, whose pixels differ by exactly 2x, put each sweep in just one of
-// them. sharp keeps one at full size whatever its width (vs_fans)
+// own copy). Wide: the end lines farther apart than that at either end,
+// which in a big rig is nearly every sweep, near the camera if nowhere
+// else. Squared, so that the two passes, whose pixels differ by exactly 2x,
+// put each sweep in just one of them. sharp keeps one at full size whatever
+// its width (vs_fans)
 fn in_pass(s: Step, ol: Outline, sharp: bool) -> bool {
   if (frame.shutter.w == 0.0) { return true; }
   var wide = false;
@@ -310,10 +310,9 @@ fn in_pass(s: Step, ol: Outline, sharp: bool) -> bool {
   return wide == (frame.shutter.w > 0.0);
 }
 
-// Off the pieces, as it was before outline_of: the same maths through
-// outline_of compiles to corners an ulp or so apart, and a few dozen of a
-// big rig's pixels change (by up to 54/255 at N = 32), where it should be
-// main's frame byte for byte. It sorts wide sweeps as in_pass does
+// Without outline_of: the same maths through it compiles to corners an ulp
+// or so apart, and a few dozen of a big rig's pixels change (by up to
+// 54/255 at N = 32). It sorts wide sweeps as in_pass does
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Varyings {
   let s = steps[ii];
@@ -401,7 +400,6 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
   v.time = vec2f(s.t, s.duration);
   return v;
 }
-
 
 // The pass lists (render.clj, :pass-lists?): cs_classify, cs_scan and
 // cs_scatter sort the instances into three lists, each in the order they
@@ -633,7 +631,7 @@ fn endcap(x: f32) -> f32 {
 // steps with the crossing, 0.9% with the centroid. The light along goes as
 // one over the camera's distance from the beam's line, its ends' lens0 and
 // lens1: within 5% of each other, as for nearly every sweep, it's the
-// crossing, as it was: the centroid for every sweep within two sigmas
+// crossing: the centroid for every sweep within two sigmas
 // cost the M1 20% of a big rig's frame from the side as the truncated
 // normal's mean, 6% to second order. From 2 sigmas to 1 the one goes over
 // into the other
@@ -651,10 +649,10 @@ fn sweep_u(e0: f32, de: f32, u_lo: f32, u_hi: f32, floor: f32, lens0: f32, lens1
 
 // How far past the beam's ends (pixels) a sweep's pixel is, where its
 // beam is the one at u (the pixel ea to eb off its beams' planes) and
-// point the beam's nearest to the ray: past as fs_main finds it, from how far along the
-// beam the nearest point would be, unless the beam's own distance from the
-// ray there, as a still beam has it (d, its steps' light), is three sigmas
-// or more beyond what e and past make of it. Then that beam leaves the
+// point the beam's nearest to the ray: past as fs_main finds it, from how
+// far along the beam the nearest point would be, unless the beam's own
+// distance from the ray there, as a still beam has it (d, its steps'
+// light), is three sigmas or more beyond what e and past make of it. Then that beam leaves the
 // pixel as dark as its steps would: the ray meets its line behind the
 // camera (s held at 1 cm), or nearly runs along it, coming at the camera,
 // where half a pixel off the beam's plane moves the nearest point tens of
@@ -1287,10 +1285,10 @@ fn cs_scatter(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) wg
 // through the camera and a beam (fs_main's e) is a sine of where that
 // plane is as it turns about the camera's line to the projector, so given
 // the sweep's own e0 and e1 the strip's ends' are sums of the two, the
-// sines worked out on the CPU (render.clj, strip-runs). The light across is the sweep's own per
-// pixel of e times the Gaussian's share between them: the light of the
-// sweeps the pixel is in the tails of is taken to be its own, which the
-// CPU sees to (about the same light per radian of turn, the same way).
+// sines worked out on the CPU (render.clj, emit-strip!). The light across
+// is the sweep's own per pixel of e times the Gaussian's share between
+// them: the light of the sweeps the pixel is in the tails of is taken to be
+// its own, which the CPU sees to (about the same light per radian of turn, the same way).
 // Only the ends of a strip, and its near and far ends, have margins.
 
 struct StripStep {
@@ -1358,19 +1356,6 @@ fn off_strips() -> StripVaryings {
   return v;
 }
 
-// A strip's sweep's outline: its two lines from their starts (less half a
-// beam's width there) to their ends (plus half), and the middle line's end
-// to bend round a corner of the box. A side the strip goes on past has no
-// margin; a side that ends it, the margin outward. The vertices of a side
-// come from its line alone, so two sweeps meeting there share the edge
-// exactly and the raster covers each pixel once. When the lines start at
-// the projector (in the haze, in front of the camera) they all cross
-// there: each sweep is the wedge ahead of that point, a fan about it, and
-// the strip's first sweep adds what's behind it, out to the strip's last
-// line, so the light around the point is drawn once, not by every sweep.
-// Else the fan is about the outline's first corner. vs_strips' 9
-// vertices: the hub, then the ring 1..8 (render.clj's strip-indices fan
-// them).
 // A strip is wide or not as a whole, by its ends' lines, as in_pass sorts
 // a sweep by its own: all its sweeps in one pass
 fn strip_wide(s: StripStep, o: vec3f, beam: vec2f) -> bool {
@@ -1401,6 +1386,19 @@ fn vs_strips_listed(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii:
   return strip_vertex(vi, listed(own_list(), ii), true);
 }
 
+// A strip's sweep's outline: its two lines from their starts (less half a
+// beam's width there) to their ends (plus half), and the middle line's end
+// to bend round a corner of the box. A side the strip goes on past has no
+// margin; a side that ends it, the margin outward. The vertices of a side
+// come from its line alone, so two sweeps meeting there share the edge
+// exactly and the raster covers each pixel once. When the lines start at
+// the projector (in the haze, in front of the camera) they all cross
+// there: each sweep is the wedge ahead of that point, a fan about it, and
+// the strip's first sweep adds what's behind it, out to the strip's last
+// line, so the light around the point is drawn once, not by every sweep.
+// Else the fan is about the outline's first corner. vs_strips' 9
+// vertices: the hub, then the ring 1..8 (render.clj's strip-indices fan
+// them).
 fn strip_vertex(vi: u32, ii: u32, sorted: bool) -> StripVaryings {
   let s = strips[ii];
   let p = projectors[u32(s.projector)];

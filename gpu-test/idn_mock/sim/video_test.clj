@@ -3,6 +3,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
@@ -11,7 +12,7 @@
             [idn-mock.sim.video :as video]
             [idn-mock.units :as units])
   (:import [java.io File]
-           [java.net DatagramPacket DatagramSocket InetAddress]
+           [java.net DatagramSocket]
            [javax.imageio ImageIO]))
 
 (def ^:private scene-file "docs/scenes/example.edn")
@@ -38,15 +39,13 @@
         specs (mapv #(assoc % :port 0) (scene/unit-specs (scene/read-scene scene-file)))
         rec (record/recorder file)
         u (units/start! (map-indexed (fn [i s] (assoc s :on-datagram (record/hook rec i))) specs))
-        socks (vec (repeatedly 4 #(DatagramSocket. 0 (InetAddress/getLoopbackAddress))))
+        socks (vec (repeatedly 4 net/sender))
         targets (vec (for [r (:units u) svc [1 2]] [r svc]))]
     (record/start! rec (:units u))
     (try
       (dotimes [i 60]
         (doseq [[k [r svc]] (map-indexed vector targets)]
-          (let [^bytes b (packet (inc i) svc (* i 16667) (circle 120 (if (odd? k) 0.0 1.0) (if (odd? k) 1.0 0.2) 0.2))
-                ^DatagramSocket s (socks k)]
-            (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port r))))))
+          (net/send! (socks k) r (packet (inc i) svc (* i 16667) (circle 120 (if (odd? k) 0.0 1.0) (if (odd? k) 1.0 0.2) 0.2))))
         ;; Pacing the sender at 60 frames a second, not waiting on the receiver
         (Thread/sleep 16))
       (rx/wait-for! #(= (* 60 4) (reduce + (map (fn [r] @(:arrived r)) (:units u)))) 3000)

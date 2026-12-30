@@ -115,11 +115,11 @@ finds the one on 7255, and a sender reaches the others by their port.")
 
 (defn- print-status [r]
   (println (str (units/unit-name r) ": " (units/status r)))
-  (doseq [[k {:keys [points fps closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
+  (doseq [[k {:keys [points closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
     (println (format "  %s: %d points, %.1f fps%s%s"
                      (let [kind (kinds/of r)]
                        (if-let [label (:stream-label kind)] (kinds/call-in kind label k s) (pr-str k)))
-                     (count points) (double (or fps 0.0))
+                     (count points) (session/fps s)
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
                      (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))
     (when-let [b (:buffer s)]

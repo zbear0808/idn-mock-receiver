@@ -7,6 +7,7 @@
             [idn-mock.buffer :as buffer]
             [idn-mock.fx :as ui]
             [idn-mock.kinds :as kinds]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
@@ -18,18 +19,11 @@
             [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
   (:import [java.io DataOutputStream File]
-           [java.net DatagramPacket DatagramSocket InetAddress]
            [java.nio.charset StandardCharsets]))
 
 (use-fixtures :each (fn [t]
                       (kinds/register! toy/kind :test)
                       (try (t) (finally (kinds/unregister! :toy/points)))))
-
-(defn- client ^DatagramSocket []
-  (DatagramSocket. 0 (InetAddress/getLoopbackAddress)))
-
-(defn- send! [^DatagramSocket s u ^bytes b]
-  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port u)))))
 
 (def ^:private square [[-0.5 -0.5 0.0 0.0 0.0] [0.5 -0.5 1.0 0.0 0.0] [0.5 0.5 1.0 0.0 0.0]])
 
@@ -73,12 +67,12 @@
                                      [{:name "Left"} {:name "Bench" :kind :toy/points}]))
         u (update-in u [:units 1] assoc :record-options {:serial 7})
         [l b] (:units u)
-        s (client)]
+        s (net/sender)]
     (record/start! rec (:units u))
     (try
-      (send! s l (p/frame-packet 1 0 0 square))
-      (send! s b (toy/datagram square))
-      (send! s b (toy/datagram (take 2 square)))
+      (net/send! s l (p/frame-packet 1 0 0 square))
+      (net/send! s b (toy/datagram square))
+      (net/send! s b (toy/datagram (take 2 square)))
       (is (api/wait-for! #(and (= 2 (some-> @(:streams b) first val :frames))
                                (some-> @(:streams l) first val :points seq))
                          3000))
@@ -134,11 +128,11 @@
 (deftest the-viewer-shows-another-kind-test
   (ui/with-units-viewer [u [{:name "Left"} {:name "Bench" :kind :toy/points}]]
     (let [b (second (:units u))
-          s (client)]
+          s (net/sender)]
       (try
         (testing "an empty unit's placeholder says what it waits for"
           (is (rx/wait-for! #(= 2 (count (ui/canvases))) 3000)))
-        (send! s b (toy/datagram square))
+        (net/send! s b (toy/datagram square))
         (is (rx/wait-for! #(some (fn [[k _]] (and (vector? k) (= "Bench" (first k)) (second k))) (ui/canvases)) 3000)
             "the toy's stream gets a canvas under its unit")
         (testing "its details are its kind's"
@@ -236,10 +230,10 @@
     (try
       (let [rec (record/recorder file)
             u (units/start! [{:name "A" :kind :toy/ends :on-record (record/hook rec 0)}])
-            s (client)]
+            s (net/sender)]
         (record/start! rec (:units u))
         (try
-          (send! s (first (:units u)) (toy/datagram square))
+          (net/send! s (first (:units u)) (toy/datagram square))
           (is (api/wait-for! #(seq @(:streams (first (:units u)))) 2000))
           (finally (.close s) (units/stop! u) (record/close! rec))))
       (is (= 2 (count (playback/events file))))
@@ -290,10 +284,10 @@
       (let [rec (record/recorder file)
             u (units/start! [{:name "L" :kind :toy/loader :on-record (record/hook rec 0)}])
             unit (first (:units u))
-            s (client)]
+            s (net/sender)]
         (record/start! rec (:units u))
         (try
-          (send! s unit (toy/datagram square))
+          (net/send! s unit (toy/datagram square))
           (is (api/wait-for! #(seq @(:streams unit)) 2000))
           (units/status unit)
           (units/brief unit)

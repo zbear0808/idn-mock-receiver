@@ -28,6 +28,8 @@
 
 (def ^:const floats-per-step 8)
 
+(def ^:private ^:const max-segment-steps 4096)
+
 (defn- slab-near
   "Where the ray (origin o, direction d) enters the slab lo..hi on one axis."
   ^double [^double o ^double d ^double lo ^double hi]
@@ -95,8 +97,8 @@
    wide overlap anyway). The points: a quarter, a half, three quarters and
    all of the way to where it leaves the haze, and where it passes closest
    to the camera (r-near), leaving out those behind or within near-m of the
-   camera. beam: [diameter divergence] (m, rad); pa: radians a pixel; pa*
-   and pb* scratch.
+   camera. beam: [diameter divergence step-px radians-a-pixel] (m, rad);
+   pa and pb scratch.
 
    The closest point matters, and so does the width: a beam passing near
    the camera moves most on the image there, and steps sized by its far
@@ -124,24 +126,23 @@
    as idn-mock.sim.track/window gives them. opts:
    - :camera, :box - the scene's camera and haze box
    - :step-px - the most a step may move on the image (default 0.75)
-   - :max-steps - a segment's most (default 4096)
    Returns {:origin :steps float[] :count n :light [r g b] (joules)
             :clipped n (steps clipped to the scan's edge)}.
 
    Primitive all the way: it runs for every sample of every projector each
    frame."
   [{:keys [position power-w] :as p} {:keys [n ^longs t ^doubles x ^doubles y ^doubles r ^doubles g ^doubles b]}
-   t0 t1 {:keys [camera box step-px max-steps] :or {step-px 0.75 max-steps 4096}}]
+   t0 t1 {:keys [camera box step-px] :or {step-px 0.75}}]
   (let [t0 (long t0) t1 (long t1) n (long n)
         ^idn_mock.sim.optics.Beam beam (optics/beam-fn p)
         [w h] (:resolution camera)
         cam (double-array (concat (optics/view camera) (optics/projection camera) [w h]))
         [cx cy cz] (:position camera)
         ;; The beam's width, the step size and a pixel's angle, for steps-needed
-        beam-w (double-array [(/ (double (get-in p [:beam :diameter-mm] 4)) 1000.0)
-                              (/ (double (get-in p [:beam :divergence-mrad] 1)) 1000.0)
+        beam-w (double-array [(/ (double (get-in p [:beam :diameter-mm])) 1000.0)
+                              (/ (double (get-in p [:beam :divergence-mrad])) 1000.0)
                               (double step-px)
-                              (/ (* 2.0 (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))) (double h))])
+                              (/ (* 2.0 (optics/tan-half-fov camera)) (double h))])
         ;; From the projector to the camera, for each segment's closest approach
         to-cam (double-array [(- (double cx) (double (nth position 0)))
                               (- (double cy) (double (nth position 1)))
@@ -149,7 +150,6 @@
         o (double-array position)
         bx (box-array box)
         pr (double (:r power-w)) pg (double (:g power-w)) pb (double (:b power-w))
-        max-steps (long max-steps)
         da (double-array 3) db (double-array 3) dm (double-array 3) de (double-array 3)
         sa (double-array 3) sb (double-array 3)
         out (object-array [(float-array (* 64 floats-per-step))])
@@ -172,7 +172,7 @@
                   reach (box-exit* o dm bx)
                   r-near (+ (* (aget to-cam 0) (aget dm 0)) (* (aget to-cam 1) (aget dm 1)) (* (aget to-cam 2) (aget dm 2)))
                   needed (if (pos? reach) (double (steps-needed cam o da db reach r-near beam-w sa sb)) 0.0)
-                  k (long (min max-steps (max 1 (long (Math/ceil needed)))))
+                  k (long (min max-segment-steps (max 1 (long (Math/ceil needed)))))
                   seg-s (/ (double (- cb ca)) 1e9)
                   dt (/ seg-s (double k))
                   er (* cr pr dt) eg (* cg pg dt) eb (* cb* pb dt)

@@ -94,10 +94,11 @@
 
 (defn play-out
   "[buffers' events'] of a unit's events with a buffer of size-ms:
-   each frame's :ns is when it plays, less lead-ns at most; one the full buffer
-   dropped is gone. :arrived-ns is when it came, for a trace. buffers is {channel {:b :fixture}}, from {}. It has the
-   receiver's arrival times and timestamps, so the two views agree. A new
-   size starts over, and a :dark clears what was still to play."
+   each frame's :ns is when it plays, less lead-ns at most, and :arrived-ns
+   when it came, for a trace; one the full buffer dropped is gone. buffers
+   is {channel {:b :fixture}}, from {}. It has the receiver's arrival times
+   and timestamps, so the two views agree. A new size starts over, and a
+   :dark clears what was still to play."
   [buffers size-ms lead-ns events]
   (let [size-ms (long size-ms)
         lead (min (* 1000000 size-ms) (long lead-ns))]

@@ -31,12 +31,8 @@
         (dotimes [i (* (long fps) (long seconds))]
           (let [wait (- (+ start (* i interval)) (System/nanoTime))]
             (when (pos? wait) (Thread/sleep (quot wait 1000000) (int (mod wait 1000000)))))
-          (let [sq (inc i)
-                ts (quot (- (System/nanoTime) start) 1000)]
-            (aset b 2 (unchecked-byte (bit-shift-right sq 8)))
-            (aset b 3 (unchecked-byte sq))
-            (dotimes [j 4] (aset b (+ 8 j) (unchecked-byte (bit-shift-right ts (* 8 (- 3 j))))))
-            (.send s (DatagramPacket. b (alength b) address (int port)))))))))
+          (p/stamp! b (inc i) (quot (- (System/nanoTime) start) 1000))
+          (.send s (DatagramPacket. b (alength b) address (int port))))))))
 
 (defn- lateness
   "How late each frame came, [ms ns-it-came-at], in order: against a steady

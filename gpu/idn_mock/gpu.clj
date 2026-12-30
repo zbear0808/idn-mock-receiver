@@ -452,17 +452,16 @@
 
 (defn bind-group
   "`entries`: [{:binding 0 :buffer b} {:binding 1 :view v} {:binding 2
-  :sampler s}]; a buffer is bound whole unless :size (and :offset) say
-  otherwise."
+  :sampler s}]; a buffer is bound whole."
   ^WGPUBindGroup [{:keys [^WGPUDevice device] :as ctx} label ^WGPUBindGroupLayout layout entries]
   (let [es (doall
-            (for [{:keys [binding ^WGPUBuffer buffer ^WGPUTextureView view ^WGPUSampler sampler offset size]} entries]
+            (for [{:keys [binding ^WGPUBuffer buffer ^WGPUTextureView view ^WGPUSampler sampler]} entries]
               (let [e (WGPUBindGroupEntry.)]
                 (.setBinding e (int binding))
                 (when buffer
                   (.setBuffer e buffer)
-                  (.setOffset e (long (or offset 0)))
-                  (.setSize e (long (or size (u32 (.getSize buffer))))))
+                  (.setOffset e 0)
+                  (.setSize e (long (u32 (.getSize buffer)))))
                 (when view (.setTextureView e view))
                 (when sampler (.setSampler e sampler))
                 e)))
@@ -663,39 +662,10 @@
   ^ByteBuffer [size]
   (.order (ByteBuffer/allocateDirect (int size)) ByteOrder/LITTLE_ENDIAN))
 
-(defn read-buffer!
-  "Maps `size` octets of `b` (usage :map-read) once the GPU is done with it,
-  copies them into `out` (a direct buffer, made if nil) and unmaps. Waits at
-  most `timeout-ms`."
-  (^ByteBuffer [ctx b size] (read-buffer! ctx b size nil 10000))
-  (^ByteBuffer [ctx ^WGPUBuffer b size out timeout-ms]
-   (let [^ByteBuffer out (or out (direct-buffer size))
-         status (promise)
-         callback (proxy [WGPUBufferMapCallback] []
-                    (onCallback [s message] (deliver status [s message])))]
-     (.mapAsync b WGPUMapMode/Read 0 (int size) WGPUCallbackMode/AllowProcessEvents callback)
-     (check! ctx "mapAsync")
-     (try
-       (pump! ctx #(realized? status) timeout-ms "mapAsync")
-       (catch Exception e
-         ;; A map left pending fails the next submit that uses the buffer,
-         ;; and wgpu-native aborts the process for it: give it up
-         (.unmap b)
-         (throw e)))
-     (let [[s message] @status]
-       (when-not (= WGPUMapAsyncStatus/Success s)
-         (throw (ex-info (str "mapAsync: " s " " message) {:gpu/status (str s)}))))
-     (.getConstMappedRange b 0 (int size) (.clear out))
-     (.unmap b)
-     (dispose! callback)
-     (check! ctx "read-back")
-     (.limit out (int size)))))
-
 (defn map-start!
-  "read-buffer!'s first half: asks for `size` octets of `b` (usage
-  :map-read) to be mapped once the GPU is done with them, and returns at
-  once, with what map-finish! waits on. Between the two the GPU can get on
-  with the next frame."
+  "Asks for `size` octets of `b` (usage :map-read) to be mapped once the GPU
+  is done with them, and returns at once, with what map-finish! waits on.
+  Between the two the GPU can get on with the next frame."
   [ctx ^WGPUBuffer b size]
   (let [status (promise)
         callback (proxy [WGPUBufferMapCallback] []
@@ -705,13 +675,14 @@
     {:buffer b :size size :status status :callback callback}))
 
 (defn map-finish!
-  "read-buffer!'s second half: waits at most `timeout-ms` for a
-  map-start!, copies the octets into `out` (a direct buffer) and unmaps."
+  "Waits at most `timeout-ms` for a map-start!, copies the octets into `out`
+  (a direct buffer) and unmaps."
   ^ByteBuffer [ctx {:keys [^WGPUBuffer buffer size status callback]} ^ByteBuffer out timeout-ms]
   (try
     (pump! ctx #(realized? status) timeout-ms "mapAsync")
     (catch Exception e
-      ;; As read-buffer!: a map left pending would abort the next submit
+      ;; A map left pending fails the next submit that uses the buffer, and
+      ;; wgpu-native aborts the process for it: give it up
       (.unmap buffer)
       (throw e)))
   (let [[s message] @status]
@@ -722,6 +693,14 @@
   (dispose! callback)
   (check! ctx "read-back")
   (.limit out (int size)))
+
+(defn read-buffer!
+  "map-start! and map-finish! in one: `size` octets of `b`, in `out` (a
+  direct buffer, made if nil). Waits at most `timeout-ms`."
+  (^ByteBuffer [ctx b size] (read-buffer! ctx b size nil 10000))
+  (^ByteBuffer [ctx b size out timeout-ms]
+   (let [out (or out (direct-buffer size))]
+     (map-finish! ctx (map-start! ctx b size) out timeout-ms))))
 
 (defn unpad
   "The rows of a padded read-back, packed: `height` rows of `octets`."

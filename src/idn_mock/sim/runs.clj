@@ -52,7 +52,7 @@
    within a fifth of a step's turn of the line from step i's to step k's,
    so that the beam turned steadily."
   [^floats a ^long i ^long n ^long k]
-  (let [per 8
+  (let [per (long beams/floats-per-step)
         si (* i per) sk (* k per) sl (* (+ i (dec n)) per)
         same (fn [^long o] (let [x (aget a (+ si o)) y (aget a (+ sk o))]
                              (<= (Math/abs (- x y)) (* 1e-5 (Math/max (Math/abs x) (Math/abs y))))))
@@ -115,8 +115,7 @@
 
 (defn- emit!
   "The m runs of the c steps in a (starts from run-starts) into out, one
-   after another. The light adds up in doubles, step by step, as it always
-   has."
+   after another. The light adds up in doubles, step by step."
   [^floats a c ^ints starts m ^floats out]
   (let [c (long c) m (long m)
         per (long beams/floats-per-step)
