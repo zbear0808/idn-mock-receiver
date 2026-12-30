@@ -1600,14 +1600,16 @@
 
 (defn submit-frame!
   "frame! without waiting: renders job on the renderer's thread, then calls
-   (f frame gpu-ms) there, with how long the GPU's part took. Returns a
-   Future of f's value, so a caller can keep one frame in flight while it
-   gets the next ready."
+   (f frame times) there, times being System/nanoTime when this thread took
+   the job (:started-ns), the GPU had it (:submitted-ns) and the frame was
+   back (:image-ns). Returns a Future of f's value, so a caller can keep one
+   frame in flight while it gets the next ready."
   ^java.util.concurrent.Future [{:keys [^ExecutorService executor state]} job f]
   (.submit executor
            ^Callable (fn []
                        (let [started (System/nanoTime)
-                             st (render! @state job)]
+                             st (render! @state job)
+                             submitted (System/nanoTime)]
                          (reset! state st)
                          (let [frame (read-ldr st)]
-                           (f frame (/ (- (System/nanoTime) started) 1e6)))))))
+                           (f frame {:started-ns started :submitted-ns submitted :image-ns (System/nanoTime)}))))))

@@ -191,6 +191,8 @@
       (is (identical? arrivals (second (live/play-out {} 0 (ms 50) arrivals)))))
     (testing "each frame when it plays, a late one after the buffer has filled again"
       (is (= [[:frame 30.0] [:frame 50.0] [:frame 115.0] [:frame 135.0]] (times 30 0 arrivals))))
+    (testing "a trace still has when each arrived"
+      (is (= (map :ns arrivals) (map :arrived-ns (second (live/play-out {} 30 0 arrivals))))))
     (testing "the view's own delay isn't on top of it"
       (is (= [[:frame 0.0] [:frame 20.0]] (take 2 (times 30 50 arrivals)))))
     (testing "as the receiver's own buffer has it"

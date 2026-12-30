@@ -16,7 +16,8 @@
    moved to when they play (play-out)."
   (:require [idn-mock.buffer :as buffer]
             [idn-mock.kinds :as kinds]
-            [idn-mock.sim.playback :as playback])
+            [idn-mock.sim.playback :as playback]
+            [idn-mock.trace :as trace])
   (:import [idn_mock.buffer Buffer]
            [java.util.concurrent ConcurrentHashMap LinkedBlockingQueue TimeUnit]
            [java.util.function Function]))
@@ -82,10 +83,19 @@
       (min every (long d))
       every)))
 
+(defn- trace-arrivals!
+  "An Arrival for each frame among evs, decoded from item."
+  [item evs]
+  (let [now (System/nanoTime)]
+    (doseq [e evs :when (= :frame (:type e))]
+      (trace/emit! trace/arrival-event [(trace/fixture-text (:fixture e)) (long (or (:port item) -1)) (long (or (:seq e) -1))
+                                        (long (count (:points e)))
+                                        (long (:ns e)) now]))))
+
 (defn play-out
   "[buffers' events'] of a unit's events with a buffer of size-ms:
    each frame's :ns is when it plays, less lead-ns at most; one the full buffer
-   dropped is gone. buffers is {channel {:b :fixture}}, from {}. It has the
+   dropped is gone. :arrived-ns is when it came, for a trace. buffers is {channel {:b :fixture}}, from {}. It has the
    receiver's arrival times and timestamps, so the two views agree. A new
    size starts over, and a :dark clears what was still to play."
   [buffers size-ms lead-ns events]
@@ -105,7 +115,7 @@
                (let [^Buffer b (buffer/frame (if same? b (buffer/buffer size-ms)) ns timestamp duration-us)
                      at (.-play-at b)]
                  [(assoc bufs channel {:b b :fixture fixture})
-                  (if (neg? at) out (conj out (assoc e :ns (- at lead))))])))))
+                  (if (neg? at) out (conj out (assoc e :ns (- at lead) :arrived-ns ns)))])))))
        [buffers []] events))))
 
 (defn- worker [{:keys [latency-ns] :as f} i {:keys [step idle due]} unit buffer-size events errors]
@@ -128,6 +138,8 @@
             (when-not (= ::stop item)
               (let [[state evs] (if item (run-unit state #(step % unit item) errors unit) [state []])
                     _ (put! evs)
+                    ;; As they came, not as the buffer plays them: what it drops arrived too
+                    _ (when (and item (seq evs) (trace/on? trace/arrival-event)) (trace-arrivals! item evs))
                     now (System/nanoTime)]
                 (if (and (not= ::failed state) (>= now (due-ns due state checked)))
                   (let [[state evs] (run-unit state #(idle % now) errors unit)]

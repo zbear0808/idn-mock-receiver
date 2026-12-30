@@ -229,8 +229,90 @@ when frames come back to back. Two units
 receiving the demo show for a minute held 305 MB with G1 and 991 with ZGC.
 A channel at 120 fps is 1 to 2% of what a unit takes with ZGC, so pauses
 matter more than the most it can take. `:run`, `:latency`, `:buffer-bench`
-and the installers use ZGC. `:sim` stays on G1: the renderer wasn't
-measured. `java -jar` takes the JVM's defaults; add the flags to it.
+and the installers use ZGC, and so does `:sim` (The simulator's collector,
+below). `java -jar` takes the JVM's defaults; add the flags to it.
+
+## End to end
+
+`dev/e2e/run.sh` runs laser-show and `sim preview` on one machine and says
+where a frame's time went, from the show clock's tick to the GPU having it.
+Both programs write Flight Recorder events (`idn-mock.trace`; laser-show's
+`docs/PROFILING.md`), and the JVMs' own garbage collection is in the same
+files, so each late moment is named with what was going on, and with how
+often that would be so by chance.
+
+```bash
+dev/e2e/run.sh before --latency-ms 30 --seconds 3600   # run, record, report
+dev/e2e/run.sh after  --latency-ms 30 --seconds 3600 --sim-opts "-J-XX:-UseZGC -J-XX:+UseG1GC"
+dev/e2e/run.sh compare before after
+```
+
+A run's recordings, `run.edn` (commits, machine, load) and `summary.edn` are
+in `target/e2e/TAG/`. The report joins a packet to its arrival by its ports
+and sequence number, and drops nothing silently: lost frames, and those
+replaced before they were scanned, are counted. A frame is late when the
+scan it could have been in had begun. The report (`e2e.report`)
+against the probes it replaced, over the same 60 s with 4 lasers on an M1:
+14,242 frames drawn in both (of 14,252 and 14,260 counted as sent), the total's p50 68.68 ms in both, p99 84.83 in both.
+
+Not in it: the network (both run on one machine), the wait of up to 16.7 ms
+from a press to the next tick, and the screen after the window has the image.
+
+Linux, i7-7700HQ (4C/8T), GTX 1060, JDK 27.0.1.1, the machine's Docker
+services running, the default show's first cue (260 points), 4 lasers. An
+hour at `--latency-ms 15`, laser-show `65e64993`, the mock `sim` on ZGC:
+
+| Tick to GPU, ms | Mean | p50 | p99 | Most |
+|---|---|---|---|---|
+| laser-show: tick → arrival | 1.2 | | | |
+| Queue and decode | 0.4 | 0.3 | 1.7 | 17.3 |
+| Wait for the render loop | 8.2 | 8.2 | 16.6 | 71.1 |
+| Held in the scanner (`--latency-ms`) | 19.6 | 16.8 | 33.7 | 74.9 |
+| Beam geometry, upload, submit | 7.6 | | | |
+| Total | 36.9 | 36.9 | 53.0 | 119.7 |
+
+At `--latency-ms 50` the total's p50 is 72 to 73 ms.
+
+### The simulator's collector
+
+`sim` ran on G1, and G1's pauses were what used up the preview's buffer.
+Four arms, 15 min each at `--latency-ms 50`, run twice in the order 1 2 3 4
+4 3 2 1:
+
+| | G1 (as it was) | G1, 8 MB regions | G1, three frame arrays reused | ZGC |
+|---|---|---|---|---|
+| Most of the buffer used, ms | 22.6, 20.2 | 13.9, 15.0 | 24.2, 14.8 | 11.8, 12.0 |
+| Frames that used over 8 ms | 118, 112 | 89, 67 | 44, 60 | 14, 5 |
+| Moments over 8 ms, and with a pause | 44 (40), 46 (40) | 41 (33), 32 (20) | 24 (13), 31 (24) | 11 (0), 5 (0) |
+| … a pause by chance | 1.4, 1.6 | 2.7, 1.9 | 2.1, 2.5 | |
+| Pauses, p50 / most, ms | 3.8 / 21.0 | 2.9 / 10.5 | 2.7 / 12.9 | 0.02 / 0.09 |
+| Total, p50 / p99, ms | 73 / 89 | 73 / 89 | 73 / 89 | 73 / 88 |
+
+So `sim` is on ZGC (deps.edn). The reused arrays went: more code for less.
+ZGC costs `sim render` nothing at 8 projectors (39 to 43 fps against 34 to
+45, `stress --modes video --parallel --strips`, 1080p, three runs each) and
+about 11% at 64 (16.2 against 14.4 fps). For a long render of a big rig, add
+`-J-XX:-UseZGC -J-XX:+UseG1GC`. The mock itself (`:run`), whose window
+has the same 3D view, is on ZGC too (above).
+
+### How small the buffer can be
+
+The hour at 15 ms, 863,771 frames: none came too late for its scan. One
+used more than 15 ms (17.7), two more than 12, 32 more than 8. All but one
+of the 26 moments over 8 ms had a late decode, none a pause. So 15 ms works
+on that machine, and 20 leaves a little over the most seen. A heavier show,
+a busier machine or a real network may need more: the preview's status line
+says how much was left in the last minute.
+
+What no buffer covers, in that hour: 230 packets late by a frame or more,
+the longest gap 99 ms, 18 of the 50 such moments with the show clock's tick
+itself late and none with a pause in laser-show; and 1,923 images missed of
+some 214,000, for reasons the report can't name yet.
+
+An earlier version of this section said 30 ms, and blamed G1's humongous
+allocations. Those measurements kept their samples in 256 MB of live arrays
+in the simulator's own heap, which is what kept G1 marking. Its pauses used
+up the buffer without them too, as the table has it.
 
 ## Left alone
 

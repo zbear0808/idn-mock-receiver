@@ -1,0 +1,8 @@
+{:haze {:box {:min [-14 0 -6] :max [14 10 24]} :density 0.05}
+ :camera {:position [0 1.7 16] :look-at [0 4 0] :fov-deg 70}
+ :projectors [
+  {:name "P0" :unit {:name "U0" :port 7300 :service 1} :position [-6 3 0] :rotation {:pan 15.0 :tilt 12}}
+  {:name "P1" :unit {:name "U1" :port 7301 :service 1} :position [-2 3 0] :rotation {:pan 5.0 :tilt 12}}
+  {:name "P2" :unit {:name "U2" :port 7302 :service 1} :position [2 3 0] :rotation {:pan -5.0 :tilt 12}}
+  {:name "P3" :unit {:name "U3" :port 7303 :service 1} :position [6 3 0] :rotation {:pan -15.0 :tilt 12}}
+ ]}
