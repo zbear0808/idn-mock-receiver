@@ -70,7 +70,9 @@
    what it has already worked out the frame arrived (negative: past it), and
    :late?, whether the scan it could have been in has begun. Between the two
    the frame isn't late: a scanner takes a new one only as a scan ends.
-   :left-ns doesn't count the projector's own :latency-ms, which is on top."
+   :left-ns doesn't count the projector's own :latency-ms, which is on top.
+   A frame its unit's buffer holds counts from when it plays; its :ns is
+   still its arrival."
   [film events]
   (let [by (replay/by-fixture events)]
     (into [] (mapcat (fn [[tr p]]
@@ -78,7 +80,7 @@
                              playing? (and (= :playing mode) (some? t))]
                          (for [e (get by (fixture p)) :when (= :frame (:type e))
                                :let [ns (long (:ns e))]]
-                           (cond-> {:fixture (fixture p) :ns ns :playing? playing?}
+                           (cond-> {:fixture (fixture p) :ns (long (or (:arrived-ns e) ns)) :playing? playing?}
                              playing? (assoc :left-ns (- ns (long t))
                                              :late? (<= (+ ns (long (:latency-ns opts))) (long t0))))))))
           (map vector (:tracks film) (get-in film [:scene :projectors])))))

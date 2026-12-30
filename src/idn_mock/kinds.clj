@@ -28,6 +28,11 @@
 
 (defn ids [] (set (keys @registry)))
 
+(defn all
+  "Every kind, IDN first and then by name."
+  []
+  (sort-by (juxt #(not= :idn (:id %)) :name) (vals @registry)))
+
 (defn- kind-label [k]
   (if (and (map? k) (:id k)) (:id k) (pr-str k)))
 

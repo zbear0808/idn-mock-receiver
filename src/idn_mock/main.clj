@@ -1,12 +1,14 @@
 (ns idn-mock.main
   "clj -M:<platform>:run [options]: a mock IDN DAC that other software
-   discovers and streams to, with a window showing what it receives."
+   discovers and streams to, with a window to run it from."
   (:require [clojure.edn]
             [clojure.string :as str]
             [idn-mock.addons :as addons]
+            [idn-mock.buffer :as buffer]
             [idn-mock.hello :as hello]
             [idn-mock.kinds :as kinds]
             [idn-mock.record :as record]
+            [idn-mock.session :as session]
             [idn-mock.sim.scene :as scene]
             [idn-mock.units :as units])
   (:gen-class))
@@ -15,11 +17,19 @@
 (set! *unchecked-math* :warn-on-boxed)
 
 (def ^:private usage
-  "Options:
+  "The window keeps its DACs and their settings from one run to the next, in
+~/IdnMock/rig.edn (or the idn-mock.rig-file property). The options that
+say which units there are, or change them (--port, --name, --services,
+--buffer, --units, --unit, --scene), are for one run and leave it alone.
+
+Options:
   --host ADDRESS   address to bind (default 0.0.0.0, every interface)
   --port N         UDP port (default 7255, where IDN-Hello servers listen)
   --name NAME      the unit's name in scan replies (default \"IDN Mock\")
   --services A,B   one laser service per name (default one, \"Laser\")
+  --buffer N       give each IDN channel a buffer of N ms (0-1000; default 0,
+                   none), and show how often it runs dry; the
+                   window can change it
   --units N        N units on consecutive ports from --port, named
                    \"<name> 1\" ... \"<name> N\", each with --services
   --unit [KIND:]NAME[@PORT][=A,B]
@@ -36,6 +46,7 @@
   --addon FILE     load the add-on jar FILE, as well as those in the
                    add-ons folder (~/IdnMock/addons, or the
                    idn-mock.addons-dir property); repeat it for each
+  --scope          open the window on Scope, not 3D
   --headless       no window: print what arrives once a second
 
 Several units share one address, on their own ports: a broadcast scan
@@ -64,9 +75,12 @@ finds the one on 7255, and a sender reaches the others by their port.")
     (case a
       nil opts
       "--host" (recur more (assoc opts :host b))
-      "--port" (recur more (assoc opts :port (parse-long b)))
-      "--name" (recur more (assoc opts :name b))
-      "--services" (recur more (assoc opts :services (services b)))
+      "--port" (recur more (assoc opts :port (parse-long b) :own? true))
+      "--name" (recur more (assoc opts :name b :own? true))
+      "--services" (recur more (assoc opts :services (services b) :own? true))
+      "--buffer" (let [n (parse-long (str b))]
+                   (when-not (buffer/valid-ms? n) (fail! "--buffer takes 0 to 1000 ms, not" b))
+                   (recur more (assoc opts :buffer-ms n :own? true)))
       "--units" (let [n (parse-long (str b))]
                   (when-not (and n (<= 1 (long n)) (<= (long n) 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
@@ -80,6 +94,7 @@ finds the one on 7255, and a sender reaches the others by their port.")
       "--scene" (recur more (assoc opts :scene b))
       "--addon" (recur more (update opts :addons (fnil conj []) b))
       "--headless" (recur (cons b more) (assoc opts :headless? true))
+      "--scope" (recur (cons b more) (assoc opts :scope? true))
       ("-h" "--help") (do (println usage) (System/exit 0))
       (fail! "Unknown option:" a))))
 
@@ -106,20 +121,22 @@ finds the one on 7255, and a sender reaches the others by their port.")
                        (if-let [label (:stream-label kind)] (kinds/call-in kind label k s) (pr-str k)))
                      (count points) (double (or fps 0.0))
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
-                     (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))))
+                     (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))
+    (when-let [b (:buffer s)]
+      (println (str "    " (str/join "; " (buffer/lines b)))))))
 
-(defn -main [& args]
-  (let [opts (parse-args args)
-        _ (run! (comp println addons/describe) (addons/load-all! {:files (:addons opts)}))
-        rec (when-let [path (:record opts)] (record/recorder path))
-        u (try (units/start! (cond->> (unit-specs opts)
+(defn- fail-start! [^Exception e]
+  (println (.getMessage e))
+  (System/exit 1))
+
+(defn- run-headless!
+  "The units, and a status line a second, until the process is killed."
+  [{:keys [record]} specs defaults]
+  (let [rec (when record (record/recorder record))
+        u (try (units/start! (cond->> specs
                                rec (map-indexed (fn [i spec] (assoc spec :on-record (record/hook rec i)))))
-                             ;; The app reads only :streams: a few datagrams are kept
-                             (merge {:keep 64} (select-keys opts [:host :port :name :services])))
-               (catch Exception e
-                 (println (.getMessage e))
-                 (System/exit 1)))
-        done (promise)]
+                             defaults)
+               (catch Exception e (fail-start! e)))]
     (doseq [r (:units u)]
       (println (str (:name (kinds/of r)) " mock \"" (units/unit-name r) "\" listening on " (:host r) ":" (:port r))))
     (when rec
@@ -127,12 +144,44 @@ finds the one on 7255, and a sender reaches the others by their port.")
       (println "Recording to" (:path rec)))
     (.addShutdownHook (Runtime/getRuntime) (Thread. #(do (units/stop! u)
                                                          (when rec (record/close! rec)))))
+    (loop []
+      (Thread/sleep 1000)
+      (when (next (:units u)) (println (units/totals (:units u))))
+      (run! print-status (:units u))
+      (recur))))
+
+(defn- kept?
+  "Does this run use the kept setup? Not when the command line says which
+   units there are, or changes them: that run is its own, and leaves the
+   file alone."
+  [opts]
+  (not-any? #(contains? opts %) [:units :unit-specs :scene :own?]))
+
+(defn- run-window! [{:keys [record] scene-file :scene :as opts} defaults]
+  (let [s (try (if (kept? opts)
+                 (session/restore! (session/rig-file) defaults)
+                 (session/start! (unit-specs opts) defaults (when scene-file (scene/read-scene scene-file))))
+               (catch Exception e (fail-start! e)))
+        done (promise)
+        close! (delay (session/close! s))]
+    (run! println (session/summary s))
+    (.addShutdownHook (Runtime/getRuntime) (Thread. #(force close!)))
+    (when record
+      (try (session/record! s record)
+           (println "Recording to" record)
+           (catch Exception e (fail-start! e))))
+    (let [close-window! ((requiring-resolve 'idn-mock.viewer/show!) s #(deliver done true)
+                         {:view (if (:scope? opts) :scope :3d)})]
+      @done
+      (close-window!)
+      (force close!))))
+
+(defn -main [& args]
+  (let [opts (parse-args args)
+        _ (run! (comp println addons/describe) (addons/load-all! {:files (:addons opts)}))
+        ;; The app reads only :streams: a few datagrams are kept
+        defaults (merge {:keep 64} (select-keys opts [:host :port :name :services :buffer-ms]))]
     (if (:headless? opts)
-      (loop []
-        (when-not (deref done 1000 nil)
-          (run! print-status (:units u))
-          (recur)))
-      (let [show! (requiring-resolve 'idn-mock.viewer/show!)]
-        (show! (if (= 1 (count (:units u))) (first (:units u)) u) #(deliver done true))
-        @done))
+      (run-headless! opts (unit-specs opts) defaults)
+      (run-window! opts defaults))
     (System/exit 0)))

@@ -9,7 +9,7 @@
    the dots, and a new Color only when the colour changes."
   (:import [javafx.scene.canvas Canvas GraphicsContext]
            [javafx.scene.paint Color]
-           [javafx.scene.text Font]))
+           [javafx.scene.text Font TextAlignment]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -94,7 +94,8 @@
   [^GraphicsContext gc ^double width ^double height ^String text]
   (.setFill gc message-color)
   (.setFont gc @message-font)
-  (.fillText gc text (- (/ width 2) (* 4.0 (count text))) (/ height 2)))
+  (.setTextAlign gc TextAlignment/CENTER)
+  (.fillText gc text (/ width 2) (- (/ height 2) 8.0)))
 
 (defn draw-frame
   "Draw points on canvas, or message when there are none."
@@ -108,12 +109,3 @@
         (draw-lines! gc points width height)
         (draw-dots! gc points width height))
       (draw-message gc width height message))))
-
-(defn draw-caption
-  "Lines of text in the canvas's top left corner."
-  [^Canvas canvas lines]
-  (let [gc (.getGraphicsContext2D canvas)]
-    (.setFill gc (Color/rgb 150 150 150))
-    (.setFont gc @message-font)
-    (doseq [[i ^String line] (map-indexed vector lines)]
-      (.fillText gc line 8.0 (+ 18.0 (* 17.0 (long i)))))))

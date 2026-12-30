@@ -60,7 +60,7 @@
   [tl events]
   (let [latency (long (get-in tl [:opts :latency-ns]))
         sample-ns (long (get-in tl [:opts :sample-ns]))]
-    (reduce (fn [tl {:keys [type ns points duration-us once?]}]
+    (reduce (fn [tl {:keys [type ns arrived-ns points duration-us once?]}]
               (let [avail (+ (long ns) latency)]
                 (update tl :pending conj
                         (if (= :dark type)
@@ -68,7 +68,7 @@
                           (let [a (frame-arrays points)
                                 n (quot (alength a) 5)]
                             {:avail avail
-                             :ns ns
+                             :ns (or arrived-ns ns)
                              :points a
                              :n n
                              :duration-ns (if (and duration-us (pos? (long duration-us)))

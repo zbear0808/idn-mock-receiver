@@ -12,7 +12,7 @@
 
    An event is one of
      {:type :frame :fixture f :ns arrival :points [[x y r g b] ...]
-      :duration-us d :once? bool :channel [[address port] channel]
+      :duration-us d :timestamp us :once? bool :channel [[address port] channel]
       :seq the datagram's sequence number}
      {:type :dark :fixture f :ns when}
    :dark when the channel closes, or its link times out a second after the
@@ -86,6 +86,7 @@
                  (conj events {:type :frame :fixture f :ns ns
                                :points (or (wire/points msg) [])
                                :duration-us (:duration-us msg)
+                               :timestamp (:timestamp msg)
                                :once? (boolean (:once? msg))
                                :channel [sender ch]
                                :seq (:seq msg)})

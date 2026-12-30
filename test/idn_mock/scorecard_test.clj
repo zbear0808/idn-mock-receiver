@@ -101,7 +101,7 @@
                                     _ (vswap! received keep-last 64 d)
                                     [msg st] (wire/decode-step @state d {:samples? false})]
                                 (vreset! state st)
-                                (vswap! streams stream-update msg))))
+                                (vswap! streams stream-update msg 0))))
      :points (mapv (comp count :points) (vals @streams))}))
 
 (defn- idn-ack

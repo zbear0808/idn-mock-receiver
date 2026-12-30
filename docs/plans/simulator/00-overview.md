@@ -33,9 +33,11 @@ preview and to ffmpeg for the video.
 | 14 | [Placing projectors](14-placing-projectors.md) | Select, drag and aim projectors in the preview; the file written back with its comments |
 | 15 | [Transparency](15-transparency.md) | `--alpha`: the frame's alpha channel, ProRes 4444, VP9 alpha and transparent PNGs |
 | 16 | [Frames in parallel](16-parallel-frames.md) | A writer thread, and splitting a show by time across processes; why one GPU can't draw two frames at once |
+| 17 | [Camera tracks](17-camera-tracks.md) | The camera follows a track from Blender or a match-mover (`.chan`), with roll and zoom; the preview plays it; the rig exported to Blender |
 
-Steps 1-8 are done (each plan ends with its status); 9-16 are what's
-left.
+Steps 1-8 are done (each plan ends with its status); 9-17 are what's
+left. 13 and 14 are done in the mock's window, not in `sim preview`
+([the window's plan](../window/00-overview.md)).
 
 Each plan says what's done when, and how it's tested.
 

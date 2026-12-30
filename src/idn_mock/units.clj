@@ -13,13 +13,14 @@
 
    Every unit stamps what arrives with the same System/nanoTime, so what
    arrives at different units can be lined up."
-  (:require [idn-mock.kinds :as kinds])
+  (:require [clojure.string :as str]
+            [idn-mock.kinds :as kinds])
   (:import [java.net InetAddress]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
 
-(defn- bind-keys
+(defn bind-keys
   "The [address protocol port]s a unit binds, leaving out port 0 (a free
    port can't clash)."
   [kind {:keys [host] :as opts}]
@@ -30,6 +31,19 @@
 
 (defn- duplicates [xs]
   (->> (frequencies (remove nil? xs)) (filter #(< 1 (long (val %)))) (map key) (sort-by str) vec))
+
+(defn base-opts
+  "What a unit of kind k has under its spec: defaults for an IDN unit, the
+   kind's own :defaults and only defaults' :host for another."
+  [k defaults]
+  (if (= :idn (:id k))
+    defaults
+    (merge (:defaults k) (select-keys defaults [:host]))))
+
+(defn base-name
+  "What a unit of kind k without a name is named after."
+  [k defaults]
+  (if (= :idn (:id k)) (:name defaults "IDN Mock") (:name k)))
 
 (defn plan
   "The start options of each unit in specs, in order. A spec's :kind picks
@@ -56,13 +70,11 @@
                (if (nil? s)
                  out
                  (let [id (:id k)
-                       idn? (= :idn id)
-                       base (if idn? defaults (merge (:defaults k) (select-keys defaults [:host])))
+                       base (base-opts k defaults)
                        i (long (get seen id 0))
                        port (long (or (:port s) (get next-port id) (:port base) 0))
-                       base-name (if idn? (:name defaults "IDN Mock") (:name k))
                        o (cond-> (merge base s {:port port :kind id})
-                           (nil? (:name s)) (assoc :name (if (= 1 (get counts id)) base-name (str base-name " " (inc i)))))]
+                           (nil? (:name s)) (assoc :name (let [n (base-name k defaults)] (if (= 1 (get counts id)) n (str n " " (inc i))))))]
                    (recur more (assoc seen id (inc i)) (assoc next-port id (if (zero? port) 0 (inc port))) (conj out o)))))]
     (when-let [d (seq (duplicates (map :name opts)))]
       (throw (ex-info (str "Units with the same name: " (pr-str (vec d))) {:names (vec d)})))
@@ -70,7 +82,13 @@
       (throw (ex-info (str "Units on the same address and port: " (pr-str (vec d))) {:bound (vec d)})))
     opts))
 
-(defn- stop-unit! [u]
+(defn start-unit!
+  "Start one unit from its options (plan's), and give it its :kind."
+  [opts]
+  (let [k (kinds/of opts)]
+    (assoc (kinds/call-in k #((:start! k) opts)) :kind (:id k))))
+
+(defn stop-unit! [u]
   (let [k (kinds/of u)]
     (kinds/call-in k #((:stop! k) u))))
 
@@ -84,8 +102,7 @@
           started []]
      (if (nil? o)
        {:units started}
-       (let [k (kinds/of o)
-             r (try (assoc (kinds/call-in k #((:start! k) o)) :kind (:id k))
+       (let [r (try (start-unit! o)
                     (catch Exception e
                       (run! stop-unit! started)
                       (throw (ex-info (str "Unit \"" (:name o) "\" didn't start on port " (:port o) ": " (.getMessage e))
@@ -116,6 +133,14 @@
   [r]
   (let [k (kinds/of r)]
     (kinds/call-in k (or (:brief k) (:status k)) r)))
+
+(defn totals
+  "A line over several units: their count and each kind's :totals."
+  [rs]
+  (str/join "   " (cons (str (count rs) " units")
+                        (for [[k us] (group-by kinds/of rs)
+                              :when (:totals k)]
+                          (kinds/call-in k (:totals k) us)))))
 
 (defn unit
   "The unit named name, or nil."

@@ -17,11 +17,20 @@
                    second); keep it cheap
      optional:
      :defaults     options a unit has when its spec doesn't give them
-     :stream-label (fn [key state] string): a canvas caption's first line
+     :stream-label (fn [key state] string): the first line about a stream
      :brief        (fn [unit] string): a short status (the preview's line)
-     :totals       (fn [units] string): the window's top line, for this
+     :totals       (fn [units] string): --headless's first line, for this
                    kind's units together
      :waiting      the text on an empty canvas
+     :options      the kind's own options the window shows, in order:
+                   [{:key :serial :label \"Serial\" :type :int}], :type
+                   :int, :text, :bool, :choice (of :choices) or :file, and
+                   optional :min and :max (:int), :default (shown when the
+                   spec has none), :hint, :unit (\"ms\"), :unique? (units of
+                   the kind each get their own: the next number is taken),
+                   :live? (:set-option! changes it while the unit runs; any
+                   other restarts it)
+     :set-option!  (fn [unit key value]): change a :live? option
      :replay       {:step (fn [ustate unit-header record] [ustate events])
                     :idle (fn [ustate now-ns] [ustate events])
                     :finish (fn [ustate] events)
@@ -66,7 +75,18 @@
 
 (def ^:private required-fns [:start! :stop! :ports :status])
 
-(def ^:private optional-fns [:stream-label :brief :totals])
+(def ^:private optional-fns [:stream-label :brief :totals :set-option!])
+
+(def ^:private option-types #{:int :text :bool :choice :file})
+
+(defn- option-problems [{:keys [key label type choices live?] :as o} set-option!]
+  (if-not (and (map? o) (keyword? key))
+    [(str "an option without a keyword :key: " (pr-str o))]
+    (cond-> []
+      (not (string? label)) (conj (str "option " key " has no :label"))
+      (not (option-types type)) (conj (str "option " key "'s :type is " (pr-str type) ", not one of " (vec (sort option-types))))
+      (and (= :choice type) (empty? choices)) (conj (str "option " key " has no :choices"))
+      (and live? (not set-option!)) (conj (str "option " key " is :live?, but there's no :set-option!")))))
 
 (defn kind-problems
   "What's wrong with kind k as a unit kind: a vector of strings, empty when
@@ -74,7 +94,7 @@
   [k]
   (if-not (map? k)
     ["not a map"]
-    (let [{:keys [id name defaults waiting replay]} k]
+    (let [{:keys [id name defaults waiting replay options]} k]
       (vec (concat
             (when-not (qualified-keyword? id)
               (if (= :idn id) [] [":id must be a qualified keyword"]))
@@ -87,6 +107,10 @@
               (str "not a function: " f))
             (when (and (some? defaults) (not (map? defaults))) [":defaults must be a map"])
             (when (and (some? waiting) (not (string? waiting))) [":waiting must be a string"])
+            (when (some? options)
+              (if (vector? options)
+                (mapcat #(option-problems % (:set-option! k)) options)
+                [":options must be a vector"]))
             (when (some? replay)
               (if (map? replay)
                 (concat (for [f [:step :idle :finish]

@@ -43,7 +43,7 @@
         (and (map? a) (map? b)) (merge-with deep-merge a b)
         :else b))
 
-(defn- with-defaults [scene]
+(defn with-defaults [scene]
   (-> scene
       (update :haze #(deep-merge haze-defaults %))
       (update :camera #(deep-merge camera-defaults %))

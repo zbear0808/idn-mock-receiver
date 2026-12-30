@@ -115,11 +115,13 @@ clj -M:<platform>:sim render [options]
 
 (defn render-video!
   "Render the recording in the scene to opts's :out. Returns the number of
-   frames written. :progress? prints a line as it goes."
+   frames written. :scene is a file, or a scene already read. :progress?
+   prints a line as it goes; :on-frame is called with the frames done and
+   their total, and stops it by returning false."
   [opts]
-  (let [{:keys [scene recording out from to fps resolution ffmpeg progress?] :as opts}
+  (let [{:keys [scene recording out from to fps resolution ffmpeg progress? on-frame] :as opts}
         (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
-        s (film/with-camera (film/read-scene scene) {:fps fps :resolution resolution})
+        s (film/with-camera (if (map? scene) scene (film/read-scene scene)) {:fps fps :resolution resolution})
         [f length-s] (film/of-recording s recording)
         cam (:camera s)
         [width height] (:resolution cam)
@@ -147,7 +149,8 @@ clj -M:<platform>:sim render [options]
                          (recur f (inc k))))))
         started (System/nanoTime)]
     (try
-      (dotimes [k n]
+      (loop [k 0]
+       (when (< k n)
         (let [job (loop []
                     (or (.poll jobs 100 TimeUnit/MILLISECONDS)
                         (if (realized? producer) (do @producer (throw (ex-info "the frames stopped coming" {}))) (recur))))]
@@ -159,7 +162,9 @@ clj -M:<platform>:sim render [options]
               (binding [*out* *err*]
                 (print (format "\rframe %d/%d  %.2f s into the show  %.1f frames/s  %.0f s left   "
                                (inc k) n (+ from (/ k (double (:fps cam)))) rate (/ (- n k 1) rate)))
-                (flush))))))
+                (flush)))))
+        (when (or (nil? on-frame) (on-frame (inc k) n))
+          (recur (inc k)))))
       (when-let [frame (render/frame-pipelined! r nil)] ((:write! w) frame))
       ((:close! w))
       (when progress? (binding [*out* *err*] (println)))

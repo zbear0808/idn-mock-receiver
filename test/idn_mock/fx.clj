@@ -4,15 +4,17 @@
    screen, no display needed. Not a test namespace."
   (:require [clojure.java.io :as io]
             [idn-mock.receiver :as rx]
+            [idn-mock.session :as session]
             [idn-mock.units :as units]
             [idn-mock.viewer :as viewer])
   (:import [java.net DatagramPacket DatagramSocket InetAddress]
            [javafx.animation AnimationTimer]
            [javafx.application Platform]
            [javafx.embed.swing SwingFXUtils]
+           [javafx.event ActionEvent]
            [javafx.scene Node Scene]
            [javafx.scene.canvas Canvas]
-           [javafx.scene.control Label]
+           [javafx.scene.control ButtonBase Labeled MenuButton MenuItem TextField TextInputControl]
            [javafx.scene.paint Color]
            [javafx.stage Stage Window WindowEvent]
            [javax.imageio ImageIO]))
@@ -60,16 +62,52 @@
   ^javafx.scene.Parent []
   (some-> (showing-stage) .getScene .getRoot))
 
-(defn status-text
-  "The status line's text."
-  []
-  (fx! #(some-> (scene-root) ^Label (.lookup "#status") .getText)))
+(defn control
+  "The control or node with id in the window, or nil."
+  ^Node [id]
+  (fx! #(some-> (scene-root) (.lookup (str "#" id)))))
 
-(defn unit-status-texts
-  "With several units, each unit's status line, in order."
+(defn text
+  "The text of the label or field with id, or nil."
+  [id]
+  (fx! #(let [n (some-> (scene-root) (.lookup (str "#" id)))]
+          (cond (instance? Labeled n) (.getText ^Labeled n)
+                (instance? TextInputControl n) (.getText ^TextInputControl n)))))
+
+(defn press!
+  "Press the button with id, once it's there."
+  [id]
+  (rx/wait-for! #(control id) 3000)
+  (fx! #(.fire ^ButtonBase (.lookup (scene-root) (str "#" id)))))
+
+(defn enter!
+  "Type value in the field with id, and press Enter."
+  [id value]
+  (rx/wait-for! #(control id) 3000)
+  (fx! #(let [^TextField f (.lookup (scene-root) (str "#" id))]
+          (.setText f (str value))
+          (.fireEvent f (ActionEvent.)))))
+
+(defn- rows []
+  (when-let [root (scene-root)] (vec (.lookupAll root ".row"))))
+
+(defn unit-rows
+  "The names in the list of DACs."
   []
-  (fx! #(when-let [root (scene-root)]
-          (mapv (fn [^Label l] (.getText l)) (.lookupAll root ".unit-status")))))
+  (fx! #(mapv (fn [^Node n] (.getUserData n)) (rows))))
+
+(defn select!
+  "Click the DAC with that name in the list."
+  [unit-name]
+  (let [row (fn [] (some (fn [^Node n] (when (= unit-name (.getUserData n)) n)) (rows)))]
+    (rx/wait-for! #(fx! row) 3000)
+    (fx! #(.fire ^ButtonBase (row)))))
+
+(defn add-kind!
+  "Choose the kind called kind-name from the + menu."
+  [kind-name]
+  (fx! #(let [^MenuButton b (.lookup (scene-root) "#add")]
+          (.fire ^MenuItem (some (fn [^MenuItem i] (when (= kind-name (.getText i)) i)) (.getItems b))))))
 
 (defn canvases
   "{[address port channel] canvas} of the channels shown, nil the key of the
@@ -97,11 +135,10 @@
                        :when (> (- hi lo) 0.3)]
                    true)))))
 
-(defn canvas-xy
-  "Where LaserPoint x, y lands on a canvas of side pixels, as the viewer
-   maps it."
-  [x y side]
-  [(* (+ (double x) 1.0) 0.5 side) (* (- 1.0 (double y)) 0.5 side)])
+(defn at
+  "[r g b] where LaserPoint x, y lands on canvas, as the viewer maps it."
+  [^Canvas canvas x y]
+  (pixel canvas (* (+ (double x) 1.0) 0.5 (.getWidth canvas)) (* (- 1.0 (double y)) 0.5 (.getHeight canvas))))
 
 (defn close-request!
   "Ask the viewer window to close, as its close button does."
@@ -158,5 +195,19 @@
          (close#)
          (rx/wait-for! #(nil? (stage)) 5000)
          (units/stop! ~u)))))
+
+(defmacro with-window
+  "Run body with s bound to a session (idn-mock.session) and its window
+   open; both are closed after."
+  [[s session] & body]
+  `(let [~s ~session
+         close# (viewer/show! ~s (fn []))]
+     (try
+       (rx/wait-for! #(stage) 5000)
+       ~@body
+       (finally
+         (close#)
+         (rx/wait-for! #(nil? (stage)) 5000)
+         (session/close! ~s)))))
 
 (Platform/setImplicitExit false)
