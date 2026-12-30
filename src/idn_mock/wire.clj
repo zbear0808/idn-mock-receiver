@@ -34,6 +34,7 @@
 (def ^:const cmd-ack 0x47)                 ; "Acknowledge", IDNCMD_RT_ACKNOWLEDGE
 
 (def ^:private message-cmds #{cmd-channel-message cmd-channel-message-ack cmd-close cmd-close-ack})
+(def ^:private close-cmds #{cmd-close cmd-close-ack})
 (def ^:private closing-cmds #{cmd-close cmd-close-ack cmd-abort})
 (def ^:private ack-cmds #{cmd-channel-message-ack cmd-close-ack})
 
@@ -44,6 +45,10 @@
 (def ^:const chunk-frame-first 0x03)   ; "Frame Samples (first fragment)", IDNCT_LP_FRAME_FF
 (def ^:const chunk-sequel 0xC0)        ; "Frame Samples (sequel fragment)", IDNCT_LP_FRAME_SF. 0xC0-0xFF are all
                                        ; later fragments (no config; CCLF marks the last); 0xE0-0xFF are dynamic, off by default
+
+(def ^:private data-chunks
+  "The chunks with a data chunk header (Stream §6.1, §6.2)."
+  #{chunk-wave chunk-frame-samples chunk-frame-first})
 
 ;; Stream §2.2, service modes
 (def ^:const mode-graphic-continuous 0x01) ; "Laser Projector Graphic (Continuous)"
@@ -200,9 +205,6 @@
 
           :else {:abort tag})))))
 
-(defn- sample-size ^long [{:keys [fields plan]}]
-  (if plan (long (:size plan)) (reduce + 0 (map :octets fields))))
-
 (defn- read-value
   "n octets at i, big-endian, as one left-aligned number (Stream §3.4.5): its
    first octet signed when signed?."
@@ -263,6 +265,11 @@
                      nil)))
         fields))
 
+;; The bits of a field the tags lack: it reads as 0 whatever its width, so
+;; these only keep the scaling from dividing by 0
+(def ^:private ^:const absent-xy-bits 16)
+(def ^:private ^:const absent-colour-bits 8)
+
 (defn- unit-signed ^double [^long v ^long bits]
   (Math/max -1.0 (Math/min 1.0 (/ (double v) (double (dec (bit-shift-left 1 (dec bits))))))))
 
@@ -288,9 +295,11 @@
    {:points [[x y r g b] …] :sample-count :first-lit? :leftover}. For the
    receiving path, which keeps only points: no raw sample is built."
   [^bytes b ^long from ^long to layout]
-  (let [^Plan plan (or (:plan layout) (plan (:fields layout)))
+  (let [^Plan plan (:plan layout)
         size (.-size plan)
-        {xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} (or (:depths layout) (depths layout))
+        {xb :x yb :y rb :r gb :g bb :b hint-format :hint-format
+         :or {xb absent-xy-bits yb absent-xy-bits
+              rb absent-colour-bits gb absent-colour-bits bb absent-colour-bits}} (:depths layout)
         xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
         format-1? (= 1 hint-format)
         count-n (if (pos? size) (quot (- to from) size) 0)
@@ -325,13 +334,13 @@
    wavelength, is after the hint's scale, and nothing blanks it (as points
    draws it)."
   [^bytes b ^long from ^long to layout]
-  (let [^Plan plan (or (:plan layout) (plan (:fields layout)))
+  (let [^Plan plan (:plan layout)
         {:keys [size hint? intensity?]} plan
         size (long size)
         ;; With two hint tags, a sample's hint is the last one's octet
         ;; (read-sample!), so its format is the last tag's too, as depths
         ;; has it for points (Stream §3.4.6 doesn't say; one rule for both)
-        hint-format (:hint-format (or (:depths layout) (depths layout)))
+        hint-format (:hint-format (:depths layout))
         count-n (if (pos? size) (quot (- to from) size) 0)]
     ;; One scratch array for every sample: x y r g b, the hint, the
     ;; intensity (-1 when the layout has none) and the brightest colour
@@ -380,7 +389,7 @@
             ;; Stream §2.2: without Routing, SCWC is ignored by consumers
             routing? (and scwc (bit? (u8 payload 9) 0))
             data-at (if has-config? (+ 12 (if routing? (* 4 (long scwc)) 0)) 8)
-            chunk-header? (#{chunk-wave chunk-frame-samples chunk-frame-first} chunk-type)]
+            chunk-header? (data-chunks chunk-type)]
         (cond
           (not= total-size n)
           {:malformed (format "total size %d, but %d octets after the Hello header (Hello §6.1)" total-size n)}
@@ -445,14 +454,14 @@
   (let [decoded (if (::points-only? msg)
                   (decode-points b from to layout)
                   (let [d (decode-samples b from to layout)] (assoc d :sample-count (count (:samples d)))))
-        size (sample-size layout)
+        size (:size (:plan layout))
         found (frame-problems decoded size)]
     (cond-> (-> msg
                 (cond-> (contains? decoded :points) (assoc :points (:points decoded))
                         (contains? decoded :samples) (assoc :samples (:samples decoded))
                         (contains? decoded :hints) (assoc :hints (:hints decoded))
                         (contains? decoded :intensities) (assoc :intensities (:intensities decoded)))
-                (assoc :frame? true :depths (or (:depths layout) (depths layout)))
+                (assoc :frame? true :depths (:depths layout))
                 (cond-> (seq found) (update :problems into found)))
       (pos? (long (:leftover decoded))) (update :pipeline conj :pvl-err)
       (= 1 (long (:sample-count decoded))) (update :pipeline conj :mcl-err))))
@@ -494,18 +503,17 @@
   (java.util.concurrent.ConcurrentHashMap.))
 
 (defn- layout-of [tags]
-  (let [tags (vec tags)]
-    (or (.get layouts tags)
-        (let [l (field-layout tags)
-              ;; What route asks of a layout on every routed message, once
-              l (if-let [fields (:fields l)]
-                  (let [names (set (map :field fields))]
-                    (assoc l :depths (depths l)
-                           :mandatory? (boolean (and (names :x) (names :y) (some :colour? fields)))))
-                  l)]
-          (when (> (.size layouts) 256) (.clear layouts))
-          (.put layouts tags l)
-          l))))
+  (or (.get layouts tags)
+      (let [l (field-layout tags)
+            ;; What route asks of a layout on every routed message, once
+            l (if-let [fields (:fields l)]
+                (let [names (set (map :field fields))]
+                  (assoc l :depths (depths l)
+                         :mandatory? (boolean (and (names :x) (names :y) (some :colour? fields)))))
+                l)]
+        (when (> (.size layouts) 256) (.clear layouts))
+        (.put layouts tags l)
+        l)))
 
 (defn- route
   "Channel c after a routed configuration in msg, with the problems and
@@ -618,13 +626,12 @@
                   (-> (update :problems conj (problem :config "a message on channel %d, which isn't open: Routing opens a channel (Stream §2.2, Hello §6.3.3 CCErr)"
                                                       channel-id))
                       (update :input conj :cc-err))))
-        {:keys [bytes]} msg
-        ^bytes b bytes
+        ^bytes b (:bytes msg)
         [msg c]
         (cond
           (or void-chunk? closed-channel?) [msg c]
 
-          (#{chunk-wave chunk-frame-samples chunk-frame-first} chunk-type)
+          (data-chunks chunk-type)
           (let [{:keys [problems pipeline accept? void?]} (chunk-checks m c)
                 msg (-> msg (update :problems into problems) (update :pipeline into pipeline))
                 c (cond-> c void? (assoc :open? false :layout nil :pending nil))]
@@ -781,7 +788,7 @@
             s0 (get-in state [:senders sender])
             ;; A message's own timestamp, when it has one that counts (not a
             ;; sequel fragment's)
-            ts (when (and (message-cmds cmd) (>= (alength payload) 8) (< (u8 payload 3) chunk-sequel))
+            ts (when (and (message-cmds cmd) (>= (alength payload) min-total-size) (< (u8 payload 3) chunk-sequel))
                  (u32 payload 4))
             ;; Hello §7.2: a link is timed out by a second without packets.
             ;; Recorded datagrams are judged by when they arrived, but a
@@ -829,7 +836,7 @@
                      (update :problems conj (problem :hello-header "an abort has no payload, this one %d octets (Hello §6.2.3)" (alength payload))))
                    s]
 
-                  (and (nil? parsed) (#{cmd-close cmd-close-ack} cmd) (nil? s))
+                  (and (nil? parsed) (close-cmds cmd) (nil? s))
                   [(-> base (update :problems conj (problem :hello-header "an empty close without a connection (Hello §6.2.2)"))
                        (assoc :empty-close? true))
                    nil]
@@ -911,7 +918,7 @@
    no connection to close, and anything sent after the close are not one."
   [msgs]
   (let [{:keys [cmd empty-close?]} (last msgs)]
-    (boolean (and (#{cmd-close cmd-close-ack} cmd) (not empty-close?)))))
+    (boolean (and (close-cmds cmd) (not empty-close?)))))
 
 (defn- unfinished
   "Problems for the fragmented frames state still waits on the last fragment
@@ -925,6 +932,13 @@
                              (:first-ts pending))}
       (vector? sender) (assoc :address (first sender) :port (second sender))
       (not (vector? sender)) (assoc :port sender))))
+
+(defn unexpected-command
+  "The detail of a problem with cmd, from a sender that may send only
+   commands."
+  [cmd commands]
+  (format "command 0x%02X, but this sender sends only %s"
+          cmd (pr-str (sort (map #(format "0x%02X" %) commands)))))
 
 (defn check
   "What in datagrams ({:address :port :ns :bytes}, in arrival order) breaks
@@ -969,8 +983,7 @@
         sent (fn [{:keys [cmd] :as msg}]
                (if (and commands cmd (not (contains? commands cmd)))
                  (update msg :problems conj
-                         (problem :hello-header "command 0x%02X, but this sender sends only %s"
-                                  cmd (pr-str (sort (map #(format "0x%02X" %) commands)))))
+                         {:rule :hello-header :detail (unexpected-command cmd commands)})
                  msg))]
     (into []
           (remove (comp skip :rule))
@@ -999,11 +1012,11 @@
   (if points
     points
    (when samples
-    (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format :or {xb 16 yb 16 rb 8 gb 8 bb 8}} depths
+    (let [{xb :x yb :y rb :r gb :g bb :b hint-format :hint-format
+           :or {xb absent-xy-bits yb absent-xy-bits
+                rb absent-colour-bits gb absent-colour-bits bb absent-colour-bits}} depths
           xb (long xb) yb (long yb) rb (long rb) gb (long gb) bb (long bb)
           n (count samples)]
-      ;; A loop, not a map over closures: this runs for every frame a unit
-      ;; receives, on its receiving thread
       (loop [i 0 out (transient [])]
         (if (< i n)
           (let [s (nth samples i)
@@ -1012,7 +1025,7 @@
                 dark? (blanked? hint hint-format (when intensities (nth intensities i)))]
             (recur (inc i)
                    (conj! out [(unit-signed (long (nth s 0)) xb) (unit-signed (long (nth s 1)) yb)
-                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 2)) shift) rb))
-                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 3)) shift) gb))
-                               (if dark? 0.0 (unit-unsigned (bit-shift-right (long (nth s 4)) shift) bb))])))
+                               (colour-value (long (nth s 2)) shift rb dark?)
+                               (colour-value (long (nth s 3)) shift gb dark?)
+                               (colour-value (long (nth s 4)) shift bb dark?)])))
           (persistent! out)))))))
