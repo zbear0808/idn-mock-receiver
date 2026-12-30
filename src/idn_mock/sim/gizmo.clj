@@ -32,7 +32,7 @@
   (let [^doubles v (optics/view camera)
         [_ h] (:resolution camera)
         [_ _ depth] (optics/project camera position)
-        k (/ (* 2.0 (double (or depth 1.0)) (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0)))
+        k (/ (* 2.0 (double (or depth 1.0)) (optics/tan-half-fov camera))
              (double h))
         a (* k (double dx)) b (* -1.0 k (double dy))
         [x y z] position]
@@ -48,7 +48,7 @@
   (let [^doubles v (optics/view camera)
         [w h] (:resolution camera)
         w (double w) h (double h)
-        t (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))
+        t (optics/tan-half-fov camera)
         sx (* (- (/ (* 2.0 (double x)) w) 1.0) t (/ w h))
         sy (* (- 1.0 (/ (* 2.0 (double y)) h)) t)
         dir (fn ^double [i] (let [i (long i)] (- (+ (* sx (aget v (* 4 i))) (* sy (aget v (inc (* 4 i))))) (aget v (+ 2 (* 4 i))))))

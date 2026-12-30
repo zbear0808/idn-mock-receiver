@@ -1,7 +1,8 @@
 (ns idn-mock.sim.gizmo-test
   (:require [clojure.test :refer [deftest is testing]]
             [idn-mock.sim.gizmo :as gizmo]
-            [idn-mock.sim.optics :as optics]))
+            [idn-mock.sim.optics :as optics]
+            [idn-mock.sim.scene :as scene]))
 
 (def ^:private camera {:position [3 2 12] :look-at [0 4 0] :fov-deg 60 :resolution [800 450]})
 
@@ -30,7 +31,7 @@
 
 (deftest aim-test
   (testing "the beam goes where the mouse does, for a camera in the audience"
-    (let [end (fn [r] (let [[dx dy dz] ((optics/projector-fn {:rotation r :scan-deg [60 60] :mapping :galvo :zone {}}) 0 0)]
+    (let [end (fn [r] (let [[dx dy dz] ((optics/projector-fn {:rotation r :scan-deg [60 60] :mapping :galvo :zone (:zone scene/projector-defaults)}) 0 0)]
                         (optics/project camera (mapv + [0 3 0] (map #(* 3.0 %) [dx dy dz])))))
           r {:pan 0 :tilt 10 :roll 0}
           [x y] (end r)
