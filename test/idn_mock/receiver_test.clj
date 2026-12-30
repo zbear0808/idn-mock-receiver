@@ -36,19 +36,17 @@
         (let [pkt (reply s)
               b (Arrays/copyOf (.getData pkt) (.getLength pkt))]
           (is (= 44 (alength b)))
-          (is (= [0x11 0 0 7] (mapv #(bit-and (long %) 0xFF) (take 4 b))))
+          (is (= [0x11 0 0 7] (take 4 (octets pkt))))
           (is (= (:port r) (.getPort pkt)))
           (is (= "Bench" (String. b 24 5 "UTF-8")))))
       (testing "a service map request lists one laser service"
         (send! s r (byte-array [0x12 0 0 1]))
-        (let [pkt (reply s)
-              b (Arrays/copyOf (.getData pkt) (.getLength pkt))]
-          (is (= 32 (alength b)))
-          (is (= [0x13 0 0 1 4 24 0 1 1 0x80] (mapv #(bit-and (long %) 0xFF) (take 10 b))))))
+        (let [b (octets (reply s))]
+          (is (= 32 (count b)))
+          (is (= [0x13 0 0 1 4 24 0 1 1 0x80] (take 10 b)))))
       (testing "a ping comes back with its payload"
         (send! s r (byte-array [0x08 0 0 2 1 2 3]))
-        (let [pkt (reply s)]
-          (is (= [0x09 0 0 2 1 2 3] (mapv #(bit-and (long %) 0xFF) (take (.getLength pkt) (.getData pkt)))))))
+        (is (= [0x09 0 0 2 1 2 3] (octets (reply s)))))
       (testing "requests are answered, not recorded as stream datagrams"
         (is (= 3 (count @(:hellos r))))
         (is (= 0 @(:arrived r))))

@@ -25,6 +25,7 @@
 (def ^:const cmd-scan-response 0x11)         ; "Discovery: Result, unit identification and status", IDNCMD_SCAN_RESPONSE
 (def ^:const cmd-servicemap-request 0x12)    ; "Discovery: Ask unit for services", IDNCMD_SERVICEMAP_REQUEST
 (def ^:const cmd-servicemap-response 0x13)   ; "Discovery: Result, map of supported services", IDNCMD_SERVICEMAP_RESPONSE
+(def ^:const cmd-ack-response 0x47)          ; "Acknowledge" (§6.3.3), IDNCMD_RT_ACKNOWLEDGE
 (def ^:const service-type-laser 0x80)        ; Stream §1.2: a standard laser projector
 
 (def ^:const hello-port 7255)                ; Hello §7.1: servers listen on UDP 7255
@@ -67,8 +68,8 @@
   [^ByteBuffer buf cmd {:keys [client-group seq]}]
   (doto buf
     (.put (unchecked-byte cmd))
-    (.put (unchecked-byte (bit-and (long (or client-group 0)) 0x0F)))
-    (.putShort (unchecked-short (or seq 0)))))
+    (.put (unchecked-byte (bit-and (long client-group) 0x0F)))
+    (.putShort (unchecked-short seq))))
 
 (defn- utf8-prefix
   "s's UTF-8 octets, cut to n at a character boundary."
@@ -188,7 +189,7 @@
    latency 0 (both unknown)."
   ^bytes [req {:keys [result input-flags pipeline-flags status-flags]}]
   (let [buf (doto (ByteBuffer/allocate 16) (.order ByteOrder/BIG_ENDIAN))]
-    (header! buf 0x47 req)
+    (header! buf cmd-ack-response req)
     (.put buf (unchecked-byte 12))
     (.put buf (unchecked-byte result))
     (.putShort buf (unchecked-short input-flags))

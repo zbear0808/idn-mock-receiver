@@ -47,6 +47,27 @@
                                                       :kinds [(symbol ns-name "kind")]})
                        (path-of ns-name) (toy-source ns-name kind-id)}))
 
+(defn- addon-dir!
+  "A folder holding an add-on's files as its checkout does: descriptor, and
+   source as namespace ns-name."
+  ^File [descriptor ns-name source]
+  (let [dir (temp-dir)
+        f (io/file dir (path-of ns-name))]
+    (spit (io/file dir "idn-mock-addon.edn") (pr-str descriptor))
+    (io/make-parents f)
+    (spit f source)
+    dir))
+
+(defn- with-classpath-dir
+  "(f loader) with dir on the thread's classpath, through loader."
+  [^File dir f]
+  (let [thread (Thread/currentThread)
+        before (.getContextClassLoader thread)
+        loader (java.net.URLClassLoader. (into-array java.net.URL [(.toURL (.toURI dir))]) before)]
+    (.setContextClassLoader thread loader)
+    (try (f loader)
+         (finally (.setContextClassLoader thread before)))))
+
 (defn- only [statuses] (first (filter :source statuses)))
 
 (deftest loads-a-jar-from-the-folder-test
@@ -128,22 +149,14 @@
 
 (deftest addons-on-the-classpath-test
   (testing "a descriptor on the classpath loads, as an add-on run from its checkout does"
-    (let [dir (temp-dir)
-          _ (spit (io/file dir "idn-mock-addon.edn") (pr-str {:id :acme/cp-addon :kinds '[acme.cp.unit/kind]}))
-          _ (io/make-parents (io/file dir (path-of "acme.cp.unit")))
-          _ (spit (io/file dir (path-of "acme.cp.unit")) (toy-source "acme.cp.unit" :acme/cp-toy))
-          loader (java.net.URLClassLoader. (into-array java.net.URL [(.toURL (.toURI dir))])
-                                           (.getContextClassLoader (Thread/currentThread)))
-          thread (Thread/currentThread)
-          before (.getContextClassLoader thread)]
-      (.setContextClassLoader thread loader)
-      (try
-        (let [s (first (filter #(= :acme/cp-addon (:id %)) (addons/load-all! {:dir (temp-dir)})))]
-          (is (= :loaded (:state s)))
-          (is (= [:acme/cp-toy] (:kinds s))))
-        (finally
-          (.setContextClassLoader thread before)
-          (kinds/unregister! :acme/cp-toy))))))
+    (try
+      (with-classpath-dir (addon-dir! {:id :acme/cp-addon :kinds '[acme.cp.unit/kind]}
+                                      "acme.cp.unit" (toy-source "acme.cp.unit" :acme/cp-toy))
+        (fn [_]
+          (let [s (first (filter #(= :acme/cp-addon (:id %)) (addons/load-all! {:dir (temp-dir)})))]
+            (is (= :loaded (:state s)))
+            (is (= [:acme/cp-toy] (:kinds s))))))
+      (finally (kinds/unregister! :acme/cp-toy)))))
 
 (deftest the-guide-shows-the-toy-kind-test
   ;; A Windows checkout's line ends are CRLF
@@ -188,21 +201,14 @@
     (is (not (contains? (kinds/ids) :acme/nilvar-good)) "nothing registered")))
 
 (deftest a-failed-classpath-addon-leaves-the-loader-open-test
-  (let [dir (temp-dir)
-        _ (spit (io/file dir "idn-mock-addon.edn") (pr-str {:id :acme/cp-fail :kinds '[acme.cpfail.unit/kind]}))
-        _ (io/make-parents (io/file dir (path-of "acme.cpfail.unit")))
-        ;; :idn is taken: the add-on fails
-        _ (spit (io/file dir (path-of "acme.cpfail.unit")) (toy-source "acme.cpfail.unit" :idn))
-        _ (spit (io/file dir "keep.txt") "still here")
-        loader (java.net.URLClassLoader. (into-array java.net.URL [(.toURL (.toURI dir))])
-                                         (.getContextClassLoader (Thread/currentThread)))
-        thread (Thread/currentThread)
-        before (.getContextClassLoader thread)]
-    (.setContextClassLoader thread loader)
-    (try
-      (is (= :failed (:state (first (filter #(= :acme/cp-fail (:id %)) (addons/load-all! {:dir (temp-dir)}))))))
-      (is (some? (.getResource loader "keep.txt")) "the classpath's loader isn't the add-on's to close")
-      (finally (.setContextClassLoader thread before)))))
+  ;; :idn is taken: the add-on fails
+  (let [dir (addon-dir! {:id :acme/cp-fail :kinds '[acme.cpfail.unit/kind]}
+                        "acme.cpfail.unit" (toy-source "acme.cpfail.unit" :idn))]
+    (spit (io/file dir "keep.txt") "still here")
+    (with-classpath-dir dir
+      (fn [^ClassLoader loader]
+        (is (= :failed (:state (first (filter #(= :acme/cp-fail (:id %)) (addons/load-all! {:dir (temp-dir)}))))))
+        (is (some? (.getResource loader "keep.txt")) "the classpath's loader isn't the add-on's to close")))))
 
 (deftest a-failed-jar-lets-go-of-its-file-test
   ;; The loader reads its jar through uncached connections, so closing it
