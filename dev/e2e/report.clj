@@ -174,8 +174,21 @@
         {:n n :mean (ms (/ (areduce a i acc 0.0 (+ acc (aget a i))) n))
          :min (ms (aget a 0)) :p50 (q 0.5) :p95 (q 0.95) :p99 (q 0.99) :p99.9 (q 0.999) :max (ms (aget a (dec n)))}))))
 
-(defn- gaps [times]
-  (map (fn [[a b]] [a b]) (partition 2 1 times)))
+(defn- usual-ns
+  "The p50 of xs, in ns, as dist rounds it; 0 of none."
+  ^double [xs]
+  (* 1e6 (double (or (:p50 (dist xs)) 0))))
+
+(defn- spans
+  "The time from each of times to the next: {:at-ns :ns :from-ns :to-ns},
+   :at-ns when it ended and :ns how long it was."
+  [times]
+  (map (fn [[a b]] {:at-ns b :ns (- (long b) (long a)) :from-ns a :to-ns b}) (partition 2 1 times)))
+
+(defn- gaps
+  "The ns from each of times to the next."
+  [times]
+  (map :ns (spans times)))
 
 (defn overlap
   "How long of [from, to) the pauses (sorted, none overlapping) covered, in
@@ -210,9 +223,11 @@
   (let [r (Random. 1)]
     (vec (repeatedly 200 #(* (if (.nextBoolean r) 1 -1) (+ 1000000000 (long (* 14e9 (.nextDouble r)))))))))
 
-(defn- paused?
-  [index from to]
-  (<= (long enough-ns) (long (first (overlap index from to)))))
+(defn- in-pause
+  "A cause for explain: did the pauses of index (pause-index) take long
+   enough of a moment's time?"
+  [index]
+  (fn [{:keys [from-ns to-ns]}] (<= (long enough-ns) (long (first (overlap index from-ns to-ns))))))
 
 (defn moments
   "The worst of xs (maps with :at-ns and :ns), one a second: those over
@@ -257,13 +272,13 @@
   [fed arrivals drawn sim-pauses run latency-ns threshold-ns]
   (let [slow (long-array (sort (map :arrivedNs (filter #(> (- (:decodedNs %) (:arrivedNs %)) 2000000) arrivals))))
         starts (long-array (sort (map :startNs drawn)))
-        usual (long (* 1e6 (double (or (:p50 (dist (map (fn [[a b]] (- (long b) (long a))) (gaps starts)))) 0))))
+        usual (long (usual-ns (gaps starts)))
         ms (moments (for [{:keys [arrivedNs takenNs leftNs fixture]} fed]
                       {:at-ns arrivedNs :ns (- (long latency-ns) (long leftNs)) :fixture fixture
                        :from-ns (- (long arrivedNs) (long near-ns)) :to-ns takenNs})
                     threshold-ns)]
     (explain ms run
-             [[:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]
+             [[:gc-sim (in-pause sim-pauses)]
               [:decode-late (fn [{:keys [from-ns to-ns]}]
                               (let [i (first-at-or-after slow from-ns)]
                                 (and (< i (alength slow)) (<= (aget slow i) (long to-ns)))))]
@@ -278,8 +293,8 @@
    usual, as the mock got them, and why. No buffer covers them."
   [arrivals ticks sends app-pauses sim-pauses run]
   (let [by (vals (group-by (juxt :fixture :fromPort) arrivals))
-        spans (mapcat (fn [as] (map (fn [[a b]] {:at-ns b :ns (- (long b) (long a)) :from-ns a :to-ns b}) (gaps (map :arrivedNs as)))) by)
-        usual (long (* 1e6 (double (or (:p50 (dist (map :ns spans))) 0))))
+        between (mapcat (fn [as] (spans (map :arrivedNs as))) by)
+        usual (long (usual-ns (map :ns between)))
         late? (fn [times] (let [times (long-array (sort times))]
                             (fn [{:keys [from-ns to-ns]}]
                               (loop [i (max 1 (first-at-or-after times (- (long from-ns) 5000000)))]
@@ -288,23 +303,23 @@
         send-late (update-vals (group-by :tick sends) (fn [ss] (reduce max (map #(- (long (:sentNs %)) (long (:takenNs %))) ss))))
         ordered (long-array (sort (map :takenNs sends)))
         by-time (vec (sort-by :takenNs sends))]
-    (explain (moments spans (long (* 1.5 usual))) run
-             [[:gc-app (fn [{:keys [from-ns to-ns]}] (paused? app-pauses from-ns to-ns))]
+    (explain (moments between (long (* 1.5 usual))) run
+             [[:gc-app (in-pause app-pauses)]
               [:tick-late (late? (map :startNs ticks))]
               [:send-late (fn [{:keys [from-ns to-ns]}]
                             (loop [i (first-at-or-after ordered from-ns)]
                               (when (and (< i (alength ordered)) (< (aget ordered i) (long to-ns)))
                                 (or (> (long (get send-late (:tick (nth by-time i)) 0)) 5000000) (recur (inc i))))))]
-              [:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]])))
+              [:gc-sim (in-pause sim-pauses)]])))
 
 (defn image-spikes
   "The gaps between images longer than one and a half of the usual, and
    why."
   [drawn sim-pauses run]
-  (let [spans (map (fn [[a b]] {:at-ns b :ns (- (long b) (long a)) :from-ns a :to-ns b}) (gaps (sort (map :imageNs drawn))))
-        usual (long (* 1e6 (double (or (:p50 (dist (map :ns spans))) 0))))]
-    (explain (moments spans (long (* 1.5 usual))) run
-             [[:gc-sim (fn [{:keys [from-ns to-ns]}] (paused? sim-pauses from-ns to-ns))]])))
+  (let [between (spans (sort (map :imageNs drawn)))
+        usual (long (usual-ns (map :ns between)))]
+    (explain (moments between (long (* 1.5 usual))) run
+             [[:gc-sim (in-pause sim-pauses)]])))
 
 ;; The report
 
@@ -312,7 +327,7 @@
   "How many are missing from gaps, in ns: a gap of three of the usual is
    two."
   [gap-ns]
-  (let [usual (* 1e6 (double (or (:p50 (dist gap-ns)) 0)))]
+  (let [usual (usual-ns gap-ns)]
     (if (pos? usual)
       (reduce + (map #(max 0 (dec (Math/round (/ (double %) usual)))) gap-ns))
       0)))
@@ -338,9 +353,8 @@
         used (map #(- latency-ns (long (:leftNs %))) fed)
         sim-pauses (since :start-ns from to (:pauses sim)) app-pauses (since :start-ns from to (:pauses app))
         sim-index (pause-index (:pauses sim)) app-index (pause-index (:pauses app))
-        between (fn [times] (map (fn [[a b]] (- (long b) (long a))) (gaps times)))
-        arrival-gaps (mapcat (fn [as] (between (map :arrivedNs as))) (vals (group-by (juxt :fixture :fromPort) arrivals)))
-        image-gaps (between (sort (map :imageNs images)))
+        arrival-gaps (mapcat (fn [as] (gaps (map :arrivedNs as))) (vals (group-by (juxt :fixture :fromPort) arrivals)))
+        image-gaps (gaps (sort (map :imageNs images)))
         undrawn (filter #(and (:arrival %) (not (:drawn %))) rows)
         empty-frame? (fn [row] (< (long (:points (:arrival row))) 2))
         shown (into {} (map (juxt :render :shownNs)) (:shown sim))
@@ -365,7 +379,7 @@
                     :late (count (filter #(= 1 (:late %)) fed))
                     :needed-more-than (into (sorted-map) (map (fn [ms] [ms (count (filter #(> (long %) (* 1000000 (long ms))) used))]))
                                    [5 8 10 12 15 20 25 30 40])}
-           :gaps {:ticks (dist (between (map :startNs ticks))) :arrivals (dist arrival-gaps) :images (dist image-gaps)}
+           :gaps {:ticks (dist (gaps (map :startNs ticks))) :arrivals (dist arrival-gaps) :images (dist image-gaps)}
            :missed {:arrivals (missed arrival-gaps) :images (missed image-gaps)}
            :spikes {:buffer (spike (buffer-spikes fed arrivals images sim-index [from to] latency-ns 8000000))
                     :arrivals (spike (arrival-spikes arrivals ticks sends app-index sim-index [from to]))
