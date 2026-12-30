@@ -54,20 +54,22 @@
     (let [cut (let [i (.lastIndexOf s " " (int caption-width))] (if (pos? i) i caption-width))]
       (into [(subs s 0 cut)] (wrap-line (str "  " (str/triml (subs s cut))))))))
 
+(defn- problem-count [n]
+  (str n (if (= 1 n) " problem" " problems")))
+
 (defn caption
   "The lines that tell all about stream k from its state; label gives the
    first (an IDN channel's by default)."
   ([k s] (caption idn/stream-label k s))
-  ([label k {:keys [points fps frames depths closed? fragmented? problems] :as s}]
+  ([label k {:keys [points frames depths closed? fragmented? problems] :as s}]
    (->> (cond-> [(label k s)
-                 (str (count points) " points  " (format "%.1f fps" (double (or fps 0.0))) "  " (or frames 0) " frames"
+                 (str (count points) " points  " (format "%.1f fps" (session/fps s)) "  " (or frames 0) " frames"
                       (when fragmented? "  (fragmented)"))]
           (:buffer s) (into (buffer/lines (:buffer s)))
           depths (conj (str "XY " (:x depths) " bit, RGB " (:r depths) " bit"))
           (= :closed closed?) (conj (str "closed" (when-let [why (:dark-reason s)] (str ": " why))))
           (= :timed-out closed?) (conj (str "timed out: " (or (:dark-reason s) "nothing for 1 s")))
-          (seq problems) (conj (str (count problems) (if (= 1 (count problems)) " problem" " problems")
-                                    ", last: " (:detail (peek problems)))))
+          (seq problems) (conj (str (problem-count (count problems)) ", last: " (:detail (peek problems)))))
         (mapcat wrap-line)
         vec)))
 
@@ -180,23 +182,28 @@
            (str " · " (:name o))))
        (when (and k (next ks)) (str " #" (inc (.indexOf ^java.util.List ks k))))))
 
-(defn- tile [{:keys [session *ui entries]} {:keys [id opts]} k side solo?]
+(defn- tile-heading [{:keys [session *ui]} id k side]
+  (let [stream #(stream-of session id k)]
+    {:fx/type :h-box
+     :alignment :center-left :spacing 8 :pref-height tile-head :max-width side
+     :children [(live-label {:style-class ["label"] :min-width 0}
+                            #(tile-name (session/entry session id) (get-in @*ui [:stream-keys id]) k (stream)))
+                {:fx/type :region :h-box/hgrow :always}
+                (live-label {:style-class ["label" "problem-count"] :min-width :use-pref-size}
+                            #(let [n (count (:problems (stream)))]
+                               (if (zero? n) "" (problem-count n))))
+                (live-label {:style-class ["label" "quiet"] :min-width :use-pref-size}
+                            #(let [s (stream)]
+                               (if (and s (not (:closed? s))) (format "%.0f fps" (session/fps s)) "")))]}))
+
+(defn- tile [{:keys [session *ui entries] :as app} {:keys [id opts]} k side solo?]
   {:fx/type :v-box
    :fx/key [id k]
    :on-mouse-clicked (fn [^MouseEvent ev]
                        (if (= 2 (.getClickCount ev))
                          (swap! *ui assoc :solo (when-not solo? [id k]))
                          (swap! *ui assoc :selected id)))
-   :children [{:fx/type :h-box
-               :alignment :center-left :spacing 8 :pref-height tile-head :max-width side
-               :children [(live-label {:style-class ["label"] :min-width 0} #(tile-name (session/entry session id) (get-in @*ui [:stream-keys id]) k (stream-of session id k)))
-                          {:fx/type :region :h-box/hgrow :always}
-                          (live-label {:style-class ["label" "problem-count"] :min-width :use-pref-size}
-                                      #(let [n (count (:problems (stream-of session id k)))]
-                                         (case n 0 "" 1 "1 problem" (str n " problems"))))
-                          (live-label {:style-class ["label" "quiet"] :min-width :use-pref-size}
-                                      #(let [s (stream-of session id k)]
-                                         (if (and s (not (:closed? s))) (format "%.0f fps" (double (or (:fps s) 0.0))) "")))]}
+   :children [(tile-heading app id k side)
               (pulsing {:fx/type :canvas :width side :height side
                         :style-class ["stream"]
                         :user-data (if (next entries) [(:name opts) k] k)}
@@ -287,39 +294,42 @@
   ;; An app opened from the Finder doesn't have the shell's PATH
   ["ffmpeg" "/opt/homebrew/bin/ffmpeg" "/usr/local/bin/ffmpeg"])
 
+(defn- render-on-gpu!
+  "render-video!'s work, on the GPU's thread. look is laid over the scene's
+   camera; cancel is an atom, true to stop."
+  [{:keys [session *ui] :as app} render! {:keys [path out ffmpeg look cancel]}]
+  (try
+    (let [n (render! {:scene (update (session/scene-for session path) :camera merge look)
+                      :recording (str path) :out (str out) :ffmpeg ffmpeg
+                      :on-frame (fn [done total]
+                                  (swap! *ui update :rendering #(when % (assoc % :done done :total total)))
+                                  (not @cancel))})]
+      (reset! (:*notice session)
+              (if @cancel
+                {:text "Rendering cancelled"}
+                {:text (str "Rendered " n " frames to " out) :reveal (str out)})))
+    (catch Throwable t (fail! app (str "Rendering failed: " (.getMessage t))))
+    (finally (swap! *ui dissoc :rendering)
+             (sync-3d! app))))
+
 (defn- render-video!
   "Render the recording at path to out, from where the 3D view looks. The
    GPU is one renderer's at a time, so the 3D view closes meanwhile."
-  [{:keys [session *ui ^ExecutorService gpu] :as app} path out]
-  (let [render! (try (requiring-resolve 'idn-mock.sim.main/render-video!) (catch java.io.FileNotFoundException _ nil))
-        available? (when render! (requiring-resolve 'idn-mock.sim.video/ffmpeg-available?))]
-    (if-not render!
-      (fail! app "This build can't render: it has no GPU code")
-      (let [cancel (atom false)
-            ffmpeg (or (some #(when (available? %) %) ffmpegs) "ffmpeg")
-            {:keys [camera-of ctx]} (:view-3d @*ui)
-            look (when ctx (camera-of ctx))]
-        (swap! *ui assoc :rendering {:out (str out) :done 0 :total 1 :cancel cancel})
-        (sync-3d! app)
-        (.execute gpu
-                  (fn []
-                    (try
-                      (let [scene (update (session/scene-for session path) :camera merge look)
-                            n (render! {:scene scene :recording (str path) :out (str out) :ffmpeg ffmpeg
-                                        :on-frame (fn [done total]
-                                                    (swap! *ui update :rendering #(when % (assoc % :done done :total total)))
-                                                    (not @cancel))})]
-                        (reset! (:*notice session)
-                                (if @cancel
-                                  {:text "Rendering cancelled"}
-                                  {:text (str "Rendered " n " frames to " out) :reveal (str out)})))
-                      (catch Throwable t (fail! app (str "Rendering failed: " (.getMessage t))))
-                      (finally (swap! *ui dissoc :rendering)
-                               (sync-3d! app)))))))))
+  [{:keys [*ui ^ExecutorService gpu] :as app} path out]
+  (if-let [render! (try (requiring-resolve 'idn-mock.sim.main/render-video!) (catch java.io.FileNotFoundException _ nil))]
+    (let [available? (requiring-resolve 'idn-mock.sim.video/ffmpeg-available?)
+          cancel (atom false)
+          ffmpeg (or (some #(when (available? %) %) ffmpegs) "ffmpeg")
+          {:keys [camera-of ctx]} (:view-3d @*ui)
+          look (when ctx (camera-of ctx))]
+      (swap! *ui assoc :rendering {:out (str out) :done 0 :total 1 :cancel cancel})
+      (sync-3d! app)
+      (.execute gpu #(render-on-gpu! app render! {:path path :out out :ffmpeg ffmpeg :look look :cancel cancel})))
+    (fail! app "This build can't render: it has no GPU code")))
 
 (defn- ask-render! [app window path]
   (when-let [out (choose-file window :save "Render to" ["Video" ".mp4"]
-                              (io/file (str (str/replace (str path) #"\.idnrec$" "") ".mp4")))]
+                              (session/file-beside path ".mp4"))]
     (render-video! app path out)))
 
 (defn- toggle-recording! [{:keys [session recording]}]
@@ -368,14 +378,21 @@
 
 ;; The settings
 
+(def ^:private restarts
+  "The hint of a setting that isn't :live?."
+  "Enter applies it, and restarts this DAC.")
+
 (defn- text-of ^String [^ActionEvent e]
   (str/trim (.getText ^TextField (.getSource e))))
+
+(defn- field-label [text]
+  {:fx/type :label :text text :style-class ["label" "quiet"] :min-width 74 :pref-width 74})
 
 (defn- field [label control hint]
   (let [tip (when hint {:fx/type :tooltip :text hint :wrap-text true :max-width 320})]
     {:fx/type :h-box
      :alignment :center-left :spacing 8
-     :children [(cond-> {:fx/type :label :text label :style-class ["label" "quiet"] :min-width 74 :pref-width 74}
+     :children [(cond-> (field-label label)
                   tip (assoc :tooltip tip))
                 (assoc control :h-box/hgrow :always)]}))
 
@@ -405,29 +422,30 @@
                                 (fn [t] (if-let [n (parse-long t)] (set-it! n) (fail! app (str label " is a whole number, not \"" t "\""))))))
              (text-field (name key) value (when (= :file type) "a file")
                          (fn [t] (set-it! (when (seq t) t)))))
-           (if live? hint (str (when hint (str hint " ")) "Enter applies it, and restarts this DAC.")))))
+           (if live? hint (str (when hint (str hint " ")) restarts)))))
+
+(defn- number-field
+  "The field of the number at path in projector p, lo to hi; tip names it."
+  [{:keys [session] :as app} p [path tip lo hi]]
+  {:fx/type :text-field
+   :h-box/hgrow :always
+   :min-width 0 :pref-width 50
+   :id (str/join "-" (map #(if (keyword? %) (name %) %) path))
+   :text (str/replace (format "%.2f" (double (get-in p path))) #"\.?0+$" "")
+   :tooltip {:fx/type :tooltip :text tip}
+   :on-action (fn [e]
+                (let [n (parse-double (text-of e))]
+                  (if (and n (<= (double lo) (double n)) (<= (double n) (double hi)))
+                    (do (session/mark! session)
+                        (session/place! session (session/fixture p) #(assoc-in % path n)))
+                    (fail! app (str tip " is a number from " lo " to " hi)))))})
 
 (defn- numbers-field
-  "Fields for the numbers at ks of projector p."
-  [{:keys [session] :as app} p label parts]
-  (let [k (session/fixture p)]
-    {:fx/type :h-box
-     :alignment :center-left :spacing 5
-     :children (into [{:fx/type :label :text label :style-class ["label" "quiet"] :min-width 74 :pref-width 74}]
-                     (for [[path tip lo hi] parts
-                           :let [v (double (get-in p path))]]
-                       {:fx/type :text-field
-                        :h-box/hgrow :always
-                        :min-width 0 :pref-width 50
-                        :id (str/join "-" (map #(if (keyword? %) (name %) %) path))
-                        :text (let [t (format "%.2f" v)] (str/replace t #"\.?0+$" ""))
-                        :tooltip {:fx/type :tooltip :text tip}
-                        :on-action (fn [e]
-                                     (let [n (parse-double (text-of e))]
-                                       (if (and n (<= (double lo) (double n)) (<= (double n) (double hi)))
-                                         (do (session/mark! session)
-                                             (session/place! session k #(assoc-in % path n)))
-                                         (fail! app (str tip " is a number from " lo " to " hi)))))}))}))
+  "A row of number-fields of projector p, one for each of parts."
+  [app p label parts]
+  {:fx/type :h-box
+   :alignment :center-left :spacing 5
+   :children (into [(field-label label)] (map #(number-field app p %)) parts)})
 
 (defn- disclosure [{:keys [*ui open]} k title]
   {:fx/type :button
@@ -438,9 +456,18 @@
    :style "-fx-padding: 5 0 5 0;"
    :on-action (fn [_] (swap! *ui update :open #((if (% k) disj conj) % k)))})
 
+(defn- projectors-of [projectors id]
+  (filterv #(= id (first (session/fixture %))) projectors))
+
+(defn- shown-projector
+  "Which of mine, a unit's projectors, the settings are of: service's, or
+   the first."
+  [mine service]
+  (or (some #(when (= service (second (session/fixture %))) %) mine) (first mine)))
+
 (defn- projector-fields [{:keys [*ui service projectors open] :as app} id]
-  (let [mine (filterv #(= id (first (session/fixture %))) projectors)
-        p (or (some #(when (= service (second (session/fixture %))) %) mine) (first mine))]
+  (let [mine (projectors-of projectors id)
+        p (shown-projector mine service)]
     (cond-> [(disclosure app :projector "Projector")]
       (and p (open :projector))
       (into (cond->> [(numbers-field app p "Position m" [[[:position 0] "Right" -1000 1000] [[:position 1] "Up" -1000 1000] [[:position 2] "Towards the audience" -1000 1000]])
@@ -455,10 +482,28 @@
                                                               (swap! *ui assoc :service (second (session/fixture q)))))}
                                        nil)))))))
 
+(defn- unit-fields
+  "The fields of unit e's options: those every unit has, then its kind's.
+   Those that change while it runs have :live? in their metadata."
+  [{:keys [session] :as app} {:keys [id opts] :as e}]
+  (let [kind (rig/kind-of opts)]
+    (concat
+     [(field "Type" {:fx/type :label :text (if kind (:name kind) (str (:kind opts)))} nil)
+      (field "Name" (text-field "name" (:name opts) "" #(if (seq %) (change! app id {:name %}) (fail! app "A DAC has a name"))) restarts)
+      (field "Port" (text-field "port" (:port opts) ""
+                                (fn [t]
+                                  (let [n (parse-long t)]
+                                    (if (and n (<= 0 (long n)) (<= (long n) 65535))
+                                      (change! app id {:port n})
+                                      (fail! app (str "A port is 0 to 65535, not \"" t "\""))))))
+             restarts)
+      (field "Outputs" (text-field "outputs" (str/join ", " (map :name (session/outputs opts))) ""
+                                   (fn [t] (session/do! session #(session/change! session id {:services (session/output-names opts t)}))))
+             (str "A name for each laser it drives, with commas between. " restarts))]
+     (for [o (:options kind)] (with-meta (option-field app e o) {:live? (:live? o)})))))
+
 (defn- settings [{:keys [session *ui recording open] :as app} {:keys [id opts error] :as e}]
-  (let [kind (rig/kind-of opts)
-        restarts "Enter applies it, and restarts this DAC."
-        fixed? (some? recording)]
+  (let [fixed? (some? recording)]
     {:fx/type :v-box
      ;; A unit's fields are its own: another's don't keep what was typed
      :fx/key id
@@ -482,20 +527,7 @@
                {:fx/type :button :id "retry" :text "Try again" :disable fixed? :on-action (fn [_] (change! app id {}))}]
               [])
             (into (map #(cond-> % (and fixed? (not (:live? (meta %)))) (assoc :disable true)))
-                  (concat
-                   [(field "Type" {:fx/type :label :text (if kind (:name kind) (str (:kind opts)))} nil)
-                    (field "Name" (text-field "name" (:name opts) "" #(if (seq %) (change! app id {:name %}) (fail! app "A DAC has a name"))) restarts)
-                    (field "Port" (text-field "port" (:port opts) ""
-                                              (fn [t]
-                                                (let [n (parse-long t)]
-                                                  (if (and n (<= 0 (long n)) (<= (long n) 65535))
-                                                    (change! app id {:port n})
-                                                    (fail! app (str "A port is 0 to 65535, not \"" t "\""))))))
-                           restarts)
-                    (field "Outputs" (text-field "outputs" (str/join ", " (map :name (session/outputs opts))) ""
-                                                 (fn [t] (session/do! session #(session/change! session id {:services (session/output-names opts t)}))))
-                           (str "A name for each laser it drives, with commas between. " restarts))]
-                   (for [o (:options kind)] (with-meta (option-field app e o) {:live? (:live? o)}))))
+                  (unit-fields app e))
             (into (projector-fields app id))
             (conj (disclosure app :details "Details"))
             (cond-> (open :details)
@@ -513,6 +545,25 @@
 (defn- show-view! [{:keys [*ui] :as app} view]
   (swap! *ui assoc :view view)
   (sync-3d! app))
+
+(defn- more-menu [{:keys [session *ui no-3d recording rendering] :as app}]
+  {:fx/type :menu-button
+   :id "more" :text "⋯"
+   :items [{:fx/type :menu-item :text "Render a recording…" :disable (or (some? rendering) (some? no-3d))
+            :on-action (fn [_]
+                         (let [w (window-of *ui)]
+                           (when-let [f (choose-file w :open "Render a recording" ["Recording" ".idnrec"] (session/new-recording-file))]
+                             (ask-render! app w f))))}
+           {:fx/type :separator-menu-item}
+           {:fx/type :menu-item :text "Open a setup or scene…" :disable (some? recording)
+            :on-action (fn [_]
+                         (when-let [f (choose-file (window-of *ui) :open "Open a setup or scene" ["Scene" ".edn"] nil)]
+                           (swap! *ui assoc :selected nil)
+                           (session/do! session #(session/open! session f))))}
+           {:fx/type :menu-item :text "Save the setup as…"
+            :on-action (fn [_]
+                         (when-let [f (choose-file (window-of *ui) :save "Save the setup" ["Scene" ".edn"] (io/file "setup.edn"))]
+                           (session/do! session #(session/save-as! session f))))}]})
 
 (defn- top-bar [{:keys [session *ui view no-3d recording rendering] :as app}]
   (let [segment (fn [id text place no]
@@ -537,23 +588,7 @@
                                        #(if-let [{:keys [started-ns]} @(:*recording session)]
                                           (str "■  " (clock (quot (- (System/nanoTime) (long started-ns)) 1000000000)))
                                           "●  Record"))}
-                 {:fx/type :menu-button
-                  :id "more" :text "⋯"
-                  :items [{:fx/type :menu-item :text "Render a recording…" :disable (or (some? rendering) (some? no-3d))
-                           :on-action (fn [_]
-                                        (let [w (window-of *ui)]
-                                          (when-let [f (choose-file w :open "Render a recording" ["Recording" ".idnrec"] (session/new-recording-file))]
-                                            (ask-render! app w f))))}
-                          {:fx/type :separator-menu-item}
-                          {:fx/type :menu-item :text "Open a setup or scene…" :disable (some? recording)
-                           :on-action (fn [_]
-                                        (when-let [f (choose-file (window-of *ui) :open "Open a setup or scene" ["Scene" ".edn"] nil)]
-                                          (swap! *ui assoc :selected nil)
-                                          (session/do! session #(session/open! session f))))}
-                          {:fx/type :menu-item :text "Save the setup as…"
-                           :on-action (fn [_]
-                                        (when-let [f (choose-file (window-of *ui) :save "Save the setup" ["Scene" ".edn"] (io/file "setup.edn"))]
-                                          (session/do! session #(session/save-as! session f))))}]}]}}))
+                 (more-menu app)]}}))
 
 (defn- slider [id label lo hi value on-change]
   [{:fx/type :label :text label :style-class ["label" "quiet"] :min-width :use-pref-size}
@@ -619,15 +654,15 @@
              :stylesheets [css]
              :on-key-pressed (fn [ev] (on-key! app ev))
              :root (cond-> {:fx/type :border-pane
-                    :left (dac-list app)
-                    :center {:fx/type :border-pane
-                             :min-width 0 :min-height 0
-                             :top (top-bar app)
-                             :center (middle app)
-                             :bottom {:fx/type :v-box
-                                      :children (cond-> []
-                                                  (and (= :3d view) (not rendering)) (conj (bar-3d app))
-                                                  notice (conj (notice-bar app notice)))}}}
+                            :left (dac-list app)
+                            :center {:fx/type :border-pane
+                                     :min-width 0 :min-height 0
+                                     :top (top-bar app)
+                                     :center (middle app)
+                                     :bottom {:fx/type :v-box
+                                              :children (cond-> []
+                                                          (and (= :3d view) (not rendering)) (conj (bar-3d app))
+                                                          notice (conj (notice-bar app notice)))}}}
                      e (assoc :right {:fx/type :v-box :children [(settings app e)]}))}}))
 
 ;; The 3D view, opened and closed off the FX thread
@@ -637,38 +672,46 @@
   []
   ((requiring-resolve 'idn-mock.sim.preview/window-view)))
 
+(defn- close-3d! [{:keys [session *ui]} {:keys [close! ctx]}]
+  (swap! *ui update :view-3d dissoc :ctx)
+  (close! ctx)
+  (session/close-feed! session))
+
+(defn- why-no-3d [t]
+  (if (instance? java.io.FileNotFoundException t)
+    "this build has no GPU code"
+    ;; A failure to load is wrapped in the compiler's
+    (let [^Throwable root (last (take-while some? (iterate ex-cause t)))]
+      (or (.getMessage root) (str root)))))
+
+(defn- open-3d!
+  "Open the 3D view, or show Scope and say why not."
+  [{:keys [session *ui]}]
+  (try
+    (let [{:keys [open!] :as fns} (resolve-3d)
+          ctx (open! session (:camera-state @*ui)
+                     {:select! (fn [[id service]] (swap! *ui assoc :selected id :service service))})]
+      (swap! *ui assoc :camera-state (:camera-state ctx) :view-3d (assoc fns :ctx ctx)))
+    (catch Throwable t
+      (session/close-feed! session)
+      (let [why (why-no-3d t)]
+        (binding [*out* *err*] (println "3D isn't available:" why))
+        (swap! *ui assoc :view :scope :no-3d why)
+        (reset! (:*notice session) {:text (str "3D isn't available: " why)})))))
+
 (defn- sync-3d!
   "Open or close the 3D view to match what the window shows: it holds the GPU,
    and decodes every unit's frames a second time, only while it's seen."
-  [{:keys [session *ui ^ExecutorService gpu]}]
+  [{:keys [*ui ^ExecutorService gpu] :as app}]
   (when-not (.isShutdown gpu)
-   (.execute gpu
-            (fn []
-              (let [{:keys [view rendering showing view-3d no-3d]} @*ui
-                    wanted? (and showing (= :3d view) (not rendering) (not no-3d))
-                    ctx (:ctx view-3d)]
-                (cond
-                  (and ctx (not wanted?))
-                  (do (swap! *ui update :view-3d dissoc :ctx)
-                      ((:close! view-3d) ctx)
-                      (session/close-feed! session))
-
-                  (and wanted? (not ctx))
-                  (try
-                    (let [{:keys [open!] :as fns} (resolve-3d)
-                          ctx (open! session (:camera-state @*ui)
-                                     {:select! (fn [[id service]] (swap! *ui assoc :selected id :service service))})]
-                      (swap! *ui assoc :camera-state (:camera-state ctx) :view-3d (assoc fns :ctx ctx)))
-                    (catch Throwable t
-                      (session/close-feed! session)
-                      (let [why (if (instance? java.io.FileNotFoundException t)
-                                  "this build has no GPU code"
-                                  ;; A failure to load is wrapped in the compiler's
-                                  (let [^Throwable root (last (take-while some? (iterate ex-cause t)))]
-                                    (or (.getMessage root) (str root))))]
-                        (binding [*out* *err*] (println "3D isn't available:" why))
-                        (swap! *ui assoc :view :scope :no-3d why)
-                        (reset! (:*notice session) {:text (str "3D isn't available: " why)}))))))))))
+    (.execute gpu
+              (fn []
+                (let [{:keys [view rendering showing view-3d no-3d]} @*ui
+                      wanted? (and showing (= :3d view) (not rendering) (not no-3d))
+                      ctx (:ctx view-3d)]
+                  (cond
+                    (and ctx (not wanted?)) (close-3d! app view-3d)
+                    (and wanted? (not ctx)) (open-3d! app)))))))
 
 ;; Opening
 
@@ -676,8 +719,7 @@
   "Tell the 3D view which projector is selected: the settings' one."
   [{:keys [view-3d selected service projectors]}]
   (when-let [ctx (:ctx view-3d)]
-    (let [mine (filter #(= selected (first (session/fixture %))) projectors)
-          p (or (some #(when (= service (second (session/fixture %))) %) mine) (first mine))]
+    (let [p (shown-projector (projectors-of projectors selected) service)]
       ((:select! view-3d) ctx (when p (session/fixture p))))))
 
 (defn- entry-view [e] (select-keys e [:id :opts :error]))
@@ -701,6 +743,23 @@
                    (swap! *ui assoc-in [:stream-keys id] (open-keys new old)))))
     (swap! *ui assoc-in [:stream-keys id] (open-keys @streams {}))))
 
+(defn- follow-units!
+  "Show the units of the rig's entries es: watch the streams of those that
+   started, and forget those that stopped. *watched is {id unit} of those
+   watched."
+  [*ui *watched es]
+  (locking *watched
+    (let [now (rig/units-by-id es)]
+      (doseq [[id unit] @*watched :when (not (identical? unit (get now id)))]
+        (remove-watch (:streams unit) ::viewer)
+        (swap! *ui update :stream-keys dissoc id))
+      (doseq [[id unit] now :when (not (identical? unit (get @*watched id)))]
+        (watch-streams! *ui id unit))
+      (reset! *watched now)
+      (swap! *ui (fn [ui]
+                   (cond-> (assoc ui :entries (mapv entry-view es))
+                     (not-any? #(= (:selected ui) (:id %)) es) (assoc :selected nil)))))))
+
 (defn show!
   "Open the window on x: a session, or units already started (a receiver, or
    idn-mock.units' map), which aren't stopped with it. on-close is called
@@ -715,27 +774,16 @@
         *ui (atom nil)
         gpu (Executors/newSingleThreadExecutor
              (reify ThreadFactory (newThread [_ r] (doto (Thread. r "idn-mock-3d") (.setDaemon true)))))
+        app {:session session :*ui *ui :gpu gpu}
         *watched (atom {})
-        follow! (fn [es]
-                  (locking *watched
-                    (let [now (into {} (keep (fn [{:keys [id unit]}] (when unit [id unit]))) es)]
-                      (doseq [[id unit] @*watched :when (not (identical? unit (get now id)))]
-                        (remove-watch (:streams unit) ::viewer)
-                        (swap! *ui update :stream-keys dissoc id))
-                      (doseq [[id unit] now :when (not (identical? unit (get @*watched id)))]
-                        (watch-streams! *ui id unit))
-                      (reset! *watched now)
-                      (swap! *ui (fn [ui]
-                                   (cond-> (assoc ui :entries (mapv entry-view es))
-                                     (not-any? #(= (:selected ui) (:id %)) es) (assoc :selected nil)))))))
-        watches [[entries follow!]
+        watches [[entries #(follow-units! *ui *watched %)]
                  [(:*scene session) (fn [s] (swap! *ui merge (scene-view s)))]
                  [(:*recording session) (fn [r] (swap! *ui assoc :recording (when r true)))]
                  [(:*notice session) (fn [n] (swap! *ui assoc :notice n))]]
         renderer (fx/create-renderer :middleware (fx/wrap-map-desc root))]
-    (reset! *ui (merge {:title "IDN Mock Receiver"
+    (reset! *ui (merge app
+                       {:title "IDN Mock Receiver"
                         :css (str (io/resource "idn_mock/window.css"))
-                        :session session :*ui *ui :gpu gpu
                         :showing true :on-close on-close
                         :view view :no-3d (:no-3d session)
                         :selected nil :open #{} :size [900 600] :guides? true}
@@ -750,10 +798,10 @@
     (fx/mount-renderer *ui renderer)
     ;; Once the window is drawn: cljfx requires each control's namespace as it
     ;; first draws one, and would wait for the 3D view's to load
-    (Platform/runLater #(sync-3d! {:session session :*ui *ui :gpu gpu}))
+    (Platform/runLater #(sync-3d! app))
     (fn []
       (swap! *ui assoc :showing false)
-      (sync-3d! {:session session :*ui *ui :gpu gpu})
+      (sync-3d! app)
       (.shutdown gpu)
       (.awaitTermination gpu 10 TimeUnit/SECONDS)
       (doseq [[a _] watches] (remove-watch a ::viewer))

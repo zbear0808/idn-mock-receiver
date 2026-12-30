@@ -72,7 +72,7 @@
             (is (nil? (:unit a)))
             (is (string? (:error a)))
             (is (= (+ port 1) (:port (:unit b))) "the others start"))
-          (is (= 1 (count (:units (rig/running r))))))))
+          (is (= 1 (count (keep :unit @(:entries r))))))))
     (testing "and tried again once it's free"
       (let [held (hold port)]
         (with-rig [r (start! [{}] {:port port})]
