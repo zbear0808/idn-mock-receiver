@@ -198,8 +198,9 @@
   (vec (for [i (range 1 9)] {:name (str "Laser " i)})))
 
 (defn restore!
-  "The session kept in file, or one of first-specs when there is none, saved there as it changes. A file that can't be read is
-   put aside, as FILE.bad."
+  "The session kept in file, or one of first-specs when there is none,
+   saved there as it changes. A file that can't be read is put aside, as
+   FILE.bad."
   [file defaults]
   (let [^File file (io/file file)
         [setup problem] (when (.exists file)
@@ -214,8 +215,8 @@
 
 (defn do!
   "Run (f) on the session's thread. What it throws is the session's
-   notice; when it's done, an older error is gone. Returns a promise of true, or
-   false when it threw."
+   notice; when it's done, an older error is gone. Returns a promise of
+   true, or false when it threw."
   [{:keys [*notice ^ScheduledExecutorService worker]} f]
   (let [done (promise)]
     (.execute worker (fn []
@@ -280,9 +281,6 @@
 
 ;; The scene
 
-(defn projector [{:keys [*scene]} k]
-  (some #(when (= k (fixture %)) %) (:projectors @*scene)))
-
 (defn mark!
   "Remember where the projectors are, for undo!: before a drag, or a value
    that is typed."
@@ -324,7 +322,7 @@
         lock (Object.)
         follow! (fn [entries]
                   (locking lock
-                    (let [now (into {} (keep (fn [{:keys [id unit]}] (when unit [id unit]))) entries)]
+                    (let [now (rig/units-by-id entries)]
                       (doseq [[id unit] @started :when (not (identical? unit (get now id)))]
                         ;; Restarted: its new hook has cleared the old one away
                         (when-not (contains? now id) (live/stop-unit! feed id))
@@ -353,10 +351,15 @@
   ^File []
   (home-file "recordings" (str (.format (LocalDateTime/now) (DateTimeFormatter/ofPattern "yyyy-MM-dd HH.mm.ss")) ".idnrec")))
 
+(defn file-beside
+  "The file beside the recording at path that has ext for its .idnrec."
+  ^File [path ext]
+  (io/file (str (str/replace (str path) #"\.idnrec$" "") ext)))
+
 (defn- scene-file-of
   "The scene kept beside a recording, as its units and projectors were."
   ^File [path]
-  (io/file (str (str/replace (str path) #"\.idnrec$" "") ".scene.edn")))
+  (file-beside path ".scene.edn"))
 
 (defn record!
   "Record what the running units receive to path."
@@ -399,6 +402,11 @@
       :else (throw (ex-info (str "The recording's DACs aren't in this setup, and there is no " (.getName beside) " beside it")
                             {:path (str path)})))))
 
+(defn fps
+  "Stream s's frames a second, 0 until it has had two."
+  ^double [s]
+  (double (or (:fps s) 0.0)))
+
 (defn status
   "Entry e for the list: {:state :waiting, :live, :problem or :failed,
    :text}."
@@ -412,7 +420,7 @@
       (if (empty? live)
         {:state :waiting :text (if (seq streams) "dark" "waiting")}
         {:state (if (some #(seq (:problems %)) live) :problem :live)
-         :text (format "%.0f fps" (double (reduce (fn [a s] (max (double a) (double (or (:fps s) 0.0)))) 0.0 live)))}))))
+         :text (format "%.0f fps" (double (reduce (fn [a s] (max (double a) (fps s))) 0.0 live)))}))))
 
 (defn close!
   "Stop everything and save. The units of of-units are whoever's started
