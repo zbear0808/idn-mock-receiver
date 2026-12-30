@@ -67,8 +67,7 @@
    the masks is blanked; then x and y are clipped to -1..1, as a DAC does
    (shown? is :clipped when they were). The keystone's [kx ky] makes the
    height grow with x and the width with y."
-  [{:keys [scale offset rotate-deg keystone flip-x? flip-y? masks]
-    :or {scale [1 1] offset [0 0] rotate-deg 0 keystone [0 0]}}]
+  [{:keys [scale offset rotate-deg keystone flip-x? flip-y? masks]}]
   (let [[sx sy] (map double scale)
         [ox oy] (map double offset)
         [kx ky] (map double keystone)
@@ -134,8 +133,7 @@
    doesn't show, 1 when it does, 2 when it was clipped. The same arithmetic
    in the same order, so the same doubles."
   ^Beam [{:keys [rotation scan-deg mapping]
-          {:keys [scale offset rotate-deg keystone flip-x? flip-y? masks]
-           :or {scale [1 1] offset [0 0] rotate-deg 0 keystone [0 0]}} :zone}]
+          {:keys [scale offset rotate-deg keystone flip-x? flip-y? masks]} :zone}]
   (let [[sx sy] (map double scale)
         [ox oy] (map double offset)
         [kx ky] (map double keystone)
@@ -214,20 +212,24 @@
                    sz uz (- fz) 0
                    (- (dot s position)) (- (dot u position)) (dot f position) 1])))
 
+(defn tan-half-fov
+  "The tangent of half the camera's vertical :fov-deg: half the image's
+   height, a metre away."
+  ^double [{:keys [fov-deg]}]
+  (Math/tan (/ (rad (double fov-deg)) 2.0)))
+
 (defn projection
   "A perspective projection to WebGPU's clip space (z in 0..1) for the
-   vertical :fov-deg and the aspect of :resolution, near and far planes in
-   metres (column-major double[16])."
-  (^doubles [camera] (projection camera 0.05 1000.0))
-  (^doubles [{:keys [fov-deg resolution]} near far]
-   (let [[w h] resolution
-         aspect (/ (double w) (double h))
-         f (/ 1.0 (Math/tan (/ (rad (double fov-deg)) 2.0)))
-         near (double near) far (double far)]
-     (double-array [(/ f aspect) 0 0 0
-                    0 f 0 0
-                    0 0 (/ far (- near far)) -1
-                    0 0 (/ (* near far) (- near far)) 0]))))
+   vertical :fov-deg and the aspect of :resolution, near and far planes at
+   0.05 m and 1 km (column-major double[16])."
+  ^doubles [{[w h] :resolution :as camera}]
+  (let [aspect (/ (double w) (double h))
+        f (/ 1.0 (tan-half-fov camera))
+        near 0.05 far 1000.0]
+    (double-array [(/ f aspect) 0 0 0
+                   0 f 0 0
+                   0 0 (/ far (- near far)) -1
+                   0 0 (/ (* near far) (- near far)) 0])))
 
 (defn projector
   "A function of a point in the room to where it lands on the camera's

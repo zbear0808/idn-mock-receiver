@@ -160,12 +160,18 @@
        (number-in (conj path :scanner :colour-shift-us) (:colour-shift-us scanner) -1e5 1e5)
        (number-in (conj path :latency-ms) latency-ms 0 60000)))))
 
+(defn fixture
+  "[unit-name service-id] of what feeds projector p (a fixture of
+   idn-mock.sim.replay)."
+  [p]
+  [(get-in p [:unit :name]) (get-in p [:unit :service])])
+
 (defn- rig-problems [projectors]
   (let [ps (filter map? projectors)
         dup (fn [f] (->> (map f ps) (remove nil?) frequencies (filter #(< 1 (long (val %)))) (map key)))]
     (concat
      (for [n (dup :name)] (problem [:projectors] "two projectors named %s" (pr-str n)))
-     (for [[u s] (dup #(when (map? (:unit %)) [(get-in % [:unit :name]) (get-in % [:unit :service])]))]
+     (for [[u s] (dup #(when (map? (:unit %)) (fixture %)))]
        (problem [:projectors] "unit %s service %s feeds two projectors" (pr-str u) s))
      (for [[u ports] (group-by first (distinct (keep #(when (get-in % [:unit :port]) [(get-in % [:unit :name]) (get-in % [:unit :port])]) ps)))
            :when (< 1 (count ports))]
@@ -224,8 +230,8 @@
                      options (apply merge (keep #(get-in % [:unit :options]) ps))]]
            (cond-> (merge options
                           {:name n
-                    :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? (long i))})
-                                                ps))})
+                           :services (vec (map-indexed (fn [i p] {:id (get-in p [:unit :service]) :name (:name p) :default? (zero? (long i))})
+                                                       ps))})
              port (assoc :port port)
              (and kind (not= :idn kind)) (assoc :kind kind))))))
 
@@ -233,4 +239,4 @@
   "{[unit-name service-id] projector}: which projector each unit's service
    feeds (the fixtures of idn-mock.sim.replay)."
   [{:keys [projectors]}]
-  (into {} (map (fn [p] [[(get-in p [:unit :name]) (get-in p [:unit :service])] p])) projectors))
+  (into {} (map (juxt fixture identity)) projectors))
