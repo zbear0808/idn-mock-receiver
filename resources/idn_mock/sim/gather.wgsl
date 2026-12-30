@@ -328,6 +328,11 @@ fn fs_gather(@builtin(position) position: vec4f) -> @location(0) vec4f {
       }
     }
 
+    // Where the beams enter the box matters only for a projector outside it
+    let o = maps[pi].origin.xyz;
+    let outside = any(o < frame.box_min.xyz) || any(o > frame.box_max.xyz);
+    let off_axis = (ray - axis.xyz * cr) / max(sr, 1e-6);
+
     let row0 = i32(grid.y);
     var sum = vec3f(0.0);
     loop {
@@ -351,7 +356,11 @@ fn fs_gather(@builtin(position) position: vec4f) -> @location(0) vec4f {
       // not (point - o) / t, which is nothing over nothing where the ray
       // passes through the projector
       let scattering = frame.haze.x * density_at(point) * phase(-cos(th_r - th));
-      let transmittance = exp(-frame.haze.y * (t + s));
+      // Only what's in the box is haze (beams.wgsl's haze_path): the ray's
+      // from span.x, the beam's from where it enters
+      var entry = 0.0;
+      if (outside) { entry = min(box_span(o, axis.xyz * cos(th) + off_axis * sin(th)).x, t); }
+      let transmittance = exp(-frame.haze.y * (t - entry + s - span.x));
       sum += v.rgb * (scattering * transmittance);
     }
     total += (maps[pi].red.rgb * sum.r + maps[pi].green.rgb * sum.g + maps[pi].blue.rgb * sum.b) / d;

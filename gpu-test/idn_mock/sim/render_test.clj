@@ -123,6 +123,32 @@
         far (column (render far-scene [(samples 0 0 0 2)]) 160)]
     (is (< (Math/abs (- 2.0 (/ near far))) 0.05) (str "near " near ", far " far))))
 
+(deftest clear-air-takes-no-light-test
+  ;; Outside the haze box nothing is lost: moving the camera or the
+  ;; projector back through clear air leaves only the 1/distance, however
+  ;; the beams are drawn (steps, sweeps, pieces, strips, gathered)
+  (let [thick (-> base (assoc-in [:haze :density] 0.05) (assoc-in [:haze :albedo] 0.5)
+                  (assoc-in [:haze :box] {:min [-20 -10 -5] :max [20 20 5]}))
+        back (assoc-in thick [:camera :position] [0 3 20])
+        far-off (assoc-in thick [:projectors 0 :position] [-60 3 0])
+        n 9
+        sweep {:n n :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
+               :x (double-array n) :y (double-array (for [i (range n)] (- (* 0.12 (/ i (double (dec n)))) 0.06)))
+               :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))}]
+    (doseq [[how opts pieces] [["per pixel" {:lowres-sweep-px 0} nil] ["in pieces" {:lowres-sweep-px 0} 16]
+                               ["in strips" {:strips? true} nil] ["gathered" {:method :gather} nil]]]
+      (let [r (render/renderer (merge {:width w :height h} opts))]
+        (try
+          (binding [*r* r *pieces* pieces]
+            (doseq [[what smp] [["a still beam" (samples 0 0 0 2)] ["a sweep" sweep]]]
+              (testing (str what ", " how)
+                (let [light (fn [s] (/ (reduce + (map #(column (render s [smp]) %) (range 156 165))) 9.0))
+                      here (light thick)]
+                  (is (pos? here))
+                  (is (< (Math/abs (- 2.0 (/ here (light back)))) 0.08) "the camera twice as far, 10 m more of it clear")
+                  (is (< (Math/abs (- 1.0 (/ here (light far-off)))) 0.05) "the projector 30 m farther off")))))
+          (finally (render/close! r)))))))
+
 ;; Step 7: the realism
 
 (defn- same? [^floats a ^floats b] (java.util.Arrays/equals a b))

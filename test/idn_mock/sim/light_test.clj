@@ -17,6 +17,9 @@
     (is (< (Math/abs (- 1.0 (sphere-integral #(light/phase % 0.75 0.1)))) 2e-3)))
   (testing "g > 0 scatters forward"
     (is (< 10 (/ (light/henyey-greenstein 1.0 0.75) (light/henyey-greenstein -1.0 0.75)))))
+  (testing "the mix scatters more straight back than to the side, far less than forward"
+    (is (< 2 (/ (light/phase -1.0 0.75 0.1) (light/phase 0.0 0.75 0.1)) 5))
+    (is (< 10 (/ (light/phase 1.0 0.75 0.1) (light/phase -1.0 0.75 0.1)))))
   (testing "g 0 is the same every way, 1/(4 pi)"
     (is (< (Math/abs (- (/ 1 (* 4 Math/PI)) (light/henyey-greenstein 0.3 0.0))) 1e-12))))
 

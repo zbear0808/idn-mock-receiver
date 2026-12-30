@@ -55,8 +55,11 @@
     (/ (- 1.0 g2) (* 4.0 Math/PI (Math/pow (Math/max 1e-12 (- (+ 1.0 g2) (* 2.0 g cos-t))) 1.5)))))
 
 (def ^:const back-lobe-g
-  ;; The second lobe that keeps beams seen from behind them visible
-  -0.3)
+  ;; Droplets scatter more straight back than to the side. With the default
+  ;; back-scatter of 0.1 this gives 0.067 per steradian at 180 degrees, as
+  ;; Mie theory does for droplets about 2 um across (0.07; index 1.44, 532
+  ;; nm); real haze fluid varies. beams.wgsl's phase has the same number
+  -0.55)
 
 (defn phase
   "The haze's phase function: a forward lobe of g, and back-scatter of it

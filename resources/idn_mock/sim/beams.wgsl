@@ -96,6 +96,13 @@ fn box_span(o: vec3f, d: vec3f) -> vec2f {
   return select(vec2f(0.0), vec2f(near, far), far > near);
 }
 
+// How many metres of haze the light goes through: along the beam to t from
+// where it enters the box (entry, box_span's x), then from the point there
+// to the camera, dist away along to_cam. The air outside the box is clear
+fn haze_path(t: f32, entry: f32, point: vec3f, to_cam: vec3f, dist: f32) -> f32 {
+  return max(t - entry, 0.0) + min(box_span(point, to_cam).y, dist);
+}
+
 fn to_screen(c: vec4f) -> vec2f {
   let ndc = c.xy / c.w;
   return vec2f((ndc.x + 1.0) * 0.5 * frame.viewport.x, (1.0 - ndc.y) * 0.5 * frame.viewport.y);
@@ -519,11 +526,11 @@ fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
   return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-6), 1.5));
 }
 
-// The forward lobe, and a little back-scatter so beams seen from behind
-// still show (idn-mock.sim.light/phase)
+// The forward lobe, and a little back-scatter, a droplet's towards where
+// the light came from (idn-mock.sim.light/phase, back-lobe-g)
 fn phase(cos_theta: f32) -> f32 {
   let b = frame.haze.w;
-  return (1.0 - b) * henyey_greenstein(cos_theta, frame.haze.z) + b * henyey_greenstein(cos_theta, -0.3);
+  return (1.0 - b) * henyey_greenstein(cos_theta, frame.haze.z) + b * henyey_greenstein(cos_theta, -0.55);
 }
 
 // The noise texture's fractal value noise at p (in its first octave's
@@ -768,7 +775,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4f {
   let to_cam = normalize(cam - point);
   let scattering = frame.haze.x * density_at(point) * phase(dot(dir, to_cam));
   // Lost on the way, at the mean density (the noise isn't integrated)
-  let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
+  let transmittance = exp(-frame.haze.y * haze_path(t, span.x, point, to_cam, distance(cam, point)));
   let along = scattering * transmittance / (s * sin_alpha);
 
   return vec4f(in.light * (along * across * frame.viewport.w), 1.0);
@@ -1036,7 +1043,7 @@ fn along_of(o: vec3f, d: vec3f, l: Line, u: vec2f, a: f32, beam: vec2f) -> vec2f
   let lens = length(cross(to_cam, d));
   let clamped = max(lens, 0.01 * s);
   let scattering = frame.haze.x * density_at(point) * phase(dot(d, to_cam / s));
-  let transmittance = exp(-frame.haze.y * (t + s));
+  let transmittance = exp(-frame.haze.y * haze_path(t, box_span(o, d).x, point, to_cam / s, s));
   let sigma = max(0.5 * (beam.x + beam.y * t) / (s * frame.viewport.z), select(0.6, -frame.kernel.y * dot(to_cam, frame.forward.xyz) / s, COMPACT));
   return vec2f(scattering * transmittance * lens / clamped, sigma);
 }
@@ -1590,7 +1597,7 @@ fn fs_strips(in: StripVaryings) -> @location(0) vec4f {
 
   let to_cam = normalize(cam - point);
   let scattering = frame.haze.x * density_at(point) * phase(dot(dir, to_cam));
-  let transmittance = exp(-frame.haze.y * (t + distance(cam, point)));
+  let transmittance = exp(-frame.haze.y * haze_path(t, span.x, point, to_cam, distance(cam, point)));
   let along = scattering * transmittance / (s * sin_alpha);
 
   return vec4f(in.light.rgb * (along * across * frame.viewport.w), 1.0);
