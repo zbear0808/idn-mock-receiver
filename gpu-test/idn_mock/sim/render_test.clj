@@ -127,6 +127,25 @@
         two (total (render (assoc-in base [:projectors 0 :power-w] {:r 2.0 :g 2.0 :b 2.0}) [(samples 0 0 0 2)]))]
     (is (< (Math/abs (- 2.0 (/ two one))) 1e-3) "twice the power, twice the light")))
 
+(deftest more-projectors-than-it-began-with-test
+  ;; A renderer of its own: another test's frame may have grown *r*
+  (let [r (render/renderer {:width w :height h})
+        lit (fn [n lit-one extra]
+              ;; n projectors in one place, one of them drawing
+              (binding [*r* r]
+                (total (render (update base :projectors (fn [[p]] (vec (repeat n p))))
+                               (for [i (range n)] (if (= i lit-one) sweep (samples 0 0 0 0)))
+                               extra))))]
+    (try
+      (doseq [method [:scatter :gather]]
+        (testing method
+          (let [one (lit 1 0 {:method method})]
+            (is (pos? one))
+            (doseq [n [64 65 200]]
+              (is (< (Math/abs (- 1.0 (/ (lit n (dec n) {:method method}) one))) 1e-3)
+                  (str "the last of " n " is lit as one alone"))))))
+      (finally (render/close! r)))))
+
 (deftest a-fan-is-its-beams-test
   ;; A sweep over the shutter carries the light of still beams spread evenly
   ;; over the same angles, each for its share of the time

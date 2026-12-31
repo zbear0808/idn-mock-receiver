@@ -244,7 +244,14 @@
   (or compact
       (beam-pipelines ctx st (gpu/shader ctx "beams.wgsl, compact kernel" (beams-source true)) ", compact kernel")))
 
-(defn- setup [{:keys [width height max-projectors format] :as opts}]
+(def ^:private ^:const first-projectors
+  ;; Projectors a renderer has room for as it starts; it grows for more
+  64)
+
+(defn- projectors-buffer [ctx n]
+  (gpu/buffer ctx "projectors" (* (long n) (long projector-octets)) #{:storage :copy-dst}))
+
+(defn- setup [{:keys [width height format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
             (gpu/close ctx)
@@ -309,7 +316,8 @@
             :frame-buffer (gpu/buffer ctx "frame" frame-octets #{:uniform :copy-dst})
             :low-frame-buffer (gpu/buffer ctx "frame, half size" frame-octets #{:uniform :copy-dst})
             :low low :low-view low-view
-            :projector-buffer (gpu/buffer ctx "projectors" (* (long max-projectors) projector-octets) #{:storage :copy-dst})
+            :projector-buffer (projectors-buffer ctx first-projectors)
+            :projector-capacity first-projectors
             :beams (beam-pipelines ctx {:bgl bgl :listed-layout listed-layout :list-layout list-layout} module "")
             :piece-indices (index-buffer ctx "piece indices" (piece-indices))
             :strip-indices (index-buffer ctx "strip indices" (strip-indices))
@@ -400,7 +408,7 @@
   [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists? :support-sigmas :method :strips?])
 
 (def ^:private renderer-defaults
-  {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0 :pass-lists? true
+  {:format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0 :pass-lists? true
    ;; gather.wgsl's BINS: rows of theta a projector's block, one bit each of
    ;; a mask (32 at most). The stress rig's N = 32 frame at 8 is within
    ;; 4/255 of 32's and the gather pass 22% faster (09-performance.md): the
@@ -410,8 +418,8 @@
    :gather-column-px 2.0})
 
 (defn renderer
-  "A renderer for frames of width x height. opts: :max-projectors (64),
-   :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
+  "A renderer for frames of width x height. opts: :format of the frames,
+   :rgba8unorm (the default) or :bgra8unorm (what
    JavaFX's images take), :timeout-ms how long a frame may take on the GPU
    before it's given up (10 s: live, a frame that slow is a hang; offline,
    a big rig's 1080p frame can take longer), :lowres-sweep-px the width
@@ -1225,6 +1233,26 @@
                                        :vertex "vs_full" :fragment "fs_gather"
                                        :targets [{:format :rgba32float :blend :additive}]})}))
 
+(defn- gather-maps-buffer
+  "The maps' buffer for n projectors, and the splat's bind group with it."
+  [{:keys [ctx]} {:keys [splat-bgl params] :as g} n]
+  (let [maps (gpu/buffer ctx "gather maps" (* (long n) (long map-octets)) #{:storage :copy-dst})]
+    (assoc g :maps maps :map-capacity n
+           :splat-group (gpu/bind-group ctx "gather splat" splat-bgl [{:binding 0 :buffer maps} {:binding 1 :buffer params}]))))
+
+(defn- gather-room
+  "The gather g with room for projectors maps, rows of the atlas and masks."
+  [st g projectors rows masks]
+  (let [more-maps? (> (long projectors) (long (:map-capacity g)))]
+    (if (or more-maps? (> (long rows) (long (:rows g))) (> (long masks) (long (:mask-capacity g))))
+      (gather-targets st
+                      (if more-maps?
+                        (do (gpu/release! (:maps g) (:splat-group g))
+                            (gather-maps-buffer st g (* 2 (long projectors))))
+                        g)
+                      (max (long rows) (long (:rows g))) (max (long masks) (long (:mask-capacity g))))
+      g)))
+
 (defn- gather-setup
   "The gather's buffers, its levels' compute pipelines and the layouts its
    render pipelines take (gather-pipelines), made the first time a frame
@@ -1243,16 +1271,14 @@
                                                             {:binding 2 :visibility #{:compute} :storage-texture :rgba32float}
                                                             {:binding 3 :visibility #{:compute} :buffer :storage}
                                                             {:binding 4 :visibility #{:compute} :buffer :uniform}])
-        maps (gpu/buffer ctx "gather maps" (* (long (:max-projectors opts)) (long map-octets)) #{:storage :copy-dst})
         params (gpu/buffer ctx "gather params" 16 #{:uniform :copy-dst})
         counts (gpu/buffer ctx "gather counts" 16 #{:uniform :copy-dst})
         mip-layout (gpu/pipeline-layout ctx "gather levels" [mip-bgl])
-        g {:gather-bgl gather-bgl :mip-bgl mip-bgl :maps maps :params params :counts counts
+        g {:gather-bgl gather-bgl :mip-bgl mip-bgl :params params :counts counts
            :clear (gpu/compute-pipeline ctx {:label "gather masks clear" :module mip-module :layout mip-layout :entry "clear"})
            :build (gpu/compute-pipeline ctx {:label "gather levels" :module mip-module :layout mip-layout :entry "build"})
-           :splat-bgl splat-bgl
-           :splat-group (gpu/bind-group ctx "gather splat" splat-bgl [{:binding 0 :buffer maps} {:binding 1 :buffer params}])}]
-    (gather-targets st g (* 4 (long (:gather-bins opts))) 4096)))
+           :splat-bgl splat-bgl}]
+    (gather-targets st (gather-maps-buffer st g first-projectors) (* 4 (long (:gather-bins opts))) 4096)))
 
 (defn- render!
   "Draws job's frame and has it copied to where read-ldr reads it; returns
@@ -1268,7 +1294,7 @@
    Bloom, the tone map and the read-back are the same either way."
   [{:keys [ctx ^WGPUBuffer piece-indices ^WGPUBuffer strip-indices hdr-view ldr ldr-view ldr-readback
            list-params ^WGPUBuffer list-draws strip-list-params ^WGPUBuffer strip-list-draws
-           tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
+           tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view bloom opts] :as st}
    {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?]
     :or {rolling-s 0.0 time-s 0.0 frame-number 0 merge? true} :as job}]
   (let [opt (fn [k] (if (contains? job k) (get job k) (get opts k)))
@@ -1284,11 +1310,17 @@
         m (long (or m 0))
         ;; Grown before the draws below take its bind groups
         st (assoc st :pack-buffer data :strips-pack-buffer (or strip-data (:strips-pack-buffer st)))
-        st (if (or (> n (long (:capacity st))) (> m (long (:strip-capacity st))))
-             (do (apply gpu/release! (:steps-buffer st) (:strips-buffer st) (:group st) (:low-group st)
-                        (:list-group st) (:list-compute-group st) (:strip-list-group st) (:strip-list-compute-group st)
-                        (concat (:list-buffers st) (:strip-list-buffers st)))
-                 (merge st (make-steps-buffer ctx st (max (long (:capacity st)) (* 2 n)) (max (long (:strip-capacity st)) (* 2 m)))))
+        more-projectors? (> (count projectors) (long (:projector-capacity st)))
+        st (if (or more-projectors? (> n (long (:capacity st))) (> m (long (:strip-capacity st))))
+             (let [st (if more-projectors?
+                        (let [room (* 2 (count projectors))]
+                          (gpu/release! (:projector-buffer st))
+                          (assoc st :projector-buffer (projectors-buffer ctx room) :projector-capacity room))
+                        st)]
+               (apply gpu/release! (:steps-buffer st) (:strips-buffer st) (:group st) (:low-group st)
+                      (:list-group st) (:list-compute-group st) (:strip-list-group st) (:strip-list-compute-group st)
+                      (concat (:list-buffers st) (:strip-list-buffers st)))
+               (merge st (make-steps-buffer ctx st (max (long (:capacity st)) (* 2 n)) (max (long (:strip-capacity st)) (* 2 m)))))
              st)
         low (low-size opts)
         wide-px (:lowres-sweep-px opts)
@@ -1370,10 +1402,7 @@
         gm (when gather?
              (gather-maps camera projectors (or low (:resolution camera)) opts))
         st (if-let [{:keys [rows masks]} gm]
-             (let [g (:gather st)]
-               (assoc st :gather (if (or (> (long rows) (long (:rows g))) (> (long masks) (long (:mask-capacity g))))
-                                   (gather-targets st g (max (long rows) (long (:rows g))) (max (long masks) (long (:mask-capacity g))))
-                                   g)))
+             (update st :gather #(gather-room st % (count projectors) rows masks))
              st)
         st (if (and gather? (not (get-in st [:gather :pipelines compact?])))
              (assoc-in st [:gather :pipelines compact?] (gather-pipelines st (:gather st) compact?))
@@ -1395,7 +1424,7 @@
     (when strip-lists?
       ;; Strips: wide ones to the half size (4); indexed draws of 24
       (gpu/write-buffer! ctx strip-list-params 0 (four-ints m (bit-or (if low 1 0) 4) 24 24)))
-    (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
+    (gpu/write-buffer! ctx (:projector-buffer st) 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
     (when (pos? m) (gpu/write-buffer! ctx (:strips-buffer st) 0 strip-data))
     (when gm

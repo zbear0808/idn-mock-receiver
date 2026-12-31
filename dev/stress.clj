@@ -458,8 +458,8 @@
   ;; main one ignores them
   (atom {}))
 
-(defn- renderer [n [width height] fmt]
-  (render/renderer (merge {:width width :height height :max-projectors (max 64 (long n)) :format fmt
+(defn- renderer [[width height] fmt]
+  (render/renderer (merge {:width width :height height :format fmt
                            :timestamps? true}
                           @renderer-opts)))
 
@@ -470,7 +470,7 @@
   "Frames one after another, each part timed: a map of medians."
   [n size {:keys [frames warmup parallel?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :rgba8unorm)
+        r (renderer size :rgba8unorm)
         timings (some-> (resolve 'idn-mock.sim.render/last-timings) deref)
         total (+ (long warmup) (long frames))]
     (try
@@ -505,7 +505,7 @@
   "sim render's pipeline (idn-mock.sim.main/render-video!): frames a second."
   [n [width height :as size] {:keys [frames warmup parallel? ffmpeg?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :rgba8unorm)
+        r (renderer size :rgba8unorm)
         total (+ (long warmup) (long frames))
         w (cond ffmpeg?
                 (video/writer {:ffmpeg "ffmpeg" :width width :height height :fps 30 :crf 16
@@ -541,7 +541,7 @@
   "sim preview's render loop, uncapped, BGRA: frames a second."
   [n size {:keys [frames warmup parallel?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :bgra8unorm)
+        r (renderer size :bgra8unorm)
         total (+ (long warmup) (long frames))
         period (long (/ 1e9 60))
         shutter (film/shutter-ns (get-in f [:scene :camera]))]
