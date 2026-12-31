@@ -86,7 +86,7 @@
                   (let [{:keys [last-ns fps] :as s} (get streams k)
                         s (cond-> (assoc s :messages (inc (long (:messages s 0))))
                             (:routed-service msg) (assoc :service-id (:routed-service msg) :closed? nil)
-                            (seq problems) (assoc :problems (into (vec (take-last 20 (:problems s))) problems))
+                            (seq problems) (api/add-problems problems)
                             (:fragments msg) (assoc :fragmented? true)
                             frame?
                             (assoc :points (wire/points msg)

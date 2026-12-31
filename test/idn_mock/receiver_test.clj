@@ -107,6 +107,17 @@
       (is (= [] @(:errors r)))
       (finally (.close s) (rx/stop! r)))))
 
+(deftest keeps-the-last-20-problems-test
+  (let [r (rx/start!)
+        s (net/sender)
+        stream #(some-> @(:streams r) first val)]
+    (try
+      ;; Each skips sequence numbers: a problem each
+      (dotimes [i 30] (net/send! s r (p/frame-packet (* 5 (inc i)) 0 (* i 1000) (p/dot 0.1))))
+      (is (rx/wait-for! #(= 30 (:frames (stream))) 2000))
+      (is (= 20 (count (:problems (stream)))))
+      (finally (.close s) (rx/stop! r)))))
+
 (deftest a-silent-sender-goes-dark-test
   ;; Hello §7.2: the link times out after a second
   (let [r (rx/start!)
