@@ -8,11 +8,14 @@
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
             [idn-mock.sim.main :as sim]
+            [idn-mock.sim.render :as render]
             [idn-mock.sim.scene :as scene]
             [idn-mock.sim.video :as video]
             [idn-mock.units :as units])
   (:import [java.io File]
+           [java.lang ProcessHandle]
            [java.net DatagramSocket]
+           [java.util.concurrent ArrayBlockingQueue]
            [javax.imageio ImageIO]))
 
 (def ^:private scene-file "docs/scenes/example.edn")
@@ -97,6 +100,45 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ffmpeg exited"
                               (sim/render-video! {:scene scene-file :recording @recorded :out (str out) :fps 10
                                                   :resolution [64 36] :to 0.5 :crf "not a number"})))))))
+
+(defn- ffmpegs
+  "The ffmpegs this process has running."
+  []
+  (filter #(str/ends-with? (.orElse (.command (.info ^ProcessHandle %)) "") "ffmpeg")
+          (iterator-seq (.iterator (.descendants (ProcessHandle/current))))))
+
+(deftest a-failed-render-leaves-no-ffmpeg-test
+  (if-not (video/ffmpeg-available? "ffmpeg")
+    (println "ffmpeg isn't installed: a-failed-render-leaves-no-ffmpeg-test skipped")
+    (let [out (io/file (temp-dir) "show.mp4")
+          render! #(sim/render-video! {:scene scene-file :recording @recorded :out (str out) :fps 10
+                                       :resolution [64 36] :to 0.5})
+          broken (fn [& _] (throw (ex-info "broken" {})))]
+      (testing "when a frame fails"
+        (with-redefs [render/frame-pipelined! broken]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken" (render!))))
+        (is (empty? (ffmpegs))))
+      (testing "when the renderer can't start"
+        (with-redefs [render/renderer broken]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken" (render!))))
+        (is (empty? (ffmpegs))))
+      (testing "so the same file can be rendered again"
+        (is (= 5 (render!)))
+        (is (= 5 (frames out)))))))
+
+(deftest the-last-job-isnt-lost-test
+  ;; The producer puts its last job and ends just as a wait for one runs out
+  (let [producer (promise)
+        polls (atom 0)
+        jobs (proxy [ArrayBlockingQueue] [3]
+               (poll [_ _]
+                 (if (= 1 (swap! polls inc))
+                   (do (deliver producer nil) nil)
+                   :last)))]
+    (is (= :last (#'sim/next-job jobs producer))))
+  (testing "a producer that ended without it is an error"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"stopped coming"
+                          (#'sim/next-job (ArrayBlockingQueue. 3) (doto (promise) (deliver nil)))))))
 
 (deftest encoders-test
   (if-not (video/ffmpeg-available? "ffmpeg")

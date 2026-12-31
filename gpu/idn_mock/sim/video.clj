@@ -56,8 +56,11 @@
     (.start)))
 
 (defn writer
-  "A frame writer: {:write! (fn [rgba]) :close! (fn [])}. To ffmpeg when opts
-   has :ffmpeg and :out isn't a directory, else PNGs in :out (a directory)."
+  "A frame writer: {:write! (fn [rgba]) :close! (fn []) :abort! (fn [])}. To
+   ffmpeg when opts has :ffmpeg and :out isn't a directory, else PNGs in
+   :out (a directory). :abort! gives up instead of :close!: ffmpeg is gone
+   when it returns, or it would hold :out open and write its end over the
+   next render to it."
   [{:keys [out width height ffmpeg] :as opts}]
   (if (and ffmpeg (not (.isDirectory (io/file out))) (not (str/ends-with? (str out) "/")))
     (let [p (.start (ProcessBuilder. ^"[Ljava.lang.String;" (into-array String (ffmpeg-args opts))))
@@ -73,7 +76,10 @@
        :close! (fn []
                  (try (.close stdin) (catch java.io.IOException _))
                  (let [code (.waitFor p)]
-                   (when-not (zero? code) (fail (str "exited " code)))))})
+                   (when-not (zero? code) (fail (str "exited " code)))))
+       :abort! (fn []
+                 (.destroyForcibly p)
+                 (.waitFor p))})
     (let [dir (doto (io/file out) (.mkdirs))
           n (atom 0)
           w (long width) h (long height)]
@@ -89,4 +95,5 @@
                    (ImageIO/write img "png" (File. dir (format "frame-%06d.png" (swap! n inc))))))
        :close! (fn []
                  (println (str "Wrote " @n " PNGs to " dir ". A video of them: ffmpeg -framerate "
-                               (:fps opts) " -i " dir "/frame-%06d.png -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4")))})))
+                               (:fps opts) " -i " dir "/frame-%06d.png -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4")))
+       :abort! (fn [])})))
