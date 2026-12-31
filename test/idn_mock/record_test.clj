@@ -120,3 +120,14 @@
           (is (= 1000000000 (- (:ns dark) (:ns last-frame))))))
       (testing "each fixture's events are in time order"
         (is (every? (fn [evs] (apply <= (map :ns evs))) (vals by)))))))
+
+(deftest a-packet-held-up-past-the-timeout-test
+  ;; Its timestamp says the sender never stopped, but nothing came for a
+  ;; second: the receiver went dark meanwhile (it expires links by its own
+  ;; clock), so the replay does
+  (let [unit {:name "L" :services [{:id 1 :name "Laser" :default? true}]}
+        packet (fn [sq ts-ms at-ms]
+                 {:address "127.0.0.1" :port 5 :ns (* at-ms 1000000) :bytes (p/frame-packet sq 0 (* 1000 ts-ms) (p/dot 0.1))})
+        [_ events] (reduce (fn [[state evs] d] (let [[state more] (replay/step state unit d)] [state (into evs more)]))
+                           [{} []] [(packet 1 0 1) (packet 2 33 1501)])]
+    (is (= [[:frame 1] [:dark 1001] [:frame 1501]] (map (fn [e] [(:type e) (quot (:ns e) 1000000)]) events)))))

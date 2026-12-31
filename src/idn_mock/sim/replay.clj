@@ -66,14 +66,13 @@
    brings: [ustate' events]. unit is the recording header's entry for it."
   [ustate unit {:keys [address port ns] :as d}]
   (let [sender [address port]
+        ;; Before the decoder, which spares a link whose sender's timestamps
+        ;; show no silence (wire/decode-step): packets held up for a second
+        ;; darkened the receiver too, by its own clock
         [ustate events] (expire ustate [] ns)
         [msg wire-state] (wire/decode-step (:wire ustate) d {:samples? false})
         ustate (-> ustate (assoc :wire wire-state) (assoc-in [:last-ns sender] ns))
         ch (:channel-id msg)
-        [ustate events] (if (:timed-out? msg)
-                          (darken ustate events sender (:closed-channels msg)
-                                  (+ (long (get-in ustate [:last-ns sender] ns)) link-timeout-ns))
-                          [ustate events])
         [ustate events] (if-let [f (and ch (:routed-service msg) (fixture unit (:routed-service msg)))]
                           (let [k [sender ch]
                                 ;; Routed elsewhere: it leaves the service it drew on
@@ -91,7 +90,7 @@
                                :channel [sender ch]
                                :seq (:seq msg)})
                  events)]
-    (if (and (seq (:closed-channels msg)) (not (:timed-out? msg)))
+    (if (seq (:closed-channels msg))
       (darken ustate events sender (:closed-channels msg) ns)
       [ustate events])))
 
