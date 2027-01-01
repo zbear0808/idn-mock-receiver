@@ -26,6 +26,19 @@
    :resolution [1920 1080] :fps 30 :shutter-deg 180 :exposure 1.0
    :mode :camera :bloom 0.04 :grain 0.01 :rolling-shutter-ms 0})
 
+(def render-defaults
+  {:lowres-sweeps? true
+   :strips? true
+   :coarse-steps? true
+   :max-fps 60})
+
+(defn render-opts
+  "The renderer and step options for scene's :render settings."
+  [{:keys [render]}]
+  {:lowres-sweep-px (if (:lowres-sweeps? render true) 6.0 0.0)
+   :strips? (boolean (:strips? render true))
+   :step-px (if (:coarse-steps? render true) 1.5 0.75)})
+
 (def projector-defaults
   {:rotation {:pan 0 :tilt 0 :roll 0}
    :scan-deg [60 60]
@@ -47,6 +60,7 @@
   (-> scene
       (update :haze #(deep-merge haze-defaults %))
       (update :camera #(deep-merge camera-defaults %))
+      (update :render #(deep-merge render-defaults %))
       (update :projectors
               (fn [ps]
                 (when (sequential? ps)
@@ -105,6 +119,15 @@
           (number-in [:camera :bloom] bloom 0 1)
           (number-in [:camera :grain] grain 0 1)
           (number-in [:camera :rolling-shutter-ms] rolling-shutter-ms 0 1000)))
+
+(defn- render-problems [{:keys [lowres-sweeps? strips? coarse-steps? max-fps]}]
+  (concat (for [[k v] [[:lowres-sweeps? lowres-sweeps?]
+                       [:strips? strips?]
+                       [:coarse-steps? coarse-steps?]]
+                :when (not (boolean? v))]
+            (problem [:render k] "%s: true or false" (pr-str v)))
+          (when-not (and (int? max-fps) (<= 1 (long max-fps)) (<= (long max-fps) 240))
+            [(problem [:render :max-fps] "%s: a whole number from 1 to 240" (pr-str max-fps))])))
 
 (defn- rgb-problems [path m lo hi]
   (if (and (map? m) (= #{:r :g :b} (set (keys m))))
@@ -188,6 +211,7 @@
                    [(problem [:projectors] "a scene has a vector of projectors, at least one")])
                  (haze-problems (:haze scene))
                  (camera-problems (:camera scene))
+                 (render-problems (:render scene))
                  (when (sequential? ps)
                    (concat (apply concat (map-indexed projector-problems ps))
                            (rig-problems ps)))))))

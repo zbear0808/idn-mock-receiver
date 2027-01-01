@@ -66,13 +66,18 @@
                                                     :services [{:id 1 :name "Beam" :default? true} {:id 2 :name "Graphics"}]})
       (session/place! s (session/fixture (second (projectors s))) #(assoc % :position [1.5 2 3]))
       (swap! (:*scene s) assoc-in [:haze :density] 0.12)
-      (is (saved #(= 0.12 (get-in % [:scene :haze :density]))) "soon after it changes"))
+      (swap! (:*scene s) assoc-in [:render :lowres-sweeps?] false)
+      (swap! (:*scene s) assoc-in [:render :max-fps] 240)
+      (is (saved #(and (= 0.12 (get-in % [:scene :haze :density]))
+                       (false? (get-in % [:scene :render :lowres-sweeps?]))
+                       (= 240 (get-in % [:scene :render :max-fps])))) "soon after it changes"))
     (testing "the next run has it"
       (with-session [s (session/restore! file local)]
         (let [{:keys [opts unit]} (first (entries s))]
           (is (= ["Left" 20 ["Beam" "Graphics"]] [(:name opts) @(:buffer-size unit) (map :name (:services opts))])))
         (is (= [1.5 2 3] (:position (second (projectors s)))))
         (is (= 0.12 (get-in @(:*scene s) [:haze :density])))
+        (is (= {:lowres-sweeps? false :strips? true :coarse-steps? true :max-fps 240} (:render @(:*scene s))))
         (session/remove! s (:id (first (entries s))))))
     (testing "without any units too"
       (with-session [s (session/restore! file local)]

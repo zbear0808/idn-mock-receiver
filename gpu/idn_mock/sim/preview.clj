@@ -142,20 +142,30 @@
         k (min 1.0 (Math/sqrt (/ (double max-pixels) (* w h))))]
     [(long (* k w)) (long (* k h))]))
 
+(defn- lowres-px ^double [v]
+  (if (and v (pos? (double v))) (double v) 0.0))
+
 (defn- resized!
-  "The renderer for the view's size: r, or a new one once a new size has
-   settled. The frame in flight is finished first."
-  [{:keys [*r *size renderer-opts]} ^java.util.concurrent.Future in-flight]
+  "The renderer for the view's size and half-res threshold: r, or a new one
+   when the threshold changed or a new size has settled. The frame in flight
+   is finished first."
+  [{:keys [*r *size renderer-opts]} ^java.util.concurrent.Future in-flight wanted-lowres-px]
   (let [{:keys [size since]} @*size
         r @*r
-        [w h :as wanted] (render-size size)]
-    (if (or (and r (= wanted [(:width r) (:height r)]))
-            (and r (< (- (System/nanoTime) (long since)) (long settle-ns))))
+        [w h :as wanted] (render-size size)
+        wanted-px (lowres-px wanted-lowres-px)
+        lowres-changed? (and r (not= wanted-px (lowres-px (:lowres-sweep-px r))))
+        size-changed? (and r (not= wanted [(:width r) (:height r)])
+                           (>= (- (System/nanoTime) (long since)) (long settle-ns)))]
+    (if (and r (not lowres-changed?) (not size-changed?))
       r
       (do (when in-flight (.get in-flight))
           (reset! *r nil)
           (when r (render/close! r))
-          (reset! *r (render/renderer (assoc renderer-opts :width w :height h)))))))
+          (let [next-r (assoc (render/renderer (assoc renderer-opts :width w :height h :lowres-sweep-px wanted-px))
+                              :lowres-sweep-px wanted-px)]
+            (reset! *r next-r)
+            next-r)))))
 
 (defn- wait-until!
   "Wait until due (System/nanoTime). In halves, as macOS wakes a timed wait
@@ -192,59 +202,68 @@
         (trace/emit! trace/scan-event [(trace/fixture-text fixture) (long arrived) (long scan)])))
     film))
 
+(defn- frame-budget-ns ^long [render-overrides film]
+  (let [fps (long (if (contains? render-overrides :max-fps)
+                    (:max-fps render-overrides)
+                    (or (get-in (:scene film) [:render :max-fps]) 60)))]
+    (if (pos? fps) (quot 1000000000 fps) 0)))
+
 (defn- render-loop!
   "Render the live film into frame (an atom) until running stops, at most
    max-fps frames a second (0: as fast as it goes). One frame is in flight:
    the scanners and steps of the next run while the GPU draws this one,
    and the GPU's thread puts each frame in the atom as soon as it's done."
-  [{:keys [feed *film *scene-next *orbit *use-orbit? *frame *r running latency-ns max-fps] :as ctx}]
-  (let [budget-ns (if (pos? (long max-fps)) (quot 1000000000 (long max-fps)) 0)]
-    ;; due: when the next frame may start. A frame that ran over is made up
-    ;; for, so the rate is kept, but not more than one: no bursts
-    (loop [k 0 due (System/nanoTime) ^java.util.concurrent.Future in-flight nil]
-      (if-not @running
-        (when in-flight (try (.get in-flight) (catch Exception _ nil)))
-        (let [started (System/nanoTime)
-              in-flight
-              (try
-                (let [was @*r
-                      {:keys [width height] :as r} (resized! ctx in-flight)
-                      in-flight (when (identical? was r) in-flight)]
-                  (when-let [s @*scene-next]
-                    (compare-and-set! *scene-next s nil)
-                    (swap! *film film/with-scene s))
-                  (let [events (live/take-events! feed)]
-                    (when (seq events) (note-margins! ctx @*film events))
-                    (swap! *film film/feed events))
-                  (let [f @*film
-                        base (get-in f [:scene :camera])
-                        cam (cond-> (assoc base :resolution [width height])
-                              @*use-orbit? (orbit-camera @*orbit))
-                        f (assoc-in f [:scene :camera] cam)
-                        t1 (- (System/nanoTime) (long latency-ns))
-                        t0 (- t1 (film/shutter-ns cam))
-                        [f job] (film/frame-at f t0 t1 k)
-                        geometry (System/nanoTime)
-                        cpu-ms (/ (- geometry started) 1e6)]
-                    (swap! *film assoc :tracks (:tracks (trace-scans! f)))
-                    (when in-flight (.get ^java.util.concurrent.Future in-flight))
-                    (render/submit-frame! r job (fn [bgra {:keys [started-ns submitted-ns image-ns]}]
-                                                  (when (trace/on? trace/drawn-event)
-                                                    (trace/emit! trace/drawn-event [k started t1 geometry started-ns submitted-ns image-ns]))
-                                                  (let [now (long image-ns)
-                                                        gpu-ms (/ (- now (long started-ns)) 1e6)]
-                                                    (swap! *frame (fn [{:keys [at gap-ms]}]
-                                                                    {:bgra bgra :camera cam :k k :width width :height height
-                                                                     :cpu-ms cpu-ms :gpu-ms gpu-ms :at now
-                                                                     :gap-ms (let [gap (if at (/ (- now (long at)) 1e6) 16.7)]
-                                                                               (if gap-ms (+ (* 0.95 (double gap-ms)) (* 0.05 gap)) gap))})))))))
-                (catch Throwable t
-                  (reset! *frame {:error (str (if (instance? java.util.concurrent.ExecutionException t) (.getCause t) t))})
-                  (Thread/sleep 500)
-                  nil))
-              due (max (+ due budget-ns) (- (System/nanoTime) budget-ns))]
-          (wait-until! due)
-          (recur (inc k) due in-flight))))))
+  [{:keys [feed *film *scene-next *orbit *use-orbit? *frame *r running latency-ns render-overrides] :as ctx}]
+  ;; due: when the next frame may start. A frame that ran over is made up
+  ;; for, so the rate is kept, but not more than one: no bursts
+  (loop [k 0 due (System/nanoTime) ^java.util.concurrent.Future in-flight nil]
+    (if-not @running
+      (when in-flight (try (.get in-flight) (catch Exception _ nil)))
+      (let [started (System/nanoTime)
+            in-flight
+            (try
+              (when-let [s @*scene-next]
+                (compare-and-set! *scene-next s nil)
+                (swap! *film film/with-scene s))
+              (let [render-cfg (merge (scene/render-opts (:scene @*film)) render-overrides)
+                    was @*r
+                    {:keys [width height] :as r} (resized! ctx in-flight (:lowres-sweep-px render-cfg))
+                    in-flight (when (identical? was r) in-flight)]
+                (let [events (live/take-events! feed)]
+                  (when (seq events) (note-margins! ctx @*film events))
+                  (swap! *film film/feed events))
+                (let [f @*film
+                      base (get-in f [:scene :camera])
+                      cam (cond-> (assoc base :resolution [width height])
+                            @*use-orbit? (orbit-camera @*orbit))
+                      f (-> f (assoc-in [:scene :camera] cam)
+                            (assoc :step-px (:step-px render-cfg)))
+                      t1 (- (System/nanoTime) (long latency-ns))
+                      t0 (- t1 (film/shutter-ns cam))
+                      [f job] (film/frame-at f t0 t1 k)
+                      job (assoc job :strips? (:strips? render-cfg))
+                      geometry (System/nanoTime)
+                      cpu-ms (/ (- geometry started) 1e6)]
+                  (swap! *film assoc :tracks (:tracks (trace-scans! f)))
+                  (when in-flight (.get ^java.util.concurrent.Future in-flight))
+                  (render/submit-frame! r job (fn [bgra {:keys [started-ns submitted-ns image-ns]}]
+                                                (when (trace/on? trace/drawn-event)
+                                                  (trace/emit! trace/drawn-event [k started t1 geometry started-ns submitted-ns image-ns]))
+                                                (let [now (long image-ns)
+                                                      gpu-ms (/ (- now (long started-ns)) 1e6)]
+                                                  (swap! *frame (fn [{:keys [at gap-ms]}]
+                                                                  {:bgra bgra :camera cam :k k :width width :height height
+                                                                   :cpu-ms cpu-ms :gpu-ms gpu-ms :at now
+                                                                   :gap-ms (let [gap (if at (/ (- now (long at)) 1e6) 16.7)]
+                                                                             (if gap-ms (+ (* 0.95 (double gap-ms)) (* 0.05 gap)) gap))})))))))
+              (catch Throwable t
+                (reset! *frame {:error (str (if (instance? java.util.concurrent.ExecutionException t) (.getCause t) t))})
+                (Thread/sleep 500)
+                nil))
+            budget-ns (frame-budget-ns render-overrides @*film)
+            due (max (+ due budget-ns) (- (System/nanoTime) budget-ns))]
+        (wait-until! due)
+        (recur (inc k) due in-flight)))))
 
 ;; The scene file
 
@@ -428,17 +447,22 @@
    view. opts are show!'s, and :edit (view's), :camera-state (an earlier
    ctx's, to look from where it did). With a :size the frames keep it;
    without, they follow the view's. Throws when there's no GPU to use."
-  [scene feed {:keys [size latency-ms max-fps edit camera-state] :or {latency-ms default-latency-ms max-fps 60} :as opts}]
+  [scene feed {:keys [size latency-ms max-fps edit camera-state] :or {latency-ms default-latency-ms} :as opts}]
   (let [fixed? (some? size)
         [w h :as size] (or size (half-size scene))
-        renderer-opts (merge {:format :bgra8unorm :strips? true}
+        render-overrides (cond-> (select-keys opts [:lowres-sweep-px :strips? :step-px])
+                           (some? max-fps) (assoc :max-fps (long max-fps)))
+        initial-render (merge (scene/render-opts scene) render-overrides)
+        initial-lowres (lowres-px (:lowres-sweep-px initial-render))
+        renderer-opts (merge {:format :bgra8unorm :strips? (:strips? initial-render) :lowres-sweep-px initial-lowres}
                              (select-keys opts render/drawing-options))
         camera-state (or camera-state {:*orbit (atom (orbit-of (:camera scene)))
                                        :*use-orbit? (atom false)
                                        :*overlay? (atom true)})
         ctx (merge
-             {:*r (atom (render/renderer (assoc renderer-opts :width w :height h)))
-              :renderer-opts renderer-opts :feed feed :edit edit :fixed? fixed?
+             {:*r (atom (assoc (render/renderer (assoc renderer-opts :width w :height h :lowres-sweep-px initial-lowres))
+                               :lowres-sweep-px initial-lowres))
+              :renderer-opts renderer-opts :render-overrides render-overrides :feed feed :edit edit :fixed? fixed?
               :*size (atom {:size size :since 0})
               :latency-ns (* 1000000 (long latency-ms))
               :latency-ms (long latency-ms)
@@ -448,10 +472,8 @@
               :max-fps max-fps
               ;; The scanner looks ahead no further than the latency: frames
               ;; that come later than that start late, not at a time gone by
-              ;; Steps 1.5 px apart, not 0.75: +16% at 540p with 64
-              ;; projectors (09-performance.md), and a preview hardly shows it
               :*film (atom (assoc (film/film scene [] (System/nanoTime) {:lookahead-ns (* 1000000 (long latency-ms)) :trace? true})
-                                  :step-px 1.5))
+                                  :step-px (:step-px initial-render)))
               :*scene-next (atom nil)
               :*selected (atom nil)
               ;; Not view's own: placing a projector describes the window again

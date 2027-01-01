@@ -172,6 +172,7 @@ clj -M:<platform>:sim render [options]
         (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
         s (film/with-camera (if (map? scene) scene (scene/read-scene scene)) {:fps fps :resolution resolution})
         [f length-s] (film/of-recording s recording)
+        f (cond-> f (:step-px opts) (assoc :step-px (:step-px opts)))
         cam (:camera s)
         [width height] (:resolution cam)
         from (double (or from 0.0))

@@ -222,3 +222,70 @@
   (is (= 580 (viewer/tile-side 1000 626 1)))
   (is (= 485 (viewer/tile-side 1000 626 2)) "side by side")
   (is (= 200 (viewer/tile-side 1000 626 40)) "then they scroll"))
+
+(defn- find-settings-stage ^javafx.stage.Stage []
+  (some (fn [^javafx.stage.Window w]
+          (when (and (instance? javafx.stage.Stage w)
+                     (.isShowing w)
+                     (= "Settings" (.getTitle ^javafx.stage.Stage w)))
+            w))
+        (vec (javafx.stage.Window/getWindows))))
+
+(defn- settings-stage ^javafx.stage.Stage []
+  (ui/fx! find-settings-stage))
+
+(defn- settings-node [id]
+  (ui/fx! #(some-> (find-settings-stage) .getScene .getRoot (.lookup (str "#" id)))))
+
+(defn- fire-shortcut! [^javafx.stage.Stage st ^javafx.scene.input.KeyCode code shortcut?]
+  (let [os (str/lower-case (System/getProperty "os.name"))
+        mac? (str/includes? os "mac")]
+    (ui/fx! #(javafx.event.Event/fireEvent
+              (.getScene st)
+              (javafx.scene.input.KeyEvent. javafx.scene.input.KeyEvent/KEY_PRESSED
+                                            "" "" code false (and shortcut? (not mac?)) false (and shortcut? mac?))))))
+
+(deftest settings-dialog-test
+  (ui/with-window [s (session/start! [{:name "Mock"}] local)]
+    (testing "opens from the File menu bar item"
+      (let [^javafx.scene.control.MenuBar mb (ui/control "menu-bar")]
+        (ui/fx! #(let [^javafx.scene.control.Menu file (first (.getMenus mb))
+                       ^javafx.scene.control.MenuItem item (some (fn [^javafx.scene.control.MenuItem i]
+                                                                   (when (= "open-settings" (.getId i)) i))
+                                                                 (.getItems file))]
+                   (.fire item))))
+      (is (rx/wait-for! settings-stage 3000) "settings window opens")
+      (doseq [id ["setting-lowres-sweeps" "setting-strips" "setting-coarse-steps"]]
+        (let [^javafx.scene.control.CheckBox cb (settings-node id)]
+          (is cb (str id " exists"))
+          (is (ui/fx! #(.isSelected cb)) (str id " starts checked"))))
+      (let [^javafx.scene.control.ComboBox fps (settings-node "setting-max-fps")]
+        (is fps "setting-max-fps exists")
+        (is (= 60 (ui/fx! #(.getValue fps))) "defaults to 60 fps")
+        (is (= [30 60 120 144 240] (vec (ui/fx! #(.getItems fps)))))))
+    (testing "checkboxes and frame rate limit update the session scene's :render settings"
+      (doseq [[id k] [["setting-lowres-sweeps" :lowres-sweeps?]
+                      ["setting-strips" :strips?]
+                      ["setting-coarse-steps" :coarse-steps?]]]
+        (let [^javafx.scene.control.CheckBox cb (settings-node id)]
+          (ui/fx! #(.fire cb)))
+        (is (rx/wait-for! #(false? (get-in @(:*scene s) [:render k])) 3000)))
+      (let [^javafx.scene.control.ComboBox fps (settings-node "setting-max-fps")]
+        (ui/fx! #(.setValue fps 240))
+        (is (rx/wait-for! #(= 240 (get-in @(:*scene s) [:render :max-fps])) 3000))))
+    (testing "closes via Close button"
+      (let [^javafx.scene.control.ButtonBase close-btn (settings-node "settings-close")]
+        (ui/fx! #(.fire close-btn)))
+      (is (rx/wait-for! #(nil? (settings-stage)) 3000)))
+    (testing "opens with Ctrl/Cmd+, and closes with Escape"
+      (fire-shortcut! (ui/stage) javafx.scene.input.KeyCode/COMMA true)
+      (is (rx/wait-for! settings-stage 3000))
+      (is (every? #(let [^javafx.scene.control.CheckBox cb (settings-node %)]
+                     (false? (ui/fx! (fn [] (.isSelected cb)))))
+                  ["setting-lowres-sweeps" "setting-strips" "setting-coarse-steps"])
+          "keeps previous choices when reopened")
+      (is (= 240 (let [^javafx.scene.control.ComboBox fps (settings-node "setting-max-fps")]
+                   (ui/fx! #(.getValue fps))))
+          "keeps frame rate limit when reopened")
+      (fire-shortcut! (settings-stage) javafx.scene.input.KeyCode/ESCAPE false)
+      (is (rx/wait-for! #(nil? (settings-stage)) 3000)))))

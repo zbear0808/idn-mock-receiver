@@ -22,7 +22,11 @@
       (is (= 1 (get-in p [:unit :service])))
       (is (= "Left 1" (:name p)))
       (is (= 0.05 (get-in s [:haze :density])))
-      (is (= [1920 1080] (get-in s [:camera :resolution]))))
+      (is (= [1920 1080] (get-in s [:camera :resolution])))
+      (is (= {:lowres-sweeps? true :strips? true :coarse-steps? true :max-fps 60} (:render s)))
+      (is (= {:lowres-sweep-px 6.0 :strips? true :step-px 1.5} (scene/render-opts s)))
+      (is (= {:lowres-sweep-px 0.0 :strips? false :step-px 0.75}
+             (scene/render-opts (scene/parse (str "{:render {:lowres-sweeps? false :strips? false :coarse-steps? false}" (subs minimal 1)))))))
     (testing "a value given replaces its default, and leaves the ones beside it"
       (let [p (first (:projectors (scene/parse "{:projectors [{:unit {:name \"L\"} :position [0 0 0]
                                                               :zone {:flip-x? true} :beam {:diameter-mm 2}}]}")))]
@@ -46,7 +50,14 @@
     (is (contains? (paths (str "{:haze {:anisotropy 1.5}" (subs minimal 1))) [:haze :anisotropy]))
     (is (contains? (paths (str "{:haze {:box {:min [0 0 0] :max [1 -1 1]}}" (subs minimal 1))) [:haze :box]))
     (is (contains? (paths (str "{:camera {:fov-deg 0}" (subs minimal 1))) [:camera :fov-deg]))
-    (is (contains? (paths (str "{:camera {:resolution [1920]}" (subs minimal 1))) [:camera :resolution])))
+    (is (contains? (paths (str "{:camera {:resolution [1920]}" (subs minimal 1))) [:camera :resolution]))
+    (is (contains? (paths (str "{:render {:lowres-sweeps? 1}}" (subs minimal 1))) [:render :lowres-sweeps?]))
+    (is (contains? (paths (str "{:render {:strips? :yes}}" (subs minimal 1))) [:render :strips?]))
+    (is (contains? (paths (str "{:render {:coarse-steps? 0}}" (subs minimal 1))) [:render :coarse-steps?]))
+    (is (contains? (paths (str "{:render {:max-fps 0}}" (subs minimal 1))) [:render :max-fps]))
+    (is (contains? (paths (str "{:render {:max-fps 241}}" (subs minimal 1))) [:render :max-fps]))
+    (is (contains? (paths (str "{:render {:max-fps 60.5}}" (subs minimal 1))) [:render :max-fps]))
+    (is (= 240 (get-in (scene/parse (str "{:render {:max-fps 240}" (subs minimal 1))) [:render :max-fps]))))
   (testing "all of them at once, not the first"
     (is (= 2 (count (problems-of "{:camera {:fov-deg 0 :fps 0} :projectors [{:unit {:name \"L\"} :position [0 0 0]}]}")))))
   (testing "the rig: names, services and ports"

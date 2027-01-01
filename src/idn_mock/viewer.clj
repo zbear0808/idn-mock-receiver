@@ -24,6 +24,7 @@
             [idn-mock.render :as render]
             [idn-mock.rig :as rig]
             [idn-mock.session :as session]
+            [idn-mock.sim.scene :as scene]
             [idn-mock.units :as units])
   (:import [java.io File]
            [java.util.concurrent Executors ExecutorService ThreadFactory TimeUnit]
@@ -34,9 +35,9 @@
            [javafx.scene Node]
            [javafx.scene.canvas Canvas]
            [javafx.scene.control Label TextField TextInputControl]
-           [javafx.scene.input KeyCode KeyEvent MouseEvent]
+           [javafx.scene.input KeyCode KeyCodeCombination KeyCombination KeyCombination$Modifier KeyEvent MouseEvent]
            [javafx.scene.layout Region]
-           [javafx.stage FileChooser FileChooser$ExtensionFilter Window]))
+           [javafx.stage FileChooser FileChooser$ExtensionFilter Window WindowEvent]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -299,11 +300,13 @@
    camera; cancel is an atom, true to stop."
   [{:keys [session *ui] :as app} render! {:keys [path out ffmpeg look cancel]}]
   (try
-    (let [n (render! {:scene (update (session/scene-for session path) :camera merge look)
-                      :recording (str path) :out (str out) :ffmpeg ffmpeg
-                      :on-frame (fn [done total]
-                                  (swap! *ui update :rendering #(when % (assoc % :done done :total total)))
-                                  (not @cancel))})]
+    (let [scene (update (session/scene-for session path) :camera merge look)
+          n (render! (merge {:scene scene
+                             :recording (str path) :out (str out) :ffmpeg ffmpeg
+                             :on-frame (fn [done total]
+                                         (swap! *ui update :rendering #(when % (assoc % :done done :total total)))
+                                         (not @cancel))}
+                            (scene/render-opts scene)))]
       (reset! (:*notice session)
               (if @cancel
                 {:text "Rendering cancelled"}
@@ -546,24 +549,127 @@
   (swap! *ui assoc :view view)
   (sync-3d! app))
 
-(defn- more-menu [{:keys [session *ui no-3d recording rendering] :as app}]
+(def ^:private settings-shortcut
+  (KeyCodeCombination. KeyCode/COMMA
+                       (into-array KeyCombination$Modifier [KeyCombination/SHORTCUT_DOWN])))
+
+(defn- scene-menu-items [{:keys [session *ui no-3d recording rendering] :as app}]
+  [{:fx/type :menu-item :text "Render a recording…" :disable (or (some? rendering) (some? no-3d))
+    :on-action (fn [_]
+                 (let [w (window-of *ui)]
+                   (when-let [f (choose-file w :open "Render a recording" ["Recording" ".idnrec"] (session/new-recording-file))]
+                     (ask-render! app w f))))}
+   {:fx/type :separator-menu-item}
+   {:fx/type :menu-item :text "Open a setup or scene…" :disable (some? recording)
+    :on-action (fn [_]
+                 (when-let [f (choose-file (window-of *ui) :open "Open a setup or scene" ["Scene" ".edn"] nil)]
+                   (swap! *ui assoc :selected nil)
+                   (session/do! session #(session/open! session f))))}
+   {:fx/type :menu-item :text "Save the setup as…"
+    :on-action (fn [_]
+                 (when-let [f (choose-file (window-of *ui) :save "Save the setup" ["Scene" ".edn"] (io/file "setup.edn"))]
+                   (session/do! session #(session/save-as! session f))))}])
+
+(defn- menu-bar [{:keys [*ui] :as app}]
+  {:fx/type :menu-bar
+   :id "menu-bar"
+   :menus [{:fx/type :menu
+            :id "menu-file"
+            :text "File"
+            :items (into [{:fx/type :menu-item :id "open-settings" :text "Settings…"
+                           :accelerator settings-shortcut
+                           :on-action (fn [_] (swap! *ui assoc :settings-open? true))}
+                          {:fx/type :separator-menu-item}]
+                         (scene-menu-items app))}]})
+
+(defn- more-menu [app]
   {:fx/type :menu-button
    :id "more" :text "⋯"
-   :items [{:fx/type :menu-item :text "Render a recording…" :disable (or (some? rendering) (some? no-3d))
-            :on-action (fn [_]
-                         (let [w (window-of *ui)]
-                           (when-let [f (choose-file w :open "Render a recording" ["Recording" ".idnrec"] (session/new-recording-file))]
-                             (ask-render! app w f))))}
-           {:fx/type :separator-menu-item}
-           {:fx/type :menu-item :text "Open a setup or scene…" :disable (some? recording)
-            :on-action (fn [_]
-                         (when-let [f (choose-file (window-of *ui) :open "Open a setup or scene" ["Scene" ".edn"] nil)]
-                           (swap! *ui assoc :selected nil)
-                           (session/do! session #(session/open! session f))))}
-           {:fx/type :menu-item :text "Save the setup as…"
-            :on-action (fn [_]
-                         (when-let [f (choose-file (window-of *ui) :save "Save the setup" ["Scene" ".edn"] (io/file "setup.edn"))]
-                           (session/do! session #(session/save-as! session f))))}]})
+   :items (scene-menu-items app)})
+
+(def ^:private render-setting-items
+  [{:key :lowres-sweeps?
+    :id "setting-lowres-sweeps"
+    :label "Half-resolution wide sweeps"
+    :detail "Faster for large rigs and wide beams. May soften edges or distort sweeps passing very close to the camera."}
+   {:key :strips?
+    :id "setting-strips"
+    :label "Sweep strips"
+    :detail "Draws continuous sweeps together without overlap margins. Faster for large rigs; may slightly approximate edge-on sheets."}
+   {:key :coarse-steps?
+    :id "setting-coarse-steps"
+    :label "Coarse beam steps (1.5 px)"
+    :detail "Uses fewer steps along each beam segment instead of 0.75 px. Faster, but fast moves near the camera can show separate rays."}])
+
+(defn- settings-checkbox [session render {:keys [key id label detail]}]
+  {:fx/type :v-box
+   :spacing 2
+   :children [{:fx/type :check-box
+               :id id
+               :text label
+               :selected (boolean (get render key true))
+               :on-selected-changed (fn [v]
+                                      (swap! (:*scene session) assoc-in [:render key] (boolean v)))}
+              {:fx/type :label
+               :text detail
+               :wrap-text true
+               :style-class ["label" "quiet" "setting-detail"]}]})
+
+(def ^:private max-fps-presets [30 60 120 144 240])
+
+(defn- max-fps-control [session render]
+  (let [current (long (or (:max-fps render) 60))
+        items (vec (sort (distinct (conj max-fps-presets current))))]
+    {:fx/type :v-box
+     :spacing 2
+     :children [{:fx/type :h-box
+                 :alignment :center-left
+                 :spacing 8
+                 :children [{:fx/type :label :text "Frame rate limit (fps)" :max-width Double/MAX_VALUE :h-box/hgrow :always}
+                            {:fx/type :combo-box
+                             :id "setting-max-fps"
+                             :items items
+                             :value current
+                             :pref-width 96
+                             :on-value-changed (fn [v]
+                                                 (when (and v (not= (long v) current))
+                                                   (swap! (:*scene session) assoc-in [:render :max-fps] (long v))))}]}
+                {:fx/type :label
+                 :text "Caps the 3D view's frame rate. Defaults to 60 fps; raise it for high-refresh displays."
+                 :wrap-text true
+                 :style-class ["label" "quiet"]
+                 :style "-fx-font-size: 12px;"}]}))
+
+(defn- settings-dialog [{:keys [session *ui css render]}]
+  (let [close! (fn [_] (swap! *ui assoc :settings-open? false))]
+    {:fx/type :stage
+     :showing true
+     :title "Settings"
+     :resizable false
+     :on-close-request (fn [^WindowEvent e] (.consume e) (close! nil))
+     :scene {:fx/type :scene
+             :fill "#161618"
+             :stylesheets [css]
+             :on-key-pressed (fn [^KeyEvent e]
+                               (when (= KeyCode/ESCAPE (.getCode e))
+                                 (close! nil)))
+             :root {:fx/type :v-box
+                    :id "settings-dialog"
+                    :style-class ["settings-dialog"]
+                    :spacing 14
+                    :pref-width 420
+                    :children (-> [{:fx/type :label :text "3D Rendering" :style-class ["label" "heading"]}
+                                   {:fx/type :label
+                                    :text "These optimizations speed up rendering at some cost to visual accuracy, especially close to the camera. Applies to the 3D view and video exports."
+                                    :wrap-text true
+                                    :style-class ["label" "quiet"]}]
+                                  (into (map #(settings-checkbox session render %) render-setting-items))
+                                  (conj {:fx/type :separator}
+                                        (max-fps-control session render)
+                                        {:fx/type :h-box
+                                         :alignment :center-right
+                                         :padding {:top 6}
+                                         :children [{:fx/type :button :id "settings-close" :text "Close" :on-action close!}]}))}}}))
 
 (defn- top-bar [{:keys [session *ui view no-3d recording rendering] :as app}]
   (let [segment (fn [id text place no]
@@ -634,36 +740,44 @@
       (:ctx view-3d) ((:view view-3d) (:ctx view-3d))
       :else (message [{:fx/type :label :text "Starting 3D…" :style-class ["label" "quiet"]}]))))
 
-(defn- on-key! [{:keys [session view] :as app} ^KeyEvent e]
-  (when-not (instance? TextInputControl (.getTarget e))
-    (let [code (.getCode e)]
+(defn- on-key! [{:keys [session *ui view] :as app} ^KeyEvent e]
+  (let [code (.getCode e)]
+    (cond
+      (and (.isShortcutDown e) (= KeyCode/COMMA code))
+      (do (.consume e) (swap! *ui assoc :settings-open? true))
+
+      (not (instance? TextInputControl (.getTarget e)))
       (cond
         (and (.isShortcutDown e) (= KeyCode/D code)) (duplicate! app)
         (and (.isShortcutDown e) (= KeyCode/Z code) (= :3d view)) (session/undo! session)
         (#{KeyCode/DELETE KeyCode/BACK_SPACE} code) (remove! app)))))
 
-(defn- root [{:keys [title showing on-close entries selected view notice rendering css] :as app}]
-  (let [e (some #(when (= selected (:id %)) %) entries)]
-    {:fx/type :stage
-     :showing showing
-     :title title
-     :width 1180 :height 760 :min-width 760 :min-height 480
-     :on-close-request (fn [_] (on-close))
-     :scene {:fx/type :scene
-             :fill "#161618"
-             :stylesheets [css]
-             :on-key-pressed (fn [ev] (on-key! app ev))
-             :root (cond-> {:fx/type :border-pane
-                            :left (dac-list app)
-                            :center {:fx/type :border-pane
-                                     :min-width 0 :min-height 0
-                                     :top (top-bar app)
-                                     :center (middle app)
-                                     :bottom {:fx/type :v-box
-                                              :children (cond-> []
-                                                          (and (= :3d view) (not rendering)) (conj (bar-3d app))
-                                                          notice (conj (notice-bar app notice)))}}}
-                     e (assoc :right {:fx/type :v-box :children [(settings app e)]}))}}))
+(defn- root [{:keys [title showing on-close entries selected view notice rendering css settings-open?] :as app}]
+  (let [e (some #(when (= selected (:id %)) %) entries)
+        main {:fx/type :stage
+              :showing showing
+              :title title
+              :width 1180 :height 760 :min-width 760 :min-height 480
+              :on-close-request (fn [_] (on-close))
+              :scene {:fx/type :scene
+                      :fill "#161618"
+                      :stylesheets [css]
+                      :on-key-pressed (fn [ev] (on-key! app ev))
+                      :root (cond-> {:fx/type :border-pane
+                                     :top (menu-bar app)
+                                     :left (dac-list app)
+                                     :center {:fx/type :border-pane
+                                              :min-width 0 :min-height 0
+                                              :top (top-bar app)
+                                              :center (middle app)
+                                              :bottom {:fx/type :v-box
+                                                       :children (cond-> []
+                                                                   (and (= :3d view) (not rendering)) (conj (bar-3d app))
+                                                                   notice (conj (notice-bar app notice)))}}}
+                              e (assoc :right {:fx/type :v-box :children [(settings app e)]}))}}]
+    {:fx/type fx/ext-many
+     :desc (cond-> [main]
+             (and showing settings-open?) (conj (settings-dialog app)))}))
 
 ;; The 3D view, opened and closed off the FX thread
 
@@ -770,7 +884,8 @@
         session (if own? x (session/of-units (units/receivers x)))
         entries (:entries (:rig session))
         scene-view (fn [s] {:projectors (:projectors s)
-                            :haze (get-in s [:haze :density]) :exposure (get-in s [:camera :exposure])})
+                            :haze (get-in s [:haze :density]) :exposure (get-in s [:camera :exposure])
+                            :render (:render s)})
         *ui (atom nil)
         gpu (Executors/newSingleThreadExecutor
              (reify ThreadFactory (newThread [_ r] (doto (Thread. r "idn-mock-3d") (.setDaemon true)))))
@@ -786,7 +901,7 @@
                         :css (str (io/resource "idn_mock/window.css"))
                         :showing true :on-close on-close
                         :view view :no-3d (:no-3d session)
-                        :selected nil :open #{} :size [900 600] :guides? true}
+                        :selected nil :open #{} :size [900 600] :guides? true :settings-open? false}
                        (scene-view @(:*scene session))))
     (doseq [[a f] watches]
       (add-watch a ::viewer (fn [_ _ old new] (when-not (identical? old new) (f new))))
@@ -800,7 +915,7 @@
     ;; first draws one, and would wait for the 3D view's to load
     (Platform/runLater #(sync-3d! app))
     (fn []
-      (swap! *ui assoc :showing false)
+      (swap! *ui assoc :showing false :settings-open? false)
       (sync-3d! app)
       (.shutdown gpu)
       (.awaitTermination gpu 10 TimeUnit/SECONDS)
