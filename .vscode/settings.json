@@ -7,6 +7,9 @@
       "projectRootPath": ["."],
       "autoSelectForJackIn": true,
       "autoSelectForConnect": true,
+      "menuSelections": {
+        "cljAliases": ["dev", "gpu", "win"]
+      },
       "afterPrimaryReplConnectedCode": "(do (start))"
     }
   ],

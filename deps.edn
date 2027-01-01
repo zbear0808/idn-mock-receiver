@@ -42,6 +42,18 @@
 
   :dev {:extra-paths ["dev"]}
 
+  ;; GPU path, jWebGPU deps and JVM flags without :main-opts, for REPLs
+  ;; (e.g. Calva) alongside :dev and a platform alias
+  :gpu {:extra-paths ["gpu"]
+        :extra-deps {com.github.xpenatan.jWebGPU/webgpu-desktop-ffm {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_arm64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_mac_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_windows_x64 {:mvn/version "0.3.4"}
+                     com.github.xpenatan.jWebGPU/webgpu-desktop-ffm-wgpu_linux_x64 {:mvn/version "0.3.4"}}
+        :jvm-opts ["-Djavafx.enablePreview=true" "-Djavafx.suppressPreviewWarning=true"
+                   "--enable-native-access=ALL-UNNAMED"
+                   "-XX:+UseZGC" "-XX:+UseCompactObjectHeaders" "-XX:CompileThresholdScaling=0.1"]}
+
   ;; Tools to see where the hot path boxes or allocates (docs/performance.md,
   ;; Tools): a REPL with clj-async-profiler, clj-java-decompiler and
   ;; clj-memory-meter, which attach to this JVM. clj -M:<platform>:perf
