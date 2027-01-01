@@ -7,9 +7,10 @@
    a request was received\"), and laser-show takes their source port as the
    unit's.
 
-   start! defaults to 127.0.0.1 on a free port, which is what tests want. A mock that other software discovers binds
-   0.0.0.0:7255 (:host \"0.0.0.0\" :port 7255): a scan is often a broadcast
-   (Hello §4.1), which a loopback-only socket never sees.
+   start! defaults to 127.0.0.1 on a free port, which is what tests want. A
+   mock that other software discovers binds 0.0.0.0:7255 (:host \"0.0.0.0\"
+   :port 7255): a scan is often a broadcast (Hello §4.1), which a
+   loopback-only socket never sees.
 
    A sender that sends nothing for a second loses its connection and its
    channels go dark (Hello §7.2).
@@ -17,6 +18,7 @@
    Waits are bounded by deadlines (wait-for!, quiet?), never fixed sleeps."
   (:require [idn-mock.buffer :as buffer]
             [idn-mock.hello :as hello]
+            [idn-mock.unit.api :as api]
             [idn-mock.wire :as wire])
   (:import [clojure.lang APersistentVector$SubVector]
            [idn_mock.buffer Buffer]
@@ -26,16 +28,6 @@
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
-
-(defn- conj-kept
-  "v with x added, cut to its last n items (all of them when n is nil). The
-   cut is a copy, so the datagrams it drops can be collected."
-  [v n x]
-  (let [v (conj v x)
-        c (count v)]
-    (if (and n (> c (long n)))
-      (into [] (subvec v (- c (long n))))
-      v)))
 
 (defn- keep-last
   "v with x added, cut to its last n items, and still a vector, as callers
@@ -48,12 +40,6 @@
       (let [^APersistentVector$SubVector s (subvec v 1)]
         (if (>= (.-start s) n) (into [] s) s))
       v)))
-
-(defn- fps-ema
-  "Frames per second, smoothed over about ten frames."
-  [old dt-ns]
-  (let [now (if (pos? (long dt-ns)) (/ 1e9 (double dt-ns)) 0.0)]
-    (if old (+ (* 0.9 (double old)) (* 0.1 now)) now)))
 
 (defn- buffer-frame
   "Stream state s with a frame put in its buffer of size ms (none at 0),
@@ -100,7 +86,7 @@
                   (let [{:keys [last-ns fps] :as s} (get streams k)
                         s (cond-> (assoc s :messages (inc (long (:messages s 0))))
                             (:routed-service msg) (assoc :service-id (:routed-service msg) :closed? nil)
-                            (seq problems) (assoc :problems (into (vec (take-last 20 (:problems s))) problems))
+                            (seq problems) (api/add-problems problems)
                             (:fragments msg) (assoc :fragmented? true)
                             frame?
                             (assoc :points (wire/points msg)
@@ -108,7 +94,7 @@
                                    :duration-us (:duration-us msg)
                                    :frames (inc (long (:frames s 0)))
                                    :last-ns ns
-                                   :fps (when last-ns (fps-ema fps (- (long ns) (long last-ns)))))
+                                   :fps (when last-ns (api/fps-ema fps (- (long ns) (long last-ns)))))
                             frame? (buffer-frame (get streams k) buffer-size msg))]
                     (assoc streams k s))
                   streams)]
@@ -121,7 +107,7 @@
   (when-let [req (hello/request bytes)]
     (when-let [^bytes reply (hello/response req unit)]
       ;; Kept before the reply goes, so whoever gets the reply finds it here
-      (swap! hellos conj-kept 100 (cond-> {:cmd (:cmd req) :from (str (.getAddress pkt) ":" (.getPort pkt))
+      (swap! hellos keep-last 100 (cond-> {:cmd (:cmd req) :from (str (.getAddress pkt) ":" (.getPort pkt))
                                            :ns (System/nanoTime)}
                                     (seq (:problems req)) (assoc :problems (:problems req))))
       (.send socket (DatagramPacket. reply (alength reply) (.getSocketAddress pkt)))
@@ -234,7 +220,7 @@
                                ;; Hello §6.1: a malformed packet is discarded, and
                                ;; the receiver goes on
                                (catch RuntimeException e
-                                 (swap! errors conj-kept 20 (str e)))))))
+                                 (swap! errors keep-last 20 (str e)))))))
                        "idn-mock-receiver")
                   (.setDaemon true)
                   (.start))]
@@ -294,22 +280,15 @@
                  (for [{:keys [cmd from problems]} @(:hellos rx)
                        :when (not (contains? commands cmd))]
                    {:rule :hello-header :from from
-                    :detail (format "command 0x%02X, but this sender sends only %s (answered%s)"
-                                    cmd (pr-str (sort (map #(format "0x%02X" %) commands)))
-                                    (if (seq problems) (str ": " (first problems)) ""))}))
+                    :detail (str (wire/unexpected-command cmd commands)
+                                 " (answered" (when (seq problems) (str ": " (first problems))) ")")}))
                (for [e @(:errors rx)]
                  {:rule :receiver :detail e}))))
 
-(defn wait-for!
-  "Call pred every few ms until it returns truthy or timeout-ms passes.
-   Returns pred's value, or nil on timeout."
-  [pred timeout-ms]
-  (let [deadline (+ (System/nanoTime) (* (long timeout-ms) 1000000))]
-    (loop []
-      (or (pred)
-          (when (< (System/nanoTime) deadline)
-            (Thread/sleep 5)
-            (recur))))))
+(def ^{:arglists '([pred timeout-ms])} wait-for!
+  "Call pred every few ms until it returns truthy or timeout-ms passes:
+   unit.api's, under the name the mock's own tests use."
+  api/wait-for!)
 
 (defn quiet?
   "True if no datagram arrives within the next ms milliseconds."

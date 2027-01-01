@@ -3,8 +3,8 @@
    keeps only the last n datagrams, still counts every one in :arrived and
    quiet? still notices a new one; without it, it keeps them all."
   (:require [clojure.test :refer [deftest is]]
-            [idn-mock.receiver :as dac])
-  (:import [java.net DatagramPacket DatagramSocket InetAddress]))
+            [idn-mock.net :as net]
+            [idn-mock.receiver :as dac]))
 
 (defn- datagram
   "Datagram i: an IDN-Hello header (RT channel message) with sequence i."
@@ -14,10 +14,9 @@
 (defn- send-datagrams!
   "Send datagrams from..to-1 (datagram) to fake's port, in order, from one socket."
   [fake from to]
-  (with-open [socket (DatagramSocket. 0 (InetAddress/getLoopbackAddress))]
+  (with-open [socket (net/sender)]
     (doseq [i (range from to)]
-      (let [^bytes b (datagram i)]
-        (.send socket (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port fake))))))))
+      (net/send! socket fake (datagram i)))))
 
 (defn- kept
   "The sequence numbers of the datagrams fake holds, in order."
@@ -32,14 +31,12 @@
         (dac/stop! fake)))))
 
 (deftest keeps-every-datagram-by-default-test
-  (let [fake (dac/start!)]
-    (try
+  (with-fake {}
+    (fn [fake]
       (send-datagrams! fake 0 5)
       (is (dac/wait-for! #(= 5 (count @(:received fake))) 3000))
       (is (= [0 1 2 3 4] (kept fake)))
-      (is (= 5 @(:arrived fake)))
-      (finally
-        (dac/stop! fake)))))
+      (is (= 5 @(:arrived fake))))))
 
 (deftest keep-holds-only-the-last-n-test
   (with-fake {:keep 3}

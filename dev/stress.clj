@@ -7,7 +7,7 @@
      clj -M:mac-arm:sim:stress [--n 8,32,64,128,256] [--size 1920x1080,960x540]
                                [--modes phases,video,preview] [--frames 12] [--warmup 4]
                                [--camera audience|side] [--parallel] [--noise A] [--step-px P]
-                               [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
+                               [--pipelined] [--ffmpeg] [--raw PREFIX] [--png DIR] [--sheets] [--empty]
                                [--lowres-sweep-px P] [--along-pieces K] [--along-pieces-half K]
                                [--pass-lists on|off] [--runs-in-frame] [--support-sigmas K]
                                [--method scatter|gather] [--strips]
@@ -21,7 +21,8 @@
    video: sim render's pipeline: the CPU's half of frame k+1 on a producer
    thread while the GPU draws k, to ffmpeg (libx264 -preset slow, as
    idn-mock.sim.video) with --ffmpeg, raw RGBA to a file with --raw, else
-   thrown away.
+   thrown away; with --pipelined, read back a frame behind
+   (render/frame-pipelined!), as sim render does.
    preview: sim preview's loop, uncapped: feed, frame-at, frame!, BGRA.
 
    --lowres-sweep-px is the renderer's option (0 draws every sweep at full
@@ -41,8 +42,8 @@
    sweeps as strips (:strips?).
    These need the perf-experiments branch's renderer, and do nothing or
    fail without it: --count (fragments counted on the GPU), --shader FILE,
-   --noise-texture, --hdr FORMAT, --sheet-render, --pipelined,
-   --no-timestamps, --merge, --reference-cpu.
+   --noise-texture, --hdr FORMAT, --sheet-render, --no-timestamps, --merge,
+   --reference-cpu.
 
    The rig: two in five projectors on the stage's front edge aimed over the
    audience, three in ten on a truss aimed down at it, one in five on an arc
@@ -176,7 +177,7 @@
   [s start-ns from to]
   (vec (for [k (range from to)
              [i p] (map-indexed vector (:projectors s))]
-         {:type :frame :fixture [(get-in p [:unit :name]) (get-in p [:unit :service])]
+         {:type :frame :fixture (scene/fixture p)
           :ns (+ (long start-ns) (long (/ (* 1e9 k) scan-fps)))
           :points (projector-points i k) :duration-us (quot 1000000 scan-fps) :once? false})))
 
@@ -263,20 +264,23 @@
                         [[(- dx) ax] [dx (- w ax)] [(- dy) ay] [dy (- h ay)]])]
     (when (< (double lo) (double hi)) [lo hi])))
 
-(defn- fragments
-  "About how many fragments the beams pass shades for job, from every
-   every-th step: each step's trapezoid as beams.wgsl's vertex shader makes
-   it (ends clipped to the near plane, three sigmas wide at each end),
-   clipped to the image. The perf-experiments renderer counts them on the
-   GPU instead (--count)."
-  [{:keys [camera projectors haze]} every]
+(def ^:private ^:const near-w
+  ;; The camera's near plane, in metres along the view
+  0.05)
+
+(defn- outliner
+  "A function of a beam, its origin and its direction to the line its quad is
+   drawn about on camera's image, as beams.wgsl's vertex shader makes it: the
+   part in the haze box and past the near plane, from [ax ay] to [bx by], run
+   on past its ends by h0 and h1 (three sigmas, the quad's half width there)
+   to [ex0 ey0] and [ex1 ey1]. [ux uy] is its direction and len its length
+   before that. nil when it's behind the camera or out of the haze."
+  [camera box]
   (let [^doubles v (optics/view camera)
         ^doubles pm (optics/projection camera)
         [w h] (:resolution camera)
         w (double w) h (double h)
-        pa (/ (* 2.0 (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))) h)
-        box (:box haze)
-        every (long every)
+        pa (/ (* 2.0 (optics/tan-half-fov camera)) h)
         ;; The room to clip space [x y w]
         clip (fn [[x y z]]
                (let [x (double x) y (double y) z (double z)
@@ -285,37 +289,54 @@
                  [(+ (* (aget pm 0) vx) (* (aget pm 8) vz)) (+ (* (aget pm 5) vy) (* (aget pm 9) vz)) (- vz)]))
         screen (fn [[cx cy cw]] [(* (+ 1.0 (/ (double cx) (double cw))) 0.5 w) (* (- 1.0 (/ (double cy) (double cw))) 0.5 h)])
         lerp (fn [a b ^double u] (mapv #(+ (double %1) (* u (- (double %2) (double %1)))) a b))]
+    (fn [beam origin dir]
+      (let [far (beams/box-exit origin dir box)
+            at (fn [^double r] (mapv #(+ (double %1) (* r (double %2))) origin dir))
+            c0 (clip (at 0.0)) c1 (clip (at far))
+            w0 (double (nth c0 2)) w1 (double (nth c1 2))]
+        (when (and (pos? far) (or (>= w0 near-w) (>= w1 near-w)))
+          (let [[c0 r0] (if (< w0 near-w) (let [u (/ (- near-w w0) (- w1 w0))] [(lerp c0 c1 u) (* u far)]) [c0 0.0])
+                [c1 r1] (if (< w1 near-w) (let [u (/ (- near-w w1) (- w0 w1))] [(lerp c1 c0 u) (* (- 1.0 u) far)]) [c1 far])
+                [ax ay] (screen c0) [bx by] (screen c1)
+                ax (double ax) ay (double ay) bx (double bx) by (double by)
+                d (/ (double (:diameter-mm beam 4)) 1000.0)
+                div (/ (double (:divergence-mrad beam 1)) 1000.0)
+                half-width (fn [r c] (+ 1.0 (max 1.5 (min 32.0 (* 1.5 (/ (+ d (* div (double r))) (* (double (nth c 2)) pa)))))))
+                h0 (double (half-width r0 c0)) h1 (double (half-width r1 c1))
+                len (Math/hypot (- bx ax) (- by ay))
+                ux (if (> len 1e-4) (/ (- bx ax) len) 1.0)
+                uy (if (> len 1e-4) (/ (- by ay) len) 0.0)]
+            {:h0 h0 :h1 h1 :len len :ux ux :uy uy
+             :ex0 (- ax (* ux h0)) :ey0 (- ay (* uy h0))
+             :ex1 (+ bx (* ux h1)) :ey1 (+ by (* uy h1))}))))))
+
+(defn- fragments
+  "About how many fragments the beams pass shades for job, from every
+   every-th step: each step's trapezoid (outliner), clipped to the image. The
+   perf-experiments renderer counts them on the GPU instead (--count)."
+  [{:keys [camera projectors haze]} every]
+  (let [[w h] (:resolution camera)
+        w (double w) h (double h)
+        outline (outliner camera (:box haze))
+        every (long every)]
     (* every
        (reduce + (for [{:keys [origin ^floats steps beam] c :count} projectors
                        k (range 0 c every)
                        :let [base (* (long k) beams/floats-per-step)
                              dir [(aget steps base) (aget steps (+ base 1)) (aget steps (+ base 2))]
-                             far (beams/box-exit origin dir box)
-                             at (fn [^double r] (mapv #(+ (double %1) (* r (double %2))) origin dir))
-                             c0 (clip (at 0.0)) c1 (clip (at far))
-                             w0 (double (nth c0 2)) w1 (double (nth c1 2))]
-                       :when (and (pos? far) (or (>= w0 0.05) (>= w1 0.05)))
-                       :let [[c0 r0] (if (< w0 0.05) (let [u (/ (- 0.05 w0) (- w1 w0))] [(lerp c0 c1 u) (* u far)]) [c0 0.0])
-                             [c1 r1] (if (< w1 0.05) (let [u (/ (- 0.05 w1) (- w0 w1))] [(lerp c1 c0 u) (* (- 1.0 u) far)]) [c1 far])
-                             [ax ay] (screen c0) [bx by] (screen c1)
-                             d (/ (double (:diameter-mm beam 4)) 1000.0)
-                             div (/ (double (:divergence-mrad beam 1)) 1000.0)
-                             h0 (+ 1.0 (max 1.5 (min 32.0 (* 1.5 (/ (+ d (* div (double r0))) (* (double (nth c0 2)) pa))))))
-                             h1 (+ 1.0 (max 1.5 (min 32.0 (* 1.5 (/ (+ d (* div (double r1))) (* (double (nth c1 2)) pa))))))
-                             len (Math/hypot (- (double bx) (double ax)) (- (double by) (double ay)))
-                             ;; The trapezoid runs h0 and h1 beyond its ends
-                             total (+ len h0 h1)
-                             ux (if (> len 1e-4) (/ (- (double bx) (double ax)) len) 1.0)
-                             uy (if (> len 1e-4) (/ (- (double by) (double ay)) len) 0.0)
-                             ex0 (- (double ax) (* ux h0)) ey0 (- (double ay) (* uy h0))
-                             ex1 (+ (double bx) (* ux h1)) ey1 (+ (double by) (* uy h1))
+                             line (outline beam origin dir)]
+                       :when line
+                       :let [{:keys [h0 h1 len ex0 ey0 ex1 ey1]} line
+                             h0 (double h0) h1 (double h1)
                              ;; The image grown by the half width, so a quad along an edge counts
                              m (max h0 h1)
-                             range (clip-range (+ ex0 m) (+ ey0 m) (+ ex1 m) (+ ey1 m) (+ w m m) (+ h m m))]
-                       :when range
-                       :let [[lo hi] range
+                             shown (clip-range (+ (double ex0) m) (+ (double ey0) m) (+ (double ex1) m) (+ (double ey1) m)
+                                               (+ w m m) (+ h m m))]
+                       :when shown
+                       :let [[lo hi] shown
                              width-at (fn [^double t] (* 2.0 (+ h0 (* t (- h1 h0)))))]]
-                   (* total (- (double hi) (double lo)) 0.5 (+ (double (width-at lo)) (double (width-at hi)))))))))
+                   (* (+ (double len) h0 h1) (- (double hi) (double lo)) 0.5
+                      (+ (double (width-at lo)) (double (width-at hi)))))))))
 
 ;; Fragments if a moving segment were drawn as one sheet (estimated)
 
@@ -365,47 +386,15 @@
     (Math/abs (* 0.5 (reduce + (map (fn [[ax ay] [bx by]] (- (* (double ax) (double by)) (* (double bx) (double ay))))
                                     poly (conj (vec (rest poly)) (first poly))))))))
 
-(def ^:private margin-scale
-  ;; Experiments: the quads' half width over beams.wgsl's
-  (atom 1.0))
-
-(defn- quad-of
-  "The corners on the image of the quad beams.wgsl draws for a beam from
-   origin along dir, or nil when it's behind the camera or out of the haze."
-  [camera box beam origin dir]
-  (let [^doubles v (optics/view camera)
-        ^doubles pm (optics/projection camera)
-        [w h] (:resolution camera)
-        w (double w) h (double h)
-        pa (/ (* 2.0 (Math/tan (/ (Math/toRadians (double (:fov-deg camera))) 2.0))) h)
-        clip (fn [[x y z]]
-               (let [x (double x) y (double y) z (double z)
-                     row (fn ^double [^long r] (+ (* (aget v r) x) (* (aget v (+ 4 r)) y) (* (aget v (+ 8 r)) z) (aget v (+ 12 r))))
-                     vx (row 0) vy (row 1) vz (row 2)]
-                 [(+ (* (aget pm 0) vx) (* (aget pm 8) vz)) (+ (* (aget pm 5) vy) (* (aget pm 9) vz)) (- vz)]))
-        screen (fn [[cx cy cw]] [(* (+ 1.0 (/ (double cx) (double cw))) 0.5 w) (* (- 1.0 (/ (double cy) (double cw))) 0.5 h)])
-        lerp (fn [a b ^double u] (mapv #(+ (double %1) (* u (- (double %2) (double %1)))) a b))
-        far (beams/box-exit origin dir box)
-        at (fn [^double r] (mapv #(+ (double %1) (* r (double %2))) origin dir))]
-    (when (pos? far)
-      (let [c0 (clip (at 0.0)) c1 (clip (at far))
-            w0 (double (nth c0 2)) w1 (double (nth c1 2))]
-        (when (or (>= w0 0.05) (>= w1 0.05))
-          (let [[c0 r0] (if (< w0 0.05) (let [u (/ (- 0.05 w0) (- w1 w0))] [(lerp c0 c1 u) (* u far)]) [c0 0.0])
-                [c1 r1] (if (< w1 0.05) (let [u (/ (- 0.05 w1) (- w0 w1))] [(lerp c1 c0 u) (* (- 1.0 u) far)]) [c1 far])
-                [ax ay] (screen c0) [bx by] (screen c1)
-                d (/ (double (:diameter-mm beam 4)) 1000.0)
-                div (/ (double (:divergence-mrad beam 1)) 1000.0)
-                h0 (* (double @margin-scale) (+ 1.0 (max 1.5 (min 32.0 (* 1.5 (/ (+ d (* div (double r0))) (* (double (nth c0 2)) pa)))))))
-                h1 (* (double @margin-scale) (+ 1.0 (max 1.5 (min 32.0 (* 1.5 (/ (+ d (* div (double r1))) (* (double (nth c1 2)) pa)))))))
-                len (Math/hypot (- (double bx) (double ax)) (- (double by) (double ay)))
-                ux (if (> len 1e-4) (/ (- (double bx) (double ax)) len) 1.0)
-                uy (if (> len 1e-4) (/ (- (double by) (double ay)) len) 0.0)
-                nx (- uy) ny ux
-                ex0 (- (double ax) (* ux h0)) ey0 (- (double ay) (* uy h0))
-                ex1 (+ (double bx) (* ux h1)) ey1 (+ (double by) (* uy h1))]
-            [[(- ex0 (* nx h0)) (- ey0 (* ny h0))] [(+ ex0 (* nx h0)) (+ ey0 (* ny h0))]
-             [(+ ex1 (* nx h1)) (+ ey1 (* ny h1))] [(- ex1 (* nx h1)) (- ey1 (* ny h1))]]))))))
+(defn- quad-corners
+  "The corners on the image of the quad about an outliner's line; nil of nil."
+  [line]
+  (when line
+    (let [{:keys [h0 h1 ux uy ex0 ey0 ex1 ey1]} line
+          h0 (double h0) h1 (double h1) ex0 (double ex0) ey0 (double ey0) ex1 (double ex1) ey1 (double ey1)
+          nx (- (double uy)) ny (double ux)]
+      [[(- ex0 (* nx h0)) (- ey0 (* ny h0))] [(+ ex0 (* nx h0)) (+ ey0 (* ny h0))]
+       [(+ ex1 (* nx h1)) (+ ey1 (* ny h1))] [(- ex1 (* nx h1)) (- ey1 (* ny h1))]])))
 
 (defn- sheet-fragments
   "About how many fragments the beams pass would shade if each lit segment
@@ -414,7 +403,7 @@
    two ends' quads. Also returns how many primitives: [fragments prims]."
   [{:keys [camera haze]} scene windows t0 t1]
   (let [[w h] (:resolution camera)
-        box (:box haze)
+        outline (outliner camera (:box haze))
         t0 (long t0) t1 (long t1)]
     (reduce
      (fn [[frags prims] [p {:keys [n ^longs t ^doubles x ^doubles y ^doubles r ^doubles g ^doubles b]}]]
@@ -435,8 +424,8 @@
                        still? (= (subvec da 0 3) (subvec db 0 3))]
                    (if (and still? (= last-dir (subvec da 0 3)))
                      (recur (inc i) frags prims last-dir)
-                     (let [qa (quad-of camera box (:beam p) origin (subvec da 0 3))
-                           qb (when-not still? (quad-of camera box (:beam p) origin (subvec db 0 3)))
+                     (let [qa (quad-corners (outline (:beam p) origin (subvec da 0 3)))
+                           qb (when-not still? (quad-corners (outline (:beam p) origin (subvec db 0 3))))
                            poly (hull (concat qa qb))]
                        (recur (inc i) (+ frags (area (clip-poly poly w h))) (inc prims) (when still? (subvec da 0 3))))))
                  (recur (inc i) frags prims nil)))))))
@@ -457,13 +446,10 @@
     (.mkdirs (.getParentFile (java.io.File. ^String path)))
     (javax.imageio.ImageIO/write img "png" (java.io.File. ^String path))))
 
-(defn- film-for [n [width height] {:keys [camera step-px] :as opts}]
-  (let [s (cond-> (film/with-camera (rig n camera opts) {:resolution [width height]})
-            step-px (assoc :step-px step-px)
-            (:merge? opts) (assoc :merge? true)
-            (:frame-runs? opts) (assoc :frame-runs? true)
-            (:reference-cpu? opts) (assoc :reference-cpu? true)
-            (:sheets-gpu? opts) (assoc :sheets-gpu? true))
+(defn- film-for [n size {:keys [camera] :as opts}]
+  (let [s (merge (film/with-camera (rig n camera opts) {:resolution size})
+                 ;; For frame-parts
+                 (select-keys opts [:step-px :merge? :frame-runs? :reference-cpu? :sheets-gpu?]))
         start-ns 0]
     [(film/film s [] start-ns) (if (:empty? opts) (fn [f _] f) (feeder s start-ns))]))
 
@@ -472,8 +458,8 @@
   ;; main one ignores them
   (atom {}))
 
-(defn- renderer [n [width height] fmt]
-  (render/renderer (merge {:width width :height height :max-projectors (max 64 (long n)) :format fmt
+(defn- renderer [[width height] fmt]
+  (render/renderer (merge {:width width :height height :format fmt
                            :timestamps? true}
                           @renderer-opts)))
 
@@ -484,27 +470,29 @@
   "Frames one after another, each part timed: a map of medians."
   [n size {:keys [frames warmup parallel?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :rgba8unorm)
-        timings (some-> (resolve 'idn-mock.sim.render/last-timings) deref)]
+        r (renderer size :rgba8unorm)
+        timings (some-> (resolve 'idn-mock.sim.render/last-timings) deref)
+        total (+ (long warmup) (long frames))]
     (try
       (loop [f f k 0 rows []]
-        (if (< k (+ (long warmup) (long frames)))
+        (if (< k total)
           (let [[t0 t1] (film/frame-window f k 0)
                 a (System/nanoTime)
                 f (feed f t1)
                 feed-ms (ms a)
                 [f job parts] (frame-parts f t0 t1 k parallel?)
                 steps (reduce + (map :count (:projectors job)))
+                last? (= k (dec total))
                 b (System/nanoTime)
                 rgba (when-not (:no-gpu? opts) (render/frame! r job))
                 frame-ms (ms b)
-                _ (when (and rgba (:png opts) (= k (dec (+ (long warmup) (long frames)))))
+                _ (when (and rgba (:png opts) last?)
                     (write-png! rgba size (str (:png opts) "/stress-" n "-" (first size) "-" (name (:camera opts)) ".png")))
-                row (merge (dissoc parts :windows) {:feed-ms feed-ms :frame-ms frame-ms :steps steps
-                                  :cpu-ms (+ feed-ms (double (:track-ms parts)) (double (:steps-ms parts)))
-                                  :fragments (when (= k (dec (+ (long warmup) (long frames))))
-                                               (fragments job (max 1 (quot steps 20000))))}
-                           (when (and (:sheets? opts) (= k (dec (+ (long warmup) (long frames)))))
+                row (merge (dissoc parts :windows)
+                           {:feed-ms feed-ms :frame-ms frame-ms :steps steps
+                            :cpu-ms (+ feed-ms (double (:track-ms parts)) (double (:steps-ms parts)))
+                            :fragments (when last? (fragments job (max 1 (quot steps 20000))))}
+                           (when (and (:sheets? opts) last?)
                              (let [[fr pr] (sheet-fragments job (:scene f) (:windows parts) t0 t1)]
                                {:sheet-fragments fr :sheet-prims pr}))
                            (when (and timings (not (:no-gpu? opts))) (select-keys @timings gpu-keys)))]
@@ -517,13 +505,13 @@
   "sim render's pipeline (idn-mock.sim.main/render-video!): frames a second."
   [n [width height :as size] {:keys [frames warmup parallel? ffmpeg?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :rgba8unorm)
+        r (renderer size :rgba8unorm)
         total (+ (long warmup) (long frames))
         w (cond ffmpeg?
                 (video/writer {:ffmpeg "ffmpeg" :width width :height height :fps 30 :crf 16
                                :out (str "target/stress-" n "-" width ".mp4")})
                 (:raw opts)
-                (let [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. (str (:raw opts) "-" n "-" width ".rgba")) (* 1 1024 1024))]
+                (let [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. (str (:raw opts) "-" n "-" width ".rgba")) (* 1024 1024))]
                   {:write! (fn [^bytes b] (.write o b)) :close! (fn [] (.close o))})
                 :else {:write! (fn [_]) :close! (fn [])})
         jobs (ArrayBlockingQueue. 3)
@@ -541,10 +529,10 @@
           (let [job (loop [] (or (.poll jobs 100 TimeUnit/MILLISECONDS)
                                  (if (realized? producer) (do @producer (throw (ex-info "no frames" {}))) (recur))))]
             (if (:pipelined? opts)
-              (when-let [rgba ((requiring-resolve 'idn-mock.sim.render/frame-pipelined!) r job)] ((:write! w) rgba))
+              (when-let [rgba (render/frame-pipelined! r job)] ((:write! w) rgba))
               ((:write! w) (render/frame! r job)))))
         (when (:pipelined? opts)
-          (when-let [rgba ((requiring-resolve 'idn-mock.sim.render/frame-pipelined!) r nil)] ((:write! w) rgba)))
+          (when-let [rgba (render/frame-pipelined! r nil)] ((:write! w) rgba)))
         ((:close! w))
         (/ (double frames) (/ (ms @started) 1000.0)))
       (finally (future-cancel producer) (render/close! r)))))
@@ -553,7 +541,7 @@
   "sim preview's render loop, uncapped, BGRA: frames a second."
   [n size {:keys [frames warmup parallel?] :as opts}]
   (let [[f feed] (film-for n size opts)
-        r (renderer n size :bgra8unorm)
+        r (renderer size :bgra8unorm)
         total (+ (long warmup) (long frames))
         period (long (/ 1e9 60))
         shutter (film/shutter-ns (get-in f [:scene :camera]))]

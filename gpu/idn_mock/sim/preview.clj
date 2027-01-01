@@ -84,7 +84,8 @@
   "What says a projector is the selected one: its name in a scene file, its
    unit and service in the window."
   [p]
-  (if (first (session/fixture p)) (session/fixture p) (:name p)))
+  (let [[unit :as fixture] (session/fixture p)]
+    (if unit fixture (:name p))))
 
 (def ^:private box-edges
   (let [corners (vec (for [x [0 1] y [0 1] z [0 1]] [x y z]))]
@@ -101,13 +102,13 @@
                 (let [pa (project a) pb (project b)]
                   (when (and pa pb (pos? (double (nth pa 2))) (pos? (double (nth pb 2))))
                     (.strokeLine gc (first pa) (second pa) (first pb) (second pb)))))
-        {[x0 y0 z0] :min [x1 y1 z1] :max} (:box haze)]
+        {box-min :min box-max :max} (:box haze)
+        corner (fn [c] (mapv (fn [k lo hi] (if (zero? (long k)) lo hi)) c box-min box-max))]
     (.clearRect gc 0 0 w h)
     (.setLineWidth gc 1.0)
     (.setStroke gc (Color/rgb 90 90 90 0.6))
     (doseq [[a b] box-edges]
-      (line! (mapv (fn [k lo hi] (if (zero? (long k)) lo hi)) a [x0 y0 z0] [x1 y1 z1])
-             (mapv (fn [k lo hi] (if (zero? (long k)) lo hi)) b [x0 y0 z0] [x1 y1 z1])))
+      (line! (corner a) (corner b)))
     (.setFont gc (Font. "System" 12.0))
     (doseq [p projectors]
       (let [beam (optics/projector-fn p)
@@ -415,18 +416,23 @@
                  :on-deleted stop-pulse!
                  :desc {:fx/type :canvas :id "overlay" :managed false :mouse-transparent true}}]}))
 
+(def ^:private ^:const default-latency-ms 50)
+
+(defn- half-size
+  "Half the scene camera's image, what the preview begins at."
+  [scene]
+  (mapv #(quot (long %) 2) (get-in scene [:camera :resolution])))
+
 (defn open!
   "Start rendering scene live from feed (idn-mock.sim.live, started), for
    view. opts are show!'s, and :edit (view's), :camera-state (an earlier
    ctx's, to look from where it did). With a :size the frames keep it;
    without, they follow the view's. Throws when there's no GPU to use."
-  [scene feed {:keys [size latency-ms max-fps edit camera-state] :or {latency-ms 50 max-fps 60} :as opts}]
-  (let [[cw ch] (get-in scene [:camera :resolution])
-        fixed? (some? size)
-        [w h :as size] (or size [(quot (long cw) 2) (quot (long ch) 2)])
+  [scene feed {:keys [size latency-ms max-fps edit camera-state] :or {latency-ms default-latency-ms max-fps 60} :as opts}]
+  (let [fixed? (some? size)
+        [w h :as size] (or size (half-size scene))
         renderer-opts (merge {:format :bgra8unorm :strips? true}
-                             (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                :support-sigmas :method :strips?]))
+                             (select-keys opts render/drawing-options))
         camera-state (or camera-state {:*orbit (atom (orbit-of (:camera scene)))
                                        :*use-orbit? (atom false)
                                        :*overlay? (atom true)})
@@ -479,7 +485,7 @@
   {:view view
    :rate-of rate
    :open! (fn [session camera-state {:keys [select!]}]
-            (let [latency-ms 50
+            (let [latency-ms (long default-latency-ms)
                   *scene (:*scene session)
                   feed (session/open-feed! session (* 1000000 latency-ms))
                   ctx (open! @*scene feed
@@ -499,7 +505,7 @@
                     (reset! *use-orbit? false))
    :show-guides! (fn [{:keys [*overlay?]} show?] (reset! *overlay? (boolean show?)))
    :camera-of (fn [{:keys [*use-orbit? *orbit]}]
-                (when @*use-orbit? (select-keys (orbit-camera {} @*orbit) [:position :look-at])))})
+                (when @*use-orbit? (orbit-camera {} @*orbit)))})
 
 ;; A window of its own, on a scene file
 
@@ -516,10 +522,9 @@
                                (condp = (.getCode e)
                                  KeyCode/C (swap! *use-orbit? not)
                                  KeyCode/O (swap! *overlay? not)
-                                 KeyCode/P (let [cam (orbit-camera {} @*orbit)]
-                                             (.setContent (Clipboard/getSystemClipboard)
-                                                          (doto (ClipboardContent.)
-                                                            (.putString (pr-str (select-keys cam [:position :look-at]))))))
+                                 KeyCode/P (.setContent (Clipboard/getSystemClipboard)
+                                                        (doto (ClipboardContent.)
+                                                          (.putString (pr-str (orbit-camera {} @*orbit)))))
                                  nil))
              :root {:fx/type :border-pane
                     :style "-fx-background-color: #121212;"
@@ -553,8 +558,7 @@
    closes everything it started."
   [scene-file units feed on-close & [{:keys [size snapshot after-s] :or {after-s 5} :as opts}]]
   (let [s (scene/read-scene scene-file)
-        [cw ch] (get-in s [:camera :resolution])
-        size (or size [(quot (long cw) 2) (quot (long ch) 2)])
+        size (or size (half-size s))
         *ui (atom {:problems [] :selected nil})
         ctx (assoc (open! s feed opts) :units (:units units) :*ui *ui)
         stop-watch (watch-scene! scene-file

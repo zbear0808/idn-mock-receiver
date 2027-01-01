@@ -9,7 +9,7 @@
             [idn-mock.sim.scene :as scene]
             [idn-mock.sim.video :as video]
             [idn-mock.units :as units])
-  (:import [java.util.concurrent ArrayBlockingQueue TimeUnit]))
+  (:import [java.util.concurrent ArrayBlockingQueue BlockingQueue TimeUnit]))
 
 (set! *warn-on-reflection* true)
 (set! *unchecked-math* :warn-on-boxed)
@@ -77,7 +77,10 @@ clj -M:<platform>:sim render [options]
 (defn- parse-args [args]
   (loop [[a b & more] args
          opts {}]
-    (let [num (fn [] (or (parse-double (str b)) (fail! a "takes a number, not" b)))]
+    (let [num (fn [] (or (parse-double (str b)) (fail! a "takes a number, not" b)))
+          size (fn [] (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! a "is WxH, not" b))]
+                        [(parse-long w) (parse-long h)]))
+          on? (fn [] (case b "on" true "off" false (fail! a "is on or off, not" b)))]
       (case a
         nil opts
         "--scene" (recur more (assoc opts :scene b))
@@ -86,59 +89,58 @@ clj -M:<platform>:sim render [options]
         "--from" (recur more (assoc opts :from (num)))
         "--to" (recur more (assoc opts :to (num)))
         "--fps" (recur more (assoc opts :fps (num)))
-        "--resolution" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--resolution is WxH, not" b))]
-                         (recur more (assoc opts :resolution [(parse-long w) (parse-long h)])))
+        "--resolution" (recur more (assoc opts :resolution (size)))
         "--audio" (recur more (assoc opts :audio b))
         "--audio-offset" (recur more (assoc opts :audio-offset (num)))
         "--lowres-sweep-px" (recur more (assoc opts :lowres-sweep-px (num)))
         "--along-pieces" (recur more (assoc opts :along-pieces (long (num))))
         "--along-pieces-half" (recur more (assoc opts :along-pieces-half (long (num))))
-        "--pass-lists" (recur more (assoc opts :pass-lists? (case b "on" true "off" false (fail! "--pass-lists is on or off, not" b))))
+        "--pass-lists" (recur more (assoc opts :pass-lists? (on?)))
         "--support-sigmas" (recur more (assoc opts :support-sigmas (num)))
         "--method" (recur more (assoc opts :method (or (#{:scatter :gather} (keyword b)) (fail! "--method is scatter or gather, not" b))))
-        "--strips" (recur more (assoc opts :strips? (case b "on" true "off" false (fail! "--strips is on or off, not" b))))
+        "--strips" (recur more (assoc opts :strips? (on?)))
         "--crf" (recur more (assoc opts :crf (long (num))))
         "--encoder" (recur more (assoc opts :encoder (keyword b)))
         "--preset" (recur more (assoc opts :preset b))
         "--bitrate" (recur more (assoc opts :bitrate b))
         "--ffmpeg" (recur more (assoc opts :ffmpeg b))
         "--record" (recur more (assoc opts :record b))
-        "--addon" (recur more (update opts :addons (fnil conj []) b))
+        ;; load-addons! has read these
+        "--addon" (recur more opts)
         "--host" (recur more (assoc opts :host b))
-        "--size" (let [[_ w h] (or (re-matches #"(\d+)x(\d+)" (str b)) (fail! "--size is WxH, not" b))]
-                   (recur more (assoc opts :size [(parse-long w) (parse-long h)])))
+        "--size" (recur more (assoc opts :size (size)))
         "--latency-ms" (recur more (assoc opts :latency-ms (long (num))))
         "--max-fps" (recur more (assoc opts :max-fps (long (num))))
         "--snapshot" (recur more (assoc opts :snapshot b))
         "--after" (recur more (assoc opts :after-s (num)))
         (fail! "Unknown option:" a)))))
 
-(defn render-video!
-  "Render the recording in the scene to opts's :out. Returns the number of
-   frames written. :scene is a file, or a scene already read. :progress?
-   prints a line as it goes; :on-frame is called with the frames done and
-   their total, and stops it by returning false."
-  [opts]
-  (let [{:keys [scene recording out from to fps resolution ffmpeg progress? on-frame] :as opts}
-        (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
-        s (film/with-camera (if (map? scene) scene (film/read-scene scene)) {:fps fps :resolution resolution})
-        [f length-s] (film/of-recording s recording)
-        cam (:camera s)
-        [width height] (:resolution cam)
-        from (double (or from 0.0))
-        to (double (min (double length-s) (double (or to length-s))))
-        ;; 0.5 s at 10 fps is 5 frames, though (0.7 - 0.2) * 10 is 4.99...
-        n (max 0 (long (Math/floor (+ 1e-6 (* (- to from) (double (:fps cam)))))))
-        ffmpeg (when (video/ffmpeg-available? ffmpeg) ffmpeg)
-        w (video/writer (assoc opts :ffmpeg ffmpeg :width width :height height :fps (:fps cam) :out out))
-        ;; Offline, a frame of a big rig may take seconds: wait a minute
-        ;; Pieces as well as the half size: at 1080p as fast as the half
-        ;; size alone, and closer to the per-pixel frame where beams pass
-        ;; the lens (09-performance.md, "Both approximations")
-        ;; And strips: 09-performance.md, "Strips"
-        r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
-                                  (select-keys opts [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists?
-                                                     :support-sigmas :method :strips?])))
+(defn- next-job
+  "The producer's next job from jobs, waiting for it. Throws what the
+   producer threw, or when it ended without another."
+  [^BlockingQueue jobs producer]
+  (loop []
+    ;; Asked before the wait: the last job may come as the wait runs out
+    (let [ended? (realized? producer)]
+      (or (.poll jobs 100 TimeUnit/MILLISECONDS)
+          (if ended?
+            (do @producer (throw (ex-info "the frames stopped coming" {})))
+            (recur))))))
+
+(defn- print-progress! [k n from fps started]
+  (let [secs (/ (- (System/nanoTime) (long started)) 1e9)
+        k (long k)
+        rate (/ (inc k) secs)]
+    (binding [*out* *err*]
+      (print (format "\rframe %d/%d  %.2f s into the show  %.1f frames/s  %.0f s left   "
+                     (inc k) n (+ (double from) (/ k (double fps))) rate (/ (- (long n) k 1) rate)))
+      (flush))))
+
+(defn- draw-film!
+  "Film f's n frames from from (seconds) through renderer r to writer w,
+   until on-frame says to stop."
+  [r w f n from {:keys [fps progress? on-frame]}]
+  (let [n (long n)
         ;; The CPU's half of frame k+1 (scanners, steps) while the GPU draws k
         jobs (ArrayBlockingQueue. 3)
         producer (future
@@ -150,28 +152,50 @@ clj -M:<platform>:sim render [options]
         started (System/nanoTime)]
     (try
       (loop [k 0]
-       (when (< k n)
-        (let [job (loop []
-                    (or (.poll jobs 100 TimeUnit/MILLISECONDS)
-                        (if (realized? producer) (do @producer (throw (ex-info "the frames stopped coming" {}))) (recur))))]
+        (when (< k n)
           ;; A frame behind: the GPU draws this one while the last maps
-          (when-let [frame (render/frame-pipelined! r job)] ((:write! w) frame))
-          (when (and progress? (or (= k (dec n)) (zero? (long (mod k (max 1 (long (:fps cam))))))))
-            (let [secs (/ (- (System/nanoTime) started) 1e9)
-                  rate (/ (inc k) secs)]
-              (binding [*out* *err*]
-                (print (format "\rframe %d/%d  %.2f s into the show  %.1f frames/s  %.0f s left   "
-                               (inc k) n (+ from (/ k (double (:fps cam)))) rate (/ (- n k 1) rate)))
-                (flush)))))
-        (when (or (nil? on-frame) (on-frame (inc k) n))
-          (recur (inc k)))))
+          (when-let [frame (render/frame-pipelined! r (next-job jobs producer))] ((:write! w) frame))
+          (when (and progress? (or (= k (dec n)) (zero? (long (mod k (max 1 (long fps)))))))
+            (print-progress! k n from fps started))
+          (when (or (nil? on-frame) (on-frame (inc k) n))
+            (recur (inc k)))))
       (when-let [frame (render/frame-pipelined! r nil)] ((:write! w) frame))
+      (finally (future-cancel producer)))))
+
+(defn render-video!
+  "Render the recording in the scene to opts's :out. Returns the number of
+   frames written. :scene is a file, or a scene already read. :progress?
+   prints a line as it goes; :on-frame is called with the frames done and
+   their total, and stops it by returning false."
+  [opts]
+  (let [{:keys [scene recording out from to fps resolution ffmpeg progress? on-frame] :as opts}
+        (merge {:crf 16 :ffmpeg "ffmpeg"} opts)
+        s (film/with-camera (if (map? scene) scene (scene/read-scene scene)) {:fps fps :resolution resolution})
+        [f length-s] (film/of-recording s recording)
+        cam (:camera s)
+        [width height] (:resolution cam)
+        from (double (or from 0.0))
+        to (double (min (double length-s) (double (or to length-s))))
+        ;; 0.5 s at 10 fps is 5 frames, though (0.7 - 0.2) * 10 is 4.99...
+        n (max 0 (long (Math/floor (+ 1e-6 (* (- to from) (double (:fps cam)))))))
+        ffmpeg (when (video/ffmpeg-available? ffmpeg) ffmpeg)
+        w (video/writer (assoc opts :ffmpeg ffmpeg :width width :height height :fps (:fps cam) :out out))]
+    (try
+      ;; Offline, a frame of a big rig may take seconds: wait a minute
+      ;; Pieces as well as the half size: at 1080p as fast as the half
+      ;; size alone, and closer to the per-pixel frame where beams pass
+      ;; the lens (09-performance.md, "Both approximations")
+      ;; And strips: 09-performance.md, "Strips"
+      (let [r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
+                                      (select-keys opts render/drawing-options)))]
+        (try (draw-film! r w f n from {:fps (:fps cam) :progress? progress? :on-frame on-frame})
+             (finally (render/close! r))))
       ((:close! w))
-      (when progress? (binding [*out* *err*] (println)))
-      n
-      (finally
-        (future-cancel producer)
-        (render/close! r)))))
+      (catch Throwable t
+        ((:abort! w))
+        (throw t)))
+    (when progress? (binding [*out* *err*] (println)))
+    n))
 
 (defn start-live!
   "The scene's units, started on host and fed to a live feed (and a
@@ -216,9 +240,7 @@ clj -M:<platform>:sim render [options]
                 (doseq [r (:units (:units l))]
                   (println (str "Unit \"" (get-in r [:unit :name]) "\" listening on " (:host r) ":" (:port r))))
                 (let [show! (requiring-resolve 'idn-mock.sim.preview/show!)
-                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts [:size :latency-ms :max-fps :snapshot :after-s
-                                                                                                   :lowres-sweep-px :along-pieces
-                                                                                                   :along-pieces-half :pass-lists? :support-sigmas :method :strips?]))]
+                      close (show! scene (:units l) (:feed l) #(deliver done true) (select-keys opts (into [:size :latency-ms :max-fps :snapshot :after-s] render/drawing-options)))]
                   @done
                   (close)
                   (stop-live! l)))

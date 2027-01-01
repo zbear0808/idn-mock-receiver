@@ -7,6 +7,7 @@
    property's folder: clj -M:<platform>:test:screenshots writes docs/images."
   (:require [clojure.test :refer [deftest is]]
             [idn-mock.fx :as ui]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.viewer :as viewer]))
@@ -43,7 +44,7 @@
    sequence numbers from *seq."
   [s r *seq channel points n]
   (dotimes [i n]
-    (ui/send! s r (p/frame-packet (swap! *seq inc) channel (* (long i) 16667) points))
+    (net/send! s r (p/frame-packet (swap! *seq inc) channel (* (long i) 16667) points))
     (Thread/sleep 16)))
 
 (defn- settle!
@@ -54,19 +55,19 @@
 
 (deftest streams-screenshot-test
   (ui/with-viewer [r {:name "Bench DAC"}]
-    (let [scanner (ui/sender)
-          a (ui/sender)
+    (let [scanner (net/sender)
+          a (net/sender)
           *seq (atom 0)]
       (try
         ;; Discovery first, as laser-show's Scan does it
-        (ui/send! scanner r (byte-array [0x10 0 0 1]))
-        (ui/send! scanner r (byte-array [0x12 0 0 1]))
+        (net/send! scanner r (byte-array [0x10 0 0 1]))
+        (net/send! scanner r (byte-array [0x12 0 0 1]))
         (stream! a r *seq 0 rainbow-star 1)
         (stream! a r *seq 1 lissajous 1)
         (is (rx/wait-for! #(= 2 (count (ui/canvases))) 3000))
         (dotimes [_ 30]
-          (ui/send! a r (p/frame-packet (swap! *seq inc) 0 (* @*seq 8333) rainbow-star))
-          (ui/send! a r (p/frame-packet (swap! *seq inc) 1 (* @*seq 8333) lissajous))
+          (net/send! a r (p/frame-packet (swap! *seq inc) 0 (* @*seq 8333) rainbow-star))
+          (net/send! a r (p/frame-packet (swap! *seq inc) 1 (* @*seq 8333) lissajous))
           (Thread/sleep 16))
         (settle!)
         (is (every? #(> (ui/coloured-pixels %) 1000) (vals (ui/canvases))) "both shapes are drawn")
@@ -75,8 +76,8 @@
 
 (deftest problems-screenshot-test
   (ui/with-viewer [r {:name "Bench DAC"}]
-    (let [good (ui/sender)
-          gone (ui/sender)
+    (let [good (net/sender)
+          gone (net/sender)
           *good (atom 0)
           *gone (atom 0)
           lit-first (assoc-in spiral [0 2] 1.0)]
@@ -103,15 +104,15 @@
 (deftest units-screenshot-test
   (ui/with-units-viewer [u [{:name "Stage left"} {:name "Stage right"}]]
     (let [[l r] (:units u)
-          a (ui/sender)
+          a (net/sender)
           ;; A connection to each unit, so a sequence of its own (Hello §6)
           *l (atom 0)
           *r (atom 0)]
       (try
         (dotimes [_ 30]
-          (ui/send! a l (p/frame-packet (swap! *l inc) 0 (* @*l 8333) rainbow-star))
-          (ui/send! a r (p/frame-packet (swap! *r inc) 0 (* @*r 8333) spiral))
-          (ui/send! a r (p/frame-packet (swap! *r inc) 1 (* @*r 8333) lissajous))
+          (net/send! a l (p/frame-packet (swap! *l inc) 0 (* @*l 8333) rainbow-star))
+          (net/send! a r (p/frame-packet (swap! *r inc) 0 (* @*r 8333) spiral))
+          (net/send! a r (p/frame-packet (swap! *r inc) 1 (* @*r 8333) lissajous))
           (Thread/sleep 16))
         (is (every? #(= [] (rx/violations %)) (:units u)))
         (is (rx/wait-for! #(= 3 (count (ui/canvases))) 3000))

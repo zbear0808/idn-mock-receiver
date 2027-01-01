@@ -166,7 +166,7 @@
         (let [version (::version (read-header i path))]
           (loop [acc init]
             (if-let [r (read-record i version)]
-            (let [acc (f acc r)]
+              (let [acc (f acc r)]
                 (if (reduced? acc) @acc (recur acc)))
               acc)))))))
 

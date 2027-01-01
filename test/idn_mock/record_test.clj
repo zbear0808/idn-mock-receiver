@@ -1,20 +1,14 @@
 (ns idn-mock.record-test
   "Recording what units receive, and replaying it into each fixture's frames."
   (:require [clojure.test :refer [deftest is testing]]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx]
             [idn-mock.record :as record]
             [idn-mock.sim.playback :as playback]
             [idn-mock.sim.replay :as replay]
             [idn-mock.units :as units])
-  (:import [java.io File RandomAccessFile]
-           [java.net DatagramPacket DatagramSocket InetAddress]))
-
-(defn- client ^DatagramSocket []
-  (doto (DatagramSocket. 0 (InetAddress/getLoopbackAddress)) (.setSoTimeout 1000)))
-
-(defn- send! [^DatagramSocket s r ^bytes b]
-  (.send s (DatagramPacket. b (alength b) (InetAddress/getLoopbackAddress) (int (:port r)))))
+  (:import [java.io File RandomAccessFile]))
 
 (defn- temp ^File []
   (doto (File/createTempFile "idn-mock" ".idnrec") (.deleteOnExit)))
@@ -31,19 +25,17 @@
   (units/stop! u)
   (record/close! rec))
 
-(defn- dot [x] [[x 0.0 0.0 0.0 0.0] [x 0.0 1.0 1.0 1.0]])
-
 (deftest records-what-every-unit-receives-test
   (let [file (temp)
         session (recording! [{:name "Left"} {:name "Right"}] file)
         [u _] session
         [l r] (:units u)
-        s (client)]
+        s (net/sender)]
     (try
-      (send! s l (byte-array [0x10 0 0 1]))  ; a scan: answered, not recorded
+      (net/send! s l (byte-array [0x10 0 0 1]))  ; a scan: answered, not recorded
       (dotimes [i 5]
-        (send! s l (p/frame-packet (inc i) 0 (* i 1000) (dot 0.1)))
-        (send! s r (p/frame-packet (inc i) 0 (* i 1000) (dot 0.2))))
+        (net/send! s l (p/frame-packet (inc i) 0 (* i 1000) (p/dot 0.1)))
+        (net/send! s r (p/frame-packet (inc i) 0 (* i 1000) (p/dot 0.2))))
       (is (rx/wait-for! #(= [5 5] (map (fn [x] @(:arrived x)) [l r])) 2000))
       (finally (.close s) (stop! session)))
     (let [h (record/header file)]
@@ -79,11 +71,11 @@
         session (recording! (repeat 8 {}) file)
         [u _] session
         pts (into [[0.0 0.0 0.0 0.0 0.0]] (repeat 199 [0.5 0.5 1.0 1.0 1.0]))
-        s (client)]
+        s (net/sender)]
     (try
       (dotimes [i 300]
         (doseq [x (:units u)]
-          (send! s x (p/frame-packet (inc i) 0 (* i 1000) pts))))
+          (net/send! s x (p/frame-packet (inc i) 0 (* i 1000) pts))))
       (rx/wait-for! #(= (* 8 300) (reduce + (map (fn [x] @(:arrived x)) (:units u)))) 5000)
       (finally (.close s) (stop! session)))
     (is (= (reduce + (map #(deref (:arrived %)) (:units u)))
@@ -97,16 +89,16 @@
                             file)
         [u _] session
         [l r] (:units u)
-        s (client)]
+        s (net/sender)]
     (try
       (dotimes [i 3]
-        (send! s l (p/frame-packet (inc i) 0 (* i 1000) (dot 0.1))))
-      (send! s l (p/packet 0x44 4))   ; Left's channel closes
+        (net/send! s l (p/frame-packet (inc i) 0 (* i 1000) (p/dot 0.1))))
+      (net/send! s l (p/packet 0x44 4))   ; Left's channel closes
       ;; Right: channel 0 routed to service 2, channel 1 to 0 (the default, 2)
       ;; then to 1
-      (send! s r (p/packet 0x40 1 (p/message {:channel 0 :config {:service 2} :data (p/frame-samples (map p/raw (dot 0.2)))})))
-      (send! s r (p/packet 0x40 2 (p/message {:channel 1 :ts 10 :config {:service 0} :data (p/frame-samples (map p/raw (dot 0.3)))})))
-      (send! s r (p/packet 0x40 3 (p/message {:channel 1 :ts 20 :config {:service 1} :data (p/frame-samples (map p/raw (dot 0.4)))})))
+      (net/send! s r (p/packet 0x40 1 (p/message {:channel 0 :config {:service 2} :data (p/frame-samples (map p/raw (p/dot 0.2)))})))
+      (net/send! s r (p/packet 0x40 2 (p/message {:channel 1 :ts 10 :config {:service 0} :data (p/frame-samples (map p/raw (p/dot 0.3)))})))
+      (net/send! s r (p/packet 0x40 3 (p/message {:channel 1 :ts 20 :config {:service 1} :data (p/frame-samples (map p/raw (p/dot 0.4)))})))
       (is (rx/wait-for! #(= [4 3] (map (fn [x] @(:arrived x)) [l r])) 2000))
       (finally (.close s) (stop! session)))
     (let [by (replay/by-fixture (playback/events file))
@@ -128,3 +120,14 @@
           (is (= 1000000000 (- (:ns dark) (:ns last-frame))))))
       (testing "each fixture's events are in time order"
         (is (every? (fn [evs] (apply <= (map :ns evs))) (vals by)))))))
+
+(deftest a-packet-held-up-past-the-timeout-test
+  ;; Its timestamp says the sender never stopped, but nothing came for a
+  ;; second: the receiver went dark meanwhile (it expires links by its own
+  ;; clock), so the replay does
+  (let [unit {:name "L" :services [{:id 1 :name "Laser" :default? true}]}
+        packet (fn [sq ts-ms at-ms]
+                 {:address "127.0.0.1" :port 5 :ns (* at-ms 1000000) :bytes (p/frame-packet sq 0 (* 1000 ts-ms) (p/dot 0.1))})
+        [_ events] (reduce (fn [[state evs] d] (let [[state more] (replay/step state unit d)] [state (into evs more)]))
+                           [{} []] [(packet 1 0 1) (packet 2 33 1501)])]
+    (is (= [[:frame 1] [:dark 1001] [:frame 1501]] (map (fn [e] [(:type e) (quot (:ns e) 1000000)]) events)))))

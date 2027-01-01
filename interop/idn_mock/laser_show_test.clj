@@ -80,7 +80,7 @@
   (let [r (rx/start! {:host "0.0.0.0" :port 7255 :name "Interop Mock"
                       :services [{:id 1 :name "Left" :default? true} {:id 2 :name "Right"}]})]
     (try
-      (let [[device :as devices] (ls-hello/discover-devices-with-services "127.0.0.1" 1000 1000)]
+      (let [[device :as devices] (ls-hello/discover-devices-with-services ["127.0.0.1"] 1000)]
         (is (= 1 (count devices)))
         (is (= 7255 (:port device)))
         (testing "its name, which ends at its zero padding (Hello §4.1.2; laser-show 84582845)"
@@ -91,7 +91,7 @@
 (deftest ^:broadcast laser-shows-broadcast-scan-finds-the-mock-test
   (let [r (rx/start! {:host "0.0.0.0" :port 7255 :name "Broadcast Mock"})]
     (try
-      (let [devices (ls-hello/discover-devices-with-services "255.255.255.255" 1000 1000)]
+      (let [devices (ls-hello/discover-devices-with-services ["255.255.255.255"] 1000)]
         (is (some #(str/starts-with? (:host-name %) "Broadcast Mock") devices)
             (str "found: " (pr-str (map (juxt :address :host-name) devices)))))
       (finally (rx/stop! r)))))

@@ -24,7 +24,8 @@ say which units there are, or change them (--port, --name, --services,
 
 Options:
   --host ADDRESS   address to bind (default 0.0.0.0, every interface)
-  --port N         UDP port (default 7255, where IDN-Hello servers listen)
+  --port N         UDP port (default 7255, where IDN-Hello servers listen;
+                   0 for a free one)
   --name NAME      the unit's name in scan replies (default \"IDN Mock\")
   --services A,B   one laser service per name (default one, \"Laser\")
   --buffer N       give each IDN channel a buffer of N ms (0-1000; default 0,
@@ -69,22 +70,30 @@ finds the one on 7255, and a sender reaches the others by their port.")
       svcs (assoc :services (services svcs)))
     (fail! "Not a unit ([KIND:]NAME[@PORT][=A,B]):" s)))
 
+(def ^:private takes-value
+  #{"--host" "--port" "--name" "--services" "--buffer" "--units" "--unit" "--unit-options" "--record" "--scene"
+    "--addon"})
+
 (defn- parse-args [args]
   (loop [[a b & more] args
          opts {:host "0.0.0.0" :port hello/hello-port :name "IDN Mock"}]
+    (when (and (takes-value a) (or (nil? b) (str/starts-with? b "--")))
+      (fail! a "takes a value"))
     (case a
       nil opts
       "--host" (recur more (assoc opts :host b))
-      "--port" (recur more (assoc opts :port (parse-long b) :own? true))
+      "--port" (let [n (parse-long b)]
+                 (when-not (and n (<= 0 (long n)) (<= (long n) 65535)) (fail! "--port takes 0 to 65535, not" b))
+                 (recur more (assoc opts :port n :own? true)))
       "--name" (recur more (assoc opts :name b :own? true))
       "--services" (recur more (assoc opts :services (services b) :own? true))
-      "--buffer" (let [n (parse-long (str b))]
+      "--buffer" (let [n (parse-long b)]
                    (when-not (buffer/valid-ms? n) (fail! "--buffer takes 0 to 1000 ms, not" b))
                    (recur more (assoc opts :buffer-ms n :own? true)))
-      "--units" (let [n (parse-long (str b))]
+      "--units" (let [n (parse-long b)]
                   (when-not (and n (<= 1 (long n)) (<= (long n) 64)) (fail! "--units takes 1 to 64, not" b))
                   (recur more (assoc opts :units n)))
-      "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit (str b))))
+      "--unit" (recur more (update opts :unit-specs (fnil conj []) (parse-unit b)))
       "--unit-options" (let [o (try (clojure.edn/read-string (str b)) (catch Exception _ nil))]
                          (cond
                            (empty? (:unit-specs opts)) (fail! "--unit-options goes after the --unit it's for")
@@ -115,11 +124,11 @@ finds the one on 7255, and a sender reaches the others by their port.")
 
 (defn- print-status [r]
   (println (str (units/unit-name r) ": " (units/status r)))
-  (doseq [[k {:keys [points fps closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
+  (doseq [[k {:keys [points closed? problems] :as s}] (sort-by (comp str key) @(:streams r))]
     (println (format "  %s: %d points, %.1f fps%s%s"
                      (let [kind (kinds/of r)]
                        (if-let [label (:stream-label kind)] (kinds/call-in kind label k s) (pr-str k)))
-                     (count points) (double (or fps 0.0))
+                     (count points) (session/fps s)
                      (case closed? :closed ", closed" :timed-out ", timed out" "")
                      (if (seq problems) (str ", last problem: " (:detail (peek problems))) "")))
     (when-let [b (:buffer s)]

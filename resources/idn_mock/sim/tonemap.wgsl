@@ -3,8 +3,8 @@
 //  - the bloom (a share of the blurred image) added;
 //  - out-of-gamut colours brought in by adding white until no component is
 //    negative: laser lines are monochromatic, outside sRGB;
-//  - a filmic curve (Narkowicz's fit of ACES), so bright beams go towards
-//    white as they do on camera;
+//  - a filmic curve (Narkowicz's fit of ACES, most of its toe gone), so bright
+//    beams go towards white as they do on camera and dim ones still show;
 //  - sRGB's transfer curve, a little grain, and a triangular dither so the
 //    haze's gradients don't band once a video encoder has them.
 
@@ -35,8 +35,13 @@ fn encode_srgb(c: vec3f) -> vec3f {
   return select(high, low, c <= vec3f(0.0031308));
 }
 
-fn aces(x: vec3f) -> vec3f {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+// Narkowicz's fit of ACES has 0.03 and 0.59 here: a toe that shows dim light
+// at a fifth of what it is, for a film's deep blacks. Beams from the side or
+// far off are all in it, and an eye in a dark room sees them well. With
+// these it starts at 0.86 of the light (more, and the haze behind a crowd's
+// view goes grey), and from 1 up is within 0.01 of the fit
+fn filmic(x: vec3f) -> vec3f {
+  return clamp((x * (2.51 * x + 0.12)) / (x * (2.43 * x + 0.72) + 0.14), vec3f(0.0), vec3f(1.0));
 }
 
 fn hash(p: vec3u) -> f32 {
@@ -65,7 +70,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
   var light = textureLoad(hdr, vec2i(position.xy), 0).rgb + params.bloom * upsample(glow, position.xy, full);
   if (params.low > 0.0) { light += upsample(low, position.xy, full); }
   light = light - min(min(min(light.r, light.g), light.b), 0.0);
-  let mapped = encode_srgb(aces(light));
+  let mapped = encode_srgb(filmic(light));
   let p = vec3u(vec2u(position.xy), u32(params.frame));
   let grain = params.grain * (hash(p + vec3u(11u, 5u, 2u)) - 0.5);
   let dither = (hash(p) + hash(p + vec3u(7u, 3u, 1u)) - 1.0) / 255.0;

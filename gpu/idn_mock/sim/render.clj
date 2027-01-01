@@ -8,7 +8,7 @@
 
    Light adds up in an rgba32float target (float32-blendable): the spike
    found rgba16float losing light where beams stack (docs/plans/simulator/
-   02-gpu-spike.md). A GPU without that feature is refused for now.
+   02-gpu-spike.md). A GPU without that feature is refused.
 
    Wide sweeps at half size (:lowres-sweep-px): nearly all of a big rig's
    fragments are sweeps', overlapping a hundred deep (09-performance.md).
@@ -50,12 +50,16 @@
   ;; beams.wgsl's StripStep
   128)
 
+(defn- value-of
+  "future's value, or throws what it threw."
+  [^Future future]
+  (try (.get future)
+       (catch ExecutionException e (throw (or (.getCause e) e)))))
+
 (defn- on-gpu
   "(f) on the renderer's thread; its value, or what it threw."
   [{:keys [^ExecutorService executor]} f]
-  (try
-    (.get (.submit executor ^Callable f))
-    (catch ExecutionException e (throw (or (.getCause e) e)))))
+  (value-of (.submit executor ^Callable f)))
 
 (defn- shader-source [file]
   (slurp (or (io/resource (str "idn_mock/sim/" file))
@@ -65,6 +69,11 @@
   ;; beams.wgsl's LIST_GROUP
   256)
 
+(defn- list-blocks
+  "How many workgroups of list-group n instances take."
+  ^long [^long n]
+  (quot (+ n (dec (long list-group))) (long list-group)))
+
 (defn- pass-lists
   "The pass lists' buffers for capacity instances (beams.wgsl's lists,
    list_local, list_blocks) and their bind groups, made with params and
@@ -73,7 +82,7 @@
   (let [capacity (long capacity)
         lists (gpu/buffer ctx label (* 3 4 capacity) #{:storage})
         local (gpu/buffer ctx (str label ", per instance") (* 4 capacity) #{:storage})
-        blocks (gpu/buffer ctx (str label ", per workgroup") (* 16 (quot (+ capacity (dec (long list-group))) (long list-group))) #{:storage})]
+        blocks (gpu/buffer ctx (str label ", per workgroup") (* 16 (list-blocks capacity)) #{:storage})]
     {:buffers [lists local blocks]
      :group (gpu/bind-group ctx label list-bgl [{:binding 0 :buffer lists}])
      :compute-group (gpu/bind-group ctx (str label ", made") list-compute-bgl
@@ -146,7 +155,7 @@
   "The half-size target's width and height, or nil when it's off. Rounded
    up: an odd size's half pixels are a little off square (by 1 in the
    width), and a sweep on the edge of :lowres-sweep-px might land in both
-   passes or neither, as the two no longer differ by exactly 2x."
+   passes or neither, as the two aren't exactly 2x apart."
   [{:keys [width height lowres-sweep-px]}]
   (when (and lowres-sweep-px (pos? (double lowres-sweep-px)))
     [(quot (inc (long width)) 2) (quot (inc (long height)) 2)]))
@@ -188,13 +197,17 @@
         (.putShort b (short i))))
     (.flip b)))
 
+(defn- index-buffer [ctx label ^ByteBuffer indices]
+  (let [b (gpu/buffer ctx label (.remaining indices) #{:index :copy-dst})]
+    (gpu/write-buffer! ctx b 0 indices)
+    b))
+
 (defn- beam-pipelines
   "beams.wgsl's pipelines in module: per pixel, in pieces, the sweeps the
    pieces leave out (fanning out), shaded per pixel, the strips, each
-   listed too, and
-   the compute passes that make the lists. The lists are made in the
-   module that draws them: their sort is then the vertex shaders' to the
-   bit (09-performance.md, Pass lists)."
+   listed too, and the compute passes that make the lists. The lists are
+   made in the module that draws them: their sort is then the vertex
+   shaders' to the bit (09-performance.md, Pass lists)."
   [ctx {:keys [bgl listed-layout list-layout]} module label]
   (let [pipeline (fn [what layout vertex fragment]
                    (gpu/render-pipeline ctx {:label (str what label) :module module
@@ -231,7 +244,14 @@
   (or compact
       (beam-pipelines ctx st (gpu/shader ctx "beams.wgsl, compact kernel" (beams-source true)) ", compact kernel")))
 
-(defn- setup [{:keys [width height max-projectors format] :as opts}]
+(def ^:private ^:const first-projectors
+  ;; Projectors a renderer has room for as it starts; it grows for more
+  64)
+
+(defn- projectors-buffer [ctx n]
+  (gpu/buffer ctx "projectors" (* (long n) (long projector-octets)) #{:storage :copy-dst}))
+
+(defn- setup [{:keys [width height format] :as opts}]
   (let [ctx (gpu/open)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
             (gpu/close ctx)
@@ -296,14 +316,11 @@
             :frame-buffer (gpu/buffer ctx "frame" frame-octets #{:uniform :copy-dst})
             :low-frame-buffer (gpu/buffer ctx "frame, half size" frame-octets #{:uniform :copy-dst})
             :low low :low-view low-view
-            :projector-buffer (gpu/buffer ctx "projectors" (* (long max-projectors) projector-octets) #{:storage :copy-dst})
+            :projector-buffer (projectors-buffer ctx first-projectors)
+            :projector-capacity first-projectors
             :beams (beam-pipelines ctx {:bgl bgl :listed-layout listed-layout :list-layout list-layout} module "")
-            :piece-indices (let [b (gpu/buffer ctx "piece indices" (* 12 (long max-pieces)) #{:index :copy-dst})]
-                             (gpu/write-buffer! ctx b 0 (piece-indices))
-                             b)
-            :strip-indices (let [b (gpu/buffer ctx "strip indices" 48 #{:index :copy-dst})]
-                             (gpu/write-buffer! ctx b 0 (strip-indices))
-                             b)
+            :piece-indices (index-buffer ctx "piece indices" (piece-indices))
+            :strip-indices (index-buffer ctx "strip indices" (strip-indices))
             :hdr hdr :hdr-view hdr-view
             :ldr ldr :ldr-view (gpu/view ctx ldr)
             :tone-params tone-params
@@ -385,9 +402,24 @@
 
 (def ^:private kernel-params (memoize kernel-params*))
 
+(def drawing-options
+  "The renderer's options that say how the beams are drawn, which sim render
+   and sim preview take from their command lines."
+  [:lowres-sweep-px :along-pieces :along-pieces-half :pass-lists? :support-sigmas :method :strips?])
+
+(def ^:private renderer-defaults
+  {:format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0 :pass-lists? true
+   ;; gather.wgsl's BINS: rows of theta a projector's block, one bit each of
+   ;; a mask (32 at most). The stress rig's N = 32 frame at 8 is within
+   ;; 4/255 of 32's and the gather pass 22% faster (09-performance.md): the
+   ;; centroid puts a bin's light where it is, and the haze along a ray
+   ;; changes slowly enough
+   :gather-bins 8
+   :gather-column-px 2.0})
+
 (defn renderer
-  "A renderer for frames of width x height. opts: :max-projectors (64),
-   :format of the frames, :rgba8unorm (the default) or :bgra8unorm (what
+  "A renderer for frames of width x height. opts: :format of the frames,
+   :rgba8unorm (the default) or :bgra8unorm (what
    JavaFX's images take), :timeout-ms how long a frame may take on the GPU
    before it's given up (10 s: live, a frame that slow is a hang; offline,
    a big rig's 1080p frame can take longer), :lowres-sweep-px the width
@@ -445,9 +477,7 @@
                   (reify ThreadFactory
                     (newThread [_ r] (doto (Thread. r "idn-mock-gpu") (.setDaemon true)))))
         r {:executor executor :width width :height height}
-        st (try (on-gpu r #(setup (merge {:max-projectors 64 :format :rgba8unorm :timeout-ms 10000 :lowres-sweep-px 6.0
-                                                     :pass-lists? true}
-                                                    opts)))
+        st (try (on-gpu r #(setup (merge renderer-defaults opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
     (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
 
@@ -461,6 +491,18 @@
 (defn- put-floats! [^ByteBuffer b xs]
   (doseq [x xs] (.putFloat b (float x))))
 
+(defn- put-colour-matrix!
+  "light/colour-matrix's m as beams.wgsl's red, green and blue: three
+   vec4f."
+  [b m]
+  (doseq [column (partition 3 m)] (put-floats! b (concat column [0]))))
+
+(defn- four-floats ^ByteBuffer [xs]
+  (.flip (doto (gpu/direct-buffer 16) (put-floats! xs))))
+
+(defn- four-ints ^ByteBuffer [^long a ^long b ^long c ^long d]
+  (.flip (doto (gpu/direct-buffer 16) (.putInt (int a)) (.putInt (int b)) (.putInt (int c)) (.putInt (int d)))))
+
 (defn- view-proj
   "The camera's projection times its view, column-major."
   ^doubles [camera]
@@ -472,6 +514,28 @@
               (double (reduce + (for [k (range 4)] (* (aget ^doubles p (+ (* 4 (long k)) r)) (aget ^doubles v (+ (* 4 c) (long k))))))))))
     m))
 
+(defn- v3- [[ax ay az] [bx by bz]] [(- (double ax) (double bx)) (- (double ay) (double by)) (- (double az) (double bz))])
+
+(defn- dot3 ^double [[ax ay az] [bx by bz]]
+  (+ (* (double ax) (double bx)) (* (double ay) (double by)) (* (double az) (double bz))))
+
+(defn- cross3 [[ax ay az] [bx by bz]]
+  (let [ax (double ax) ay (double ay) az (double az) bx (double bx) by (double by) bz (double bz)]
+    [(- (* ay bz) (* az by)) (- (* az bx) (* ax bz)) (- (* ax by) (* ay bx))]))
+
+(defn- unit [v] (let [n (Math/sqrt (dot3 v v))] (mapv #(/ (double %) n) v)))
+
+(defn- camera-axes
+  "The camera's forward, right and up, and the tangents of half its field
+   across and up: the rays beams.wgsl's fragments make."
+  [{:keys [position look-at resolution] :as camera}]
+  (let [[w h] resolution
+        f (unit (v3- look-at position))
+        [fx _ fz] f
+        right (unit [(- (double fz)) 0.0 fx])
+        t (optics/tan-half-fov camera)]
+    {:f f :right right :up (cross3 right f) :tx (* t (/ (double w) (double h))) :ty t}))
+
 (defn- frame-uniform
   "The Frame struct of beams.wgsl for camera, haze, a shutter of shutter-s
    seconds (its rolling sweep rolling-s), time-s into the film, drawn into
@@ -479,10 +543,9 @@
    with sweeps wider than wide-px (full-size pixels) drawn when mode is 1,
    the rest when -1, all when 0; the outline cut into pieces along the
    beam (0: not); kernel, Frame.kernel (kernel-params)."
-  ^ByteBuffer [{:keys [position look-at fov-deg resolution exposure] :as camera} haze shutter-s rolling-s time-s
+  ^ByteBuffer [{:keys [position resolution exposure] :as camera} haze shutter-s rolling-s time-s
                {[vw vh] :size :keys [wide-px mode pieces kernel]}]
-  (let [[w h] resolution
-        [vw vh] (if vw [vw vh] [w h])
+  (let [[_ h] resolution
         ;; Full-size pixels per pass pixel, upright. The light scales by its
         ;; inverse: beams.wgsl spreads a beam's light across it so that it
         ;; adds up to one pixel's worth, so at half size a pixel holds twice
@@ -491,25 +554,17 @@
         scale (/ (double h) (double vh))
         b (gpu/direct-buffer frame-octets)
         vp (view-proj camera)
-        f (let [[x y z] (map - look-at position) x (double x) y (double y) z (double z)
-                n (Math/sqrt (+ (* x x) (* y y) (* z z)))]
-            [(/ x n) (/ y n) (/ z n)])
-        right (let [[fx _ fz] f fx (double fx) fz (double fz) n (Math/hypot fx fz)] [(/ (- fz) n) 0.0 (/ fx n)])
-        up (let [[rx ry rz] right [fx fy fz] f
-                 rx (double rx) ry (double ry) rz (double rz) fx (double fx) fy (double fy) fz (double fz)]
-             [(- (* ry fz) (* rz fy)) (- (* rz fx) (* rx fz)) (- (* rx fy) (* ry fx))])
-        tan-half (Math/tan (/ (Math/toRadians (double fov-deg)) 2.0))
-        aspect (/ (double w) (double h))
+        {:keys [f right up tx ty]} (camera-axes camera)
         [x0 y0 z0] (get-in haze [:box :min])
         [x1 y1 z1] (get-in haze [:box :max])
         density (double (:density haze))]
     (put-floats! b vp)
-    (put-floats! b (concat position [(or pieces 0)]))
-    (put-floats! b (conj right (* tan-half aspect)))
-    (put-floats! b (conj up tan-half))
+    (put-floats! b (concat position [pieces]))
+    (put-floats! b (conj right tx))
+    (put-floats! b (conj up ty))
     (put-floats! b (conj f scale))
     (put-floats! b [x0 y0 z0 0 x1 y1 z1 0])
-    (put-floats! b [vw vh (/ (* 2.0 tan-half) (double vh)) (/ (* exposure-per-watt (double exposure)) (double shutter-s) scale)])
+    (put-floats! b [vw vh (/ (* 2.0 (double ty)) (double vh)) (/ (* exposure-per-watt (double exposure)) (double shutter-s) scale)])
     (put-floats! b [density (/ density (double (:albedo haze))) (:anisotropy haze) (:back-scatter haze)])
     (let [{:keys [amount scale-m seed drift-m-s]} (:noise haze)]
       ;; The seed moves the noise along a diagonal: another haze, the same
@@ -517,18 +572,16 @@
       ;; the shader's coordinates stay small
       (put-floats! b [amount (/ 1.0 (double scale-m)) (mod (* 101.37 (double (mod (long seed) 1000))) 16.0) time-s])
       (put-floats! b (concat drift-m-s [(:falloff-m haze)])))
-    (put-floats! b [shutter-s rolling-s (/ (double (or wide-px 0.0)) scale) (or mode 0)])
-    (put-floats! b (or kernel [0 0 0 0]))
+    (put-floats! b [shutter-s rolling-s (/ (double (or wide-px 0.0)) scale) mode])
+    (put-floats! b kernel)
     (.flip b)))
 
 (defn- projectors-uniform ^ByteBuffer [projectors]
   (let [b (gpu/direct-buffer (* (max 1 (count projectors)) projector-octets))]
     (doseq [{:keys [origin beam wavelength-nm]} projectors]
-      (put-floats! b (concat origin [(/ (double (:diameter-mm beam 4)) 1000.0)
-                                     (/ (double (:divergence-mrad beam 1)) 1000.0) 0 0 0]))
-      (let [m (light/colour-matrix (or wavelength-nm {:r 638 :g 532 :b 460}))]
-        (doseq [j (range 3)]
-          (put-floats! b (concat (subvec m (* 3 (long j)) (* 3 (inc (long j)))) [0])))))
+      (put-floats! b (concat origin [(/ (double (:diameter-mm beam)) 1000.0)
+                                     (/ (double (:divergence-mrad beam)) 1000.0) 0 0 0]))
+      (put-colour-matrix! b (light/colour-matrix wavelength-nm)))
     (when (empty? projectors) (put-floats! b (repeat 20 0)))
     (.flip b)))
 
@@ -631,12 +684,12 @@
   (let [o (* i (long sweep-floats))] (+ (aget out (+ o 4)) (aget out (+ o 5)) (aget out (+ o 6)))))
 
 (defn- join-turn
-  "Does sweep i (of cx's out) go on into sweep i + 1? strip-runs' tests.
+  "Does sweep i (of cx's out) go on into sweep i + 1? strip-join's tests.
    The planes' turn of the run so far with the next sweep's (radians,
    positive) when it does, else 0; when it does, both sweeps meet at the
    direction halfway between their ends, and their turns and distances are
-   kept (lens, turns). cx: strip-runs' arrays; st holds the run so far.
-   Small and primitive: HotSpot compiles it, and not strip-runs as one."
+   kept (lens, turns). cx: strip-join's arrays; st holds the run so far.
+   Small and primitive: HotSpot compiles it, and not strip-join as one."
   ^double [^objects cx ^long i]
   (let [^floats out (aget cx 0) ^ints counts (aget cx 1) ^objects ws (aget cx 2) ^objects scs (aget cx 3)
         ^doubles ma (aget cx 4) ^doubles mj (aget cx 5) ^doubles mb (aget cx 6) ^floats j3 (aget cx 7)
@@ -735,7 +788,7 @@
               (do (aset st 0 lj) (aset st 1 lo) (aset st 2 hi) (aset st 3 dlo) (aset st 4 dhi)
                   (aset lens i (* 0.5 (+ la lj))) (aset lens (inc i) (* 0.5 (+ lj lb)))
                   (aset turns i adi) (aset turns (inc i) adj)
-                  (System/arraycopy mj 0 ^doubles (aget cx 17) (* 3 i) 3)
+                  (System/arraycopy mj 0 ^doubles (aget cx 15) (* 3 i) 3)
                   (aset out (+ oi 8) (aget j3 0)) (aset out (+ oi 9) (aget j3 1)) (aset out (+ oi 10) (aget j3 2))
                   (aset out oj (aget j3 0)) (aset out (+ oj 1) (aget j3 1)) (aset out (+ oj 2) (aget j3 2))
                   total)
@@ -749,9 +802,9 @@
 
 (defn- density-ratio
   "Sweep i's density over sweep j's, within 10x: from cx's densities, the
-   run's, found as it starts (strip-runs)."
+   run's, found as it starts (strip-join)."
   ^double [^objects cx ^long i ^long j]
-  (let [^doubles d (aget cx 16)]
+  (let [^doubles d (aget cx 14)]
     (Math/max 0.1 (Math/min 10.0 (/ (aget d i) (aget d j))))))
 
 (defn- emit-strip!
@@ -763,7 +816,7 @@
   (let [^floats out (aget cx 0) ^objects ws (aget cx 2)
         ^doubles ma (aget cx 4) ^doubles mb (aget cx 6)
         ^doubles st (aget cx 8) ^doubles lens (aget cx 9)
-        ^floats strips (aget cx 12) ^doubles ms (aget cx 13) ^doubles me (aget cx 14)
+        ^floats strips (aget cx 11) ^doubles ms (aget cx 12) ^doubles me (aget cx 13)
         sw (long sweep-floats) stf (long strip-floats)
         a (long (aget st 7)) b (long (aget st 8)) total (aget st 9) done (aget st 10)
         own (/ (sweep-light out i) (aget lens i))
@@ -778,7 +831,7 @@
     ;; Its end: where it meets the next, whose plane join-turn kept, or
     ;; the run's
     (if (< i b)
-      (System/arraycopy ^doubles (aget cx 17) (* 3 i) mb 0 3)
+      (System/arraycopy ^doubles (aget cx 15) (* 3 i) mb 0 3)
       (System/arraycopy me 0 mb 0 3))
     (let [sd (turn-sin ma mb w)]
       ;; e at the strip's start is x e0 - y e1, at its end z e1 - w e0
@@ -820,12 +873,12 @@
   [^floats out n ^ints counts projector camera box shutter]
   (let [n (long n)
         sw (long sweep-floats) stf (long strip-floats)
-        [cx cy cz] (map double (:position camera))
+        [cx cy cz] (:position camera)
         ^doubles vp (view-proj camera)
         ;; The camera less the origin, unit, and line-ok?'s
         ws (object-array 1)
         scs (object-array 1)
-        _ (let [[ox oy oz] (map double (:origin projector))
+        _ (let [[ox oy oz] (:origin projector)
                 ox (double ox) oy (double oy) oz (double oz)
                 wx (- (double cx) ox) wy (- (double cy) oy) wz (- (double cz) oz)
                 l (Math/sqrt (+ (* wx wx) (* wy wy) (* wz wz)))
@@ -851,8 +904,8 @@
         ;; of it, and of the light per radian of turn; its turn and length;
         ;; emit-strip!'s; the shutter
         ^objects ctx (object-array [out counts ws scs (double-array 3) (double-array 3) (double-array 3) (float-array 3)
-                                    (double-array 12) (double-array (max 1 n)) (double-array (max 1 n)) joined
-                                    nil (double-array 3) (double-array 3) nil (double-array (max 1 n))
+                                    (double-array 12) (double-array (max 1 n)) (double-array (max 1 n))
+                                    nil (double-array 3) (double-array 3) (double-array (max 1 n))
                                     (double-array (* 3 (max 1 n)))])
         ^doubles st (aget ctx 8)
         _ (aset st 11 (double shutter))
@@ -870,9 +923,8 @@
         m (long m)
         steps (float-array (* (max 1 (- n m)) sw))
         strips (float-array (* (max 1 m) stf))
-        ^doubles lens (aget ctx 9) ^doubles turns (aget ctx 10) ^doubles dens (aget ctx 16)]
-    (aset ctx 12 strips)
-    (aset ctx 15 steps)
+        ^doubles lens (aget ctx 9) ^doubles turns (aget ctx 10) ^doubles dens (aget ctx 14)]
+    (aset ctx 11 strips)
     ;; Then the strips and the rest
     (loop [i 0 k 0 s 0]
       (when (< i n)
@@ -915,10 +967,7 @@
     (if (> todo 1)
       (let [pool (ForkJoinPool/commonPool)
             tasks (mapv (fn [p] (if (and (not strips) (cached? p)) p (.submit pool ^Callable (fn [] (make p))))) projectors)]
-        (mapv (fn [t] (if (instance? Future t)
-                        (try (.get ^Future t) (catch ExecutionException e (throw (or (.getCause e) e))))
-                        t))
-              tasks))
+        (mapv (fn [t] (if (instance? Future t) (value-of t) t)) tasks))
       (mapv make projectors))))
 
 (defn- pack!
@@ -928,7 +977,7 @@
    number at float 7: [buffer how-many]."
   [rs a count-key per ^ByteBuffer into]
   (let [per (long per)
-        n (long (reduce + (map #(long (get % count-key 0)) rs)))
+        n (long (reduce + (map #(long (get % count-key)) rs)))
         octets (* (max 1 n) per 4)
         ^ByteBuffer b (if (and into (>= (.capacity into) octets))
                         (.clear into)
@@ -936,7 +985,7 @@
         fb (.asFloatBuffer b)]
     (loop [[r & more] rs pi 0 at 0]
       (when r
-        (let [m (long (get r count-key 0))]
+        (let [m (long (get r count-key))]
           (when (pos? m)
             (.put fb (int (* at per)) ^floats (get r a) 0 (int (* m per)))
             (dotimes [j m] (.put fb (int (+ (* (+ at j) per) 7)) (float pi))))
@@ -954,8 +1003,8 @@
    come out apart, as strips (strip-join): [buffer n strips-buffer m],
    :strips-into the strips' buffer to reuse. Not with a rolling shutter: a
    row's window would cut a strip short where its sweeps don't know it."
-  [projectors {:keys [rolling-s shutter-s height merge? into strips strips-into] :or {merge? true}}]
-  (let [strips (when (and strips merge? (<= (double (or rolling-s 0.0)) 0.0)) strips)
+  [projectors {:keys [rolling-s shutter-s height merge? into strips strips-into]}]
+  (let [strips (when (and strips merge? (<= (double rolling-s) 0.0)) strips)
         rs (projector-runs projectors rolling-s shutter-s height merge? strips)
         [b n] (pack! rs :runs :run-count sweep-floats into)]
     (if strips
@@ -964,14 +1013,6 @@
       [b n])))
 
 ;; The angular gather (gather.wgsl, gather_mip.wgsl): :method :gather
-
-(def ^:dynamic ^:private *gather-bins*
-  ;; gather.wgsl's BINS: rows of theta a projector's block, one bit each of
-  ;; a mask (the renderer's :gather-bins, 32 at most). The stress rig's N =
-  ;; 32 frame at 8 is within 4/255 of 32's and the gather pass 22% faster
-  ;; (09-performance.md): the centroid puts a bin's light where it is, and
-  ;; the haze along a ray changes slowly enough
-  8)
 
 (def ^:private ^:const gather-max-columns 2048)
 
@@ -987,32 +1028,10 @@
 
 (def ^:private ^:const tau (* 2.0 Math/PI))
 
-(defn- v3- [[ax ay az] [bx by bz]] [(- (double ax) (double bx)) (- (double ay) (double by)) (- (double az) (double bz))])
-
-(defn- dot3 ^double [[ax ay az] [bx by bz]]
-  (+ (* (double ax) (double bx)) (* (double ay) (double by)) (* (double az) (double bz))))
-
-(defn- cross3 [[ax ay az] [bx by bz]]
-  (let [ax (double ax) ay (double ay) az (double az) bx (double bx) by (double by) bz (double bz)]
-    [(- (* ay bz) (* az by)) (- (* az bx) (* ax bz)) (- (* ax by) (* ay bx))]))
-
-(defn- unit [v] (let [n (Math/sqrt (dot3 v v))] (mapv #(/ (double %) n) v)))
-
 (defn- wrap-pi
   "x less whole turns, in [-pi, pi)."
   ^double [^double x]
   (- x (* tau (Math/floor (/ (+ x Math/PI) tau)))))
-
-(defn- camera-axes
-  "The camera's forward, right and up, and the tangents of half its field
-   across and up: the rays beams.wgsl's fragments make."
-  [{:keys [position look-at fov-deg resolution]}]
-  (let [[w h] resolution
-        f (unit (v3- look-at position))
-        [fx _ fz] f
-        right (unit [(- (double fz)) 0.0 fx])
-        t (Math/tan (/ (Math/toRadians (double fov-deg)) 2.0))]
-    {:f f :right right :up (cross3 right f) :tx (* t (/ (double w) (double h))) :ty t}))
 
 (defn- image-edge
   "Rays through the image's edge, in order round it."
@@ -1102,10 +1121,10 @@
   "A projector's map for the gather (gather.wgsl's GMap, less its place in
    the atlas), or nil when none of its light reaches the image. phi spans
    what both the image and its steps do, a little more for the Gaussian,
-   in columns of column-px of the pass's pixels or less where the image is
-   farthest from the projector's point; theta the steps' range, to what
-   the image sees."
-  [axes edge cam pa column-px {:keys [origin ^floats steps wavelength-nm] c :count}]
+   in columns of :gather-column-px of the pass's pixels or less where the
+   image is farthest from the projector's point; theta the steps' range,
+   to what the image sees."
+  [axes edge cam pa {:keys [gather-bins gather-column-px]} {:keys [origin ^floats steps wavelength-nm] c :count}]
   (let [w (v3- cam origin) dd (Math/sqrt (dot3 w w)) c (long c)]
     (when (and (pos? c) (> dd 0.05))
       (let [a (mapv #(/ (double %) dd) w)
@@ -1114,13 +1133,13 @@
             {:keys [arc th-max max-sin]} (image-arc axes edge a e1 e2)
             bb (beam-bounds steps c a e1 e2)
             ;; Padded: a sweep runs half a step past its first and last
-            ;; steps' directions (steps-data)
+            ;; steps' directions (idn-mock.sim.runs)
             b-lo (Math/acos (min 1.0 (aget bb 0)))
             b-hi (Math/acos (max -1.0 (aget bb 1)))
             pad (+ 1e-3 (* 0.02 (- b-hi b-lo)))
             th-lo (max 0.0 (- b-lo pad))
             th-hi (min (+ b-hi pad) (double th-max))
-            h (/ (* (double column-px) (double pa)) (max (double max-sin) 1e-3))
+            h (/ (* (double gather-column-px) (double pa)) (max (double max-sin) 1e-3))
             margin (* 4.0 h)
             meet (arc-meet arc (box-arc (aget bb 2) (aget bb 3) (aget bb 4) (aget bb 5)))]
         (when (and meet (< th-lo th-hi))
@@ -1131,29 +1150,30 @@
              :levels (inc (min (long gather-max-level) (Long/numberOfTrailingZeros nphi)))
              :origin origin :d dd :a a :e1 e1 :e2 e2 :full? full?
              :phi-lo (if full? 0.0 (- (double (:lo meet)) margin)) :h0 (/ span nphi)
-             :th-lo th-lo :dth (max 1e-6 (/ (- th-hi th-lo) (double *gather-bins*)))
-             :colour (light/colour-matrix (or wavelength-nm {:r 638 :g 532 :b 460}))}))))))
+             :th-lo th-lo :dth (max 1e-6 (/ (- th-hi th-lo) (double gather-bins)))
+             :colour (light/colour-matrix wavelength-nm)}))))))
 
 (defn- gather-maps
-  "Every projector's map, placed in the atlas (shelves of *gather-bins* rows,
+  "Every projector's map, placed in the atlas (shelves of :gather-bins rows,
    the widest first), as gather.wgsl's GMaps: {:data :rows (the atlas's
    rows in use) :masks (in all) :chunks (of 256 columns, the most a map
    has) :count}."
-  [camera projectors [pw ph] column-px]
-  (let [axes (camera-axes (assoc camera :resolution [pw ph]))
+  [camera projectors [pw ph] {:keys [gather-bins] :as opts}]
+  (let [bins (long gather-bins)
+        axes (camera-axes (assoc camera :resolution [pw ph]))
         edge (image-edge axes)
         pa (/ (* 2.0 (double (:ty axes))) (double ph))
         ;; Across the cores: a pass over every step, 10 ms serial at N = 200
-        maps (vec (pmap #(gather-map axes edge (:position camera) pa column-px %) projectors))
+        maps (vec (pmap #(gather-map axes edge (:position camera) pa opts %) projectors))
         order (sort-by #(- (long (:nphi (maps %)))) (filter maps (range (count maps))))
         [placed rows masks]
         (loop [[i & more] order x 0 y 0 masks 0 placed {}]
           (if-not i
-            [placed (if (seq placed) (+ (long y) (long *gather-bins*)) 0) masks]
+            [placed (if (seq placed) (+ (long y) bins) 0) masks]
             (let [nphi (long (:nphi (maps i)))
                   wraps? (> (+ (long x) nphi) (long atlas-width))
                   x (if wraps? 0 (long x))
-                  y (if wraps? (+ (long y) (long *gather-bins*)) (long y))]
+                  y (if wraps? (+ (long y) bins) (long y))]
               (recur more (+ x nphi) y (+ (long masks) (* 2 nphi)) (assoc placed i [x y masks])))))
         b (gpu/direct-buffer (* (max 1 (count maps)) (long map-octets)))]
     (doseq [i (range (count maps))]
@@ -1161,7 +1181,7 @@
         (let [[x y base] (placed i)]
           (put-floats! b (concat origin [d] a [th-lo] e1 [phi-lo] e2 [h0]
                                  [dth (/ 1.0 (double dth)) (/ 1.0 (double h0)) (if full? 1 0)]))
-          (doseq [j (range 3)] (put-floats! b (concat (subvec colour (* 3 (long j)) (* 3 (inc (long j)))) [0])))
+          (put-colour-matrix! b colour)
           (doseq [v [x y nphi levels base 0 0 0]] (.putInt b (int v))))
         (dotimes [_ (quot (long map-octets) 4)] (.putInt b 0))))
     (when (empty? maps) (dotimes [_ (quot (long map-octets) 4)] (.putInt b 0)))
@@ -1195,12 +1215,12 @@
    as one module. The scatter passes keep beams.wgsl's own, so they're as
    they were; vs_rest and vs_splat share one, so they sort each sweep
    alike."
-  [{:keys [ctx bgl]} {:keys [splat-bgl gather-bgl]} compact?]
+  [{:keys [ctx bgl opts]} {:keys [splat-bgl gather-bgl]} compact?]
   (let [label (if compact? ", compact kernel" "")
         module (gpu/shader ctx (str "gather.wgsl" label)
                            (str (beams-source compact?) "\n"
                                 (.replace ^String (shader-source "gather.wgsl") "const BINS: u32 = 8u;"
-                                          (str "const BINS: u32 = " *gather-bins* "u;"))))]
+                                          (str "const BINS: u32 = " (:gather-bins opts) "u;"))))]
     {:rest (gpu/render-pipeline ctx {:label (str "gather: the rest" label) :module module
                                      :layout (gpu/pipeline-layout ctx "gather: the rest" [bgl])
                                      :vertex "vs_rest" :targets [{:format :rgba32float :blend :additive}]})
@@ -1212,6 +1232,26 @@
                                        :layout (gpu/pipeline-layout ctx "gather" [bgl gather-bgl])
                                        :vertex "vs_full" :fragment "fs_gather"
                                        :targets [{:format :rgba32float :blend :additive}]})}))
+
+(defn- gather-maps-buffer
+  "The maps' buffer for n projectors, and the splat's bind group with it."
+  [{:keys [ctx]} {:keys [splat-bgl params] :as g} n]
+  (let [maps (gpu/buffer ctx "gather maps" (* (long n) (long map-octets)) #{:storage :copy-dst})]
+    (assoc g :maps maps :map-capacity n
+           :splat-group (gpu/bind-group ctx "gather splat" splat-bgl [{:binding 0 :buffer maps} {:binding 1 :buffer params}]))))
+
+(defn- gather-room
+  "The gather g with room for projectors maps, rows of the atlas and masks."
+  [st g projectors rows masks]
+  (let [more-maps? (> (long projectors) (long (:map-capacity g)))]
+    (if (or more-maps? (> (long rows) (long (:rows g))) (> (long masks) (long (:mask-capacity g))))
+      (gather-targets st
+                      (if more-maps?
+                        (do (gpu/release! (:maps g) (:splat-group g))
+                            (gather-maps-buffer st g (* 2 (long projectors))))
+                        g)
+                      (max (long rows) (long (:rows g))) (max (long masks) (long (:mask-capacity g))))
+      g)))
 
 (defn- gather-setup
   "The gather's buffers, its levels' compute pipelines and the layouts its
@@ -1231,37 +1271,38 @@
                                                             {:binding 2 :visibility #{:compute} :storage-texture :rgba32float}
                                                             {:binding 3 :visibility #{:compute} :buffer :storage}
                                                             {:binding 4 :visibility #{:compute} :buffer :uniform}])
-        maps (gpu/buffer ctx "gather maps" (* (long (:max-projectors opts)) (long map-octets)) #{:storage :copy-dst})
         params (gpu/buffer ctx "gather params" 16 #{:uniform :copy-dst})
         counts (gpu/buffer ctx "gather counts" 16 #{:uniform :copy-dst})
         mip-layout (gpu/pipeline-layout ctx "gather levels" [mip-bgl])
-        g {:gather-bgl gather-bgl :mip-bgl mip-bgl :maps maps :params params :counts counts
+        g {:gather-bgl gather-bgl :mip-bgl mip-bgl :params params :counts counts
            :clear (gpu/compute-pipeline ctx {:label "gather masks clear" :module mip-module :layout mip-layout :entry "clear"})
            :build (gpu/compute-pipeline ctx {:label "gather levels" :module mip-module :layout mip-layout :entry "build"})
-           :splat-bgl splat-bgl
-           :splat-group (gpu/bind-group ctx "gather splat" splat-bgl [{:binding 0 :buffer maps} {:binding 1 :buffer params}])}]
-    (gather-targets st g (* 4 (long *gather-bins*)) 4096)))
+           :splat-bgl splat-bgl}]
+    (gather-targets st (gather-maps-buffer st g first-projectors) (* 4 (long (:gather-bins opts))) 4096)))
 
-(defn- render*
-  "render!'s frame. Scattered (:method :scatter), every instance's outline
-   shaded: the full size and the half size, each in pieces or per pixel,
-   listed or not. Gathered (:method :gather, gather.wgsl): the full size as
-   scattered, the wide sweeps splatted into the projectors' maps, their
-   levels and masks made, the wide sweeps the gather leaves (near the lens,
-   fanning) drawn at half size per pixel (vs_rest), and the rest gathered
-   a pixel at a time into the same target. With no half size, every sweep
-   but those is gathered into the full one, the rest drawn there per pixel.
+(defn- render!
+  "Draws job's frame and has it copied to where read-ldr reads it; returns
+   st as that leaves it. Scattered (:method :scatter), every instance's
+   outline shaded: the full size and the half size, each in pieces or per
+   pixel, listed or not. Gathered (:method :gather, gather.wgsl): the full
+   size as scattered, the wide sweeps splatted into the projectors' maps,
+   their levels and masks made, the wide sweeps the gather leaves (near the
+   lens, fanning) drawn at half size per pixel (vs_rest), and the rest
+   gathered a pixel at a time into the same target. With no half size,
+   every sweep but those is gathered into the full one, the rest drawn
+   there per pixel.
    Bloom, the tone map and the read-back are the same either way."
   [{:keys [ctx ^WGPUBuffer piece-indices ^WGPUBuffer strip-indices hdr-view ldr ldr-view ldr-readback
            list-params ^WGPUBuffer list-draws strip-list-params ^WGPUBuffer strip-list-draws
-           tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view projector-buffer bloom opts] :as st}
-   {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?] :as job}]
+           tone-pipeline tone-group tone-params frame-buffer low-frame-buffer low-view bloom opts] :as st}
+   {:keys [camera haze projectors shutter-s rolling-s time-s frame-number merge?]
+    :or {rolling-s 0.0 time-s 0.0 frame-number 0 merge? true} :as job}]
   (let [opt (fn [k] (if (contains? job k) (get job k) (get opts k)))
         kernel (kernel-params (opt :support-sigmas))
         compact? (pos? (double (first kernel)))
         ;; The strips have the Gaussian's closed form across them, not the
         ;; compact kernel's: with it, their sweeps are drawn as they are
-        [data n strip-data m] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? (not= false merge?)
+        [data n strip-data m] (steps-data projectors {:rolling-s rolling-s :shutter-s shutter-s :merge? merge?
                                                       :height (second (:resolution camera)) :into (:pack-buffer st)
                                                       :strips (when (and (opt :strips?) (not compact?)) {:camera camera :box (:box haze)})
                                                       :strips-into (:strips-pack-buffer st)})
@@ -1269,24 +1310,30 @@
         m (long (or m 0))
         ;; Grown before the draws below take its bind groups
         st (assoc st :pack-buffer data :strips-pack-buffer (or strip-data (:strips-pack-buffer st)))
-        st (if (or (> n (long (:capacity st))) (> m (long (:strip-capacity st))))
-             (do (apply gpu/release! (:steps-buffer st) (:strips-buffer st) (:group st) (:low-group st)
-                        (:list-group st) (:list-compute-group st) (:strip-list-group st) (:strip-list-compute-group st)
-                        (concat (:list-buffers st) (:strip-list-buffers st)))
-                 (merge st (make-steps-buffer ctx st (max (long (:capacity st)) (* 2 n)) (max (long (:strip-capacity st)) (* 2 m)))))
+        more-projectors? (> (count projectors) (long (:projector-capacity st)))
+        st (if (or more-projectors? (> n (long (:capacity st))) (> m (long (:strip-capacity st))))
+             (let [st (if more-projectors?
+                        (let [room (* 2 (count projectors))]
+                          (gpu/release! (:projector-buffer st))
+                          (assoc st :projector-buffer (projectors-buffer ctx room) :projector-capacity room))
+                        st)]
+               (apply gpu/release! (:steps-buffer st) (:strips-buffer st) (:group st) (:low-group st)
+                      (:list-group st) (:list-compute-group st) (:strip-list-group st) (:strip-list-compute-group st)
+                      (concat (:list-buffers st) (:strip-list-buffers st)))
+               (merge st (make-steps-buffer ctx st (max (long (:capacity st)) (* 2 n)) (max (long (:strip-capacity st)) (* 2 m)))))
              st)
         low (low-size opts)
         wide-px (:lowres-sweep-px opts)
         ;; The gather's maps hold the whole shutter's light: a rolling
         ;; shutter's frame is scattered
-        gather? (and (= :gather (opt :method)) (not (pos? (double (or rolling-s 0.0)))))
+        gather? (and (= :gather (opt :method)) (not (pos? (double rolling-s))))
         clamp-pieces (fn ^long [k] (min (long max-pieces) (long (or k 0))))
         ;; Gathered with no half size, the full size is vs_rest's, per pixel
         pieces (long (if (and gather? (not low)) 0 (clamp-pieces (opt :along-pieces))))
         st (if compact? (assoc st :compact (compact-pipelines st)) st)
         {:keys [pipeline pipeline-pieces pipeline-fans pipeline-listed pipeline-pieces-listed pipeline-fans-listed
                 list-pipelines]} (if compact? (:compact st) (:beams st))
-        blocks (quot (+ n (dec (long list-group))) (long list-group))
+        blocks (list-blocks n)
         ;; A dispatch's workgroups: 16M instances
         listable? (and (opt :pass-lists?) (pos? n) (<= blocks 65535))
         ;; The half size's own count needs the lists: without them each
@@ -1303,7 +1350,7 @@
         ;; of :lowres-sweep-px in the other pass now and then
         lists? (and listable? fans-sharp?)
         ;; The strips' own lists, made as the steps' are, when those are
-        strip-blocks (quot (+ m (dec (long list-group))) (long list-group))
+        strip-blocks (list-blocks m)
         strip-lists? (and lists? (pos? m) (<= strip-blocks 65535))
         index! (fn [^WGPURenderPassEncoder pass]
                  (.setIndexBuffer pass piece-indices WGPUIndexFormat/Uint16 0 (int (* 12 (long max-pieces)))))
@@ -1328,24 +1375,17 @@
                 (.setBindGroup pass 0 group)
                 (let [k (long (if low? half-pieces pieces))]
                   (cond
-                    (and lists? low?)
-                    (do (.setBindGroup pass 1 (:list-group st))
-                        (if (pos? k)
-                          (do (.setPipeline pass pipeline-pieces-listed) (index! pass)
-                              (.drawIndexedIndirect pass list-draws (int (list-draw 2 true))))
-                          (do (.setPipeline pass pipeline-listed)
-                              (.drawIndirect pass list-draws (int (list-draw 2 false))))))
-
                     lists?
-                    (do (.setBindGroup pass 1 (:list-group st))
-                        (if (pos? k)
-                          (do (.setPipeline pass pipeline-pieces-listed) (index! pass)
-                              (.drawIndexedIndirect pass list-draws (int (list-draw 0 true))))
-                          (do (.setPipeline pass pipeline-listed)
-                              (.drawIndirect pass list-draws (int (list-draw 0 false)))))
-                        (when fans-sharp?
-                          (.setPipeline pass pipeline-fans-listed)
-                          (.drawIndirect pass list-draws (int (list-draw 1 false)))))
+                    (let [own (if low? 2 0)]
+                      (.setBindGroup pass 1 (:list-group st))
+                      (if (pos? k)
+                        (do (.setPipeline pass pipeline-pieces-listed) (index! pass)
+                            (.drawIndexedIndirect pass list-draws (int (list-draw own true))))
+                        (do (.setPipeline pass pipeline-listed)
+                            (.drawIndirect pass list-draws (int (list-draw own false)))))
+                      (when-not low?
+                        (.setPipeline pass pipeline-fans-listed)
+                        (.drawIndirect pass list-draws (int (list-draw 1 false)))))
 
                     (pos? k)
                     (do (.setPipeline pass pipeline-pieces) (index! pass)
@@ -1360,12 +1400,9 @@
         ;; The gather's maps, and the targets grown to hold them
         st (if (and gather? (not (:gather st))) (assoc st :gather (gather-setup st)) st)
         gm (when gather?
-             (gather-maps camera projectors (or low (:resolution camera)) (:gather-column-px opts 2.0)))
+             (gather-maps camera projectors (or low (:resolution camera)) opts))
         st (if-let [{:keys [rows masks]} gm]
-             (let [g (:gather st)]
-               (assoc st :gather (if (or (> (long rows) (long (:rows g))) (> (long masks) (long (:mask-capacity g))))
-                                   (gather-targets st g (max (long rows) (long (:rows g))) (max (long masks) (long (:mask-capacity g))))
-                                   g)))
+             (update st :gather #(gather-room st % (count projectors) rows masks))
              st)
         st (if (and gather? (not (get-in st [:gather :pipelines compact?])))
              (assoc-in st [:gather :pipelines compact?] (gather-pipelines st (:gather st) compact?))
@@ -1373,54 +1410,42 @@
         g (:gather st)
         gp (get-in g [:pipelines compact?])
         gather-group (if low (:low-group st) (:group st))]
-    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
-                                                         {:wide-px wide-px :mode (if low -1 0) :pieces pieces :kernel kernel}))
+    (gpu/write-buffer! ctx frame-buffer 0 (frame-uniform camera haze shutter-s rolling-s time-s
+                                                         {:size (:resolution camera) :wide-px wide-px :mode (if low -1 0)
+                                                          :pieces pieces :kernel kernel}))
     (when low
       ;; Gathered with the fanning sweeps at full size, mode 2 keeps them
       ;; out of vs_rest's half size (gather.wgsl)
-      (gpu/write-buffer! ctx low-frame-buffer 0 (frame-uniform camera haze shutter-s (or rolling-s 0.0) (or time-s 0.0)
+      (gpu/write-buffer! ctx low-frame-buffer 0 (frame-uniform camera haze shutter-s rolling-s time-s
                                                                {:size low :wide-px wide-px :mode (if (and gather? fans-sharp?) 2 1)
                                                                 :pieces half-pieces :kernel kernel})))
     (when lists?
-      (gpu/write-buffer! ctx list-params 0 (doto (gpu/direct-buffer 16)
-                                             (.putInt (int n))
-                                             (.putInt (int (bit-or (if low 1 0) (if fans-sharp? 2 0))))
-                                             (.putInt (int (* 6 pieces)))
-                                             (.putInt (int (* 6 half-pieces)))
-                                             (.flip))))
+      (gpu/write-buffer! ctx list-params 0 (four-ints n (bit-or (if low 1 0) (if fans-sharp? 2 0)) (* 6 pieces) (* 6 half-pieces))))
     (when strip-lists?
       ;; Strips: wide ones to the half size (4); indexed draws of 24
-      (gpu/write-buffer! ctx strip-list-params 0 (doto (gpu/direct-buffer 16)
-                                                   (.putInt (int m))
-                                                   (.putInt (int (bit-or (if low 1 0) 4)))
-                                                   (.putInt 24)
-                                                   (.putInt 24)
-                                                   (.flip))))
-    (gpu/write-buffer! ctx projector-buffer 0 (projectors-uniform projectors))
+      (gpu/write-buffer! ctx strip-list-params 0 (four-ints m (bit-or (if low 1 0) 4) 24 24)))
+    (gpu/write-buffer! ctx (:projector-buffer st) 0 (projectors-uniform projectors))
     (when (pos? n) (gpu/write-buffer! ctx (:steps-buffer st) 0 data))
     (when (pos? m) (gpu/write-buffer! ctx (:strips-buffer st) 0 strip-data))
     (when gm
       (gpu/write-buffer! ctx (:maps g) 0 (:data gm))
-      (gpu/write-buffer! ctx (:params g) 0 (doto (gpu/direct-buffer 16) (put-floats! [atlas-width (:rows g) (:count gm) 0]) (.flip)))
-      (gpu/write-buffer! ctx (:counts g) 0 (doto (gpu/direct-buffer 16) (.putInt (int (:masks gm))) (.putInt (int (:count gm)))
-                                             (.putInt 0) (.putInt 0) (.flip))))
-    (gpu/write-buffer! ctx tone-params 0 (doto (gpu/direct-buffer 16) (put-floats! [(or frame-number 0) (:bloom camera 0) (:grain camera 0) (if low 1 0)]) (.flip)))
+      (gpu/write-buffer! ctx (:params g) 0 (four-floats [atlas-width (:rows g) (:count gm) 0]))
+      (gpu/write-buffer! ctx (:counts g) 0 (four-ints (long (:masks gm)) (long (:count gm)) 0 0)))
+    (gpu/write-buffer! ctx tone-params 0 (four-floats [frame-number (:bloom camera) (:grain camera) (if low 1 0)]))
     (gpu/submit! ctx
                  (fn [encoder]
                    (when lists?
-                     (gpu/compute-pass! encoder {:label "pass lists"}
+                     (gpu/compute-pass! encoder {}
                                         (fn [^WGPUComputePassEncoder pass]
-                                          (.setBindGroup pass 0 (:group st))
-                                          (.setBindGroup pass 1 (:list-compute-group st))
-                                          (doseq [[p groups] (map vector list-pipelines [blocks 1 blocks])]
-                                            (.setPipeline pass p)
-                                            (.setDispatchWorkgroups pass (int groups) 1 1))
-                                          (when strip-lists?
-                                            (.setBindGroup pass 1 (:strip-list-compute-group st))
-                                            (doseq [[p groups] (map vector (:list-pipelines (:beams st)) [strip-blocks 1 strip-blocks])]
-                                              (.setPipeline pass p)
-                                              (.setDispatchWorkgroups pass (int groups) 1 1))))))
-                   (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0] :label "beams"}
+                                          (let [make! (fn [group blocks]
+                                                        (.setBindGroup pass 1 group)
+                                                        (doseq [[p groups] (map vector list-pipelines [blocks 1 blocks])]
+                                                          (.setPipeline pass p)
+                                                          (.setDispatchWorkgroups pass (int groups) 1 1)))]
+                                            (.setBindGroup pass 0 (:group st))
+                                            (make! (:list-compute-group st) blocks)
+                                            (when strip-lists? (make! (:strip-list-compute-group st) strip-blocks))))))
+                   (gpu/render-pass! encoder {:target hdr-view :clear [0 0 0 0]}
                                      (fn [^WGPURenderPassEncoder pass]
                                        (when (or (pos? n) (pos? m))
                                          (if (and gather? (not low))
@@ -1431,7 +1456,7 @@
                                            (draw! pass (:group st) false)))))
                    (if gather?
                      (let [{:keys [rows masks chunks]} gm]
-                       (gpu/render-pass! encoder {:target (:atlas-view g) :clear [0 0 0 0] :label "gather splat"}
+                       (gpu/render-pass! encoder {:target (:atlas-view g) :clear [0 0 0 0]}
                                          (fn [^WGPURenderPassEncoder pass]
                                            (when (and (pos? n) (pos? (long rows)))
                                              (.setPipeline pass (:splat gp))
@@ -1445,10 +1470,10 @@
                                               (.setPipeline pass (:clear g))
                                               (.setDispatchWorkgroups pass (int (quot (+ (long masks) 63) 64)) 1 1)
                                               (.setPipeline pass (:build g))
-                                              (.setDispatchWorkgroups pass (int chunks) (int *gather-bins*) (int (:count gm))))))
+                                              (.setDispatchWorkgroups pass (int chunks) (int (:gather-bins opts)) (int (:count gm))))))
                        (gpu/render-pass! encoder (if low
-                                                   {:target low-view :clear [0 0 0 0] :label "gather"}
-                                                   {:target hdr-view :load? true :label "gather"})
+                                                   {:target low-view :clear [0 0 0 0]}
+                                                   {:target hdr-view :load? true})
                                          (fn [^WGPURenderPassEncoder pass]
                                            ;; The half size's wide sweeps the gather leaves,
                                            ;; and its strips: they're never gathered
@@ -1466,12 +1491,12 @@
                      ;; pass above, a few hundred thousand vertices; in
                      ;; pieces, millions, which the lists save
                      (when low
-                       (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0] :label "beams half size"}
+                       (gpu/render-pass! encoder {:target low-view :clear [0 0 0 0]}
                                          (fn [^WGPURenderPassEncoder pass]
                                            (when (or (pos? n) (pos? m))
                                              (draw! pass (:low-group st) true))))))
                    ;; No bloom, no glow to make: the tone map adds none of it
-                   (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera 0))) bloom)]
+                   (doseq [{:keys [pipeline group target]} (when (pos? (double (:bloom camera))) bloom)]
                      (gpu/render-pass! encoder {:target target :clear [0 0 0 0]}
                                        (fn [^WGPURenderPassEncoder pass]
                                          (.setPipeline pass pipeline)
@@ -1486,13 +1511,6 @@
                    ;; the GPU a frame, not two
                    (gpu/copy-texture-to-buffer! encoder ldr ldr-readback (:width opts) (:height opts) 4)))
     st))
-
-(defn- render!
-  "A frame, drawn as job's :method says (else the renderer's): :scatter,
-   every instance's outline shaded, or :gather (render*)."
-  [st job]
-  (binding [*gather-bins* (:gather-bins (:opts st) 8)]
-    (render* st job)))
 
 (defn- read-ldr
   "The frame render! drew, once the GPU has finished it."
@@ -1560,8 +1578,9 @@
    bottom; with :float? true,
    {:rgba byte[] :light float[]} with the float image as well. :merge?
    false draws each step on its own, not runs of them as one (steps-data);
-   :along-pieces, :support-sigmas, :method and :strips?, the renderer's
-   options for this frame."
+   :along-pieces, :along-pieces-half, :support-sigmas, :pass-lists?,
+   :method and :strips?, the renderer's options for this frame. Without
+   them, :rolling-s and :time-s are 0."
   [{:keys [state] :as r} {:keys [float?] :as job}]
   (on-gpu r (fn []
               (let [st (render! @state job)]

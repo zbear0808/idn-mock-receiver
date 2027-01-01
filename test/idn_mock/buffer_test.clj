@@ -5,6 +5,7 @@
             [clojure.test :refer [deftest is testing]]
             [idn-mock.buffer :as buffer]
             [idn-mock.fx :as ui]
+            [idn-mock.net :as net]
             [idn-mock.packets :as p]
             [idn-mock.receiver :as rx])
   (:import [javafx.scene.control Spinner]))
@@ -109,9 +110,9 @@
 
 (deftest a-receiver's-buffer-test
   (let [r (rx/start! {:buffer-ms 20})
-        s (ui/sender)
+        s (net/sender)
         stream #(some-> @(:streams r) first val)
-        frame! (fn [sq] (ui/send! s r (p/packet 0x40 sq (p/message {:ts (* 1000 (long sq)) :config {} :data (p/frame-samples p/square)}))))]
+        frame! (fn [sq] (net/send! s r (p/packet 0x40 sq (p/message {:ts (* 1000 (long sq)) :config {} :data (p/frame-samples p/square)}))))]
     (try
       (frame! 1)
       (is (rx/wait-for! #(some-> (:buffer (stream)) buffer/size-ms (= 20)) 2000))
@@ -142,9 +143,9 @@
         (ui/fx! #(.increment sp 2))
         (is (= 30 @(:buffer-size r)))
         (testing "a new channel's canvas doesn't put it back"
-          (let [s (ui/sender)]
+          (let [s (net/sender)]
             (try
-              (ui/send! s r (p/frame-packet 1 0 0 [[0 0 0 0 0] [0.5 0.5 1 0 0]]))
+              (net/send! s r (p/frame-packet 1 0 0 [[0 0 0 0 0] [0.5 0.5 1 0 0]]))
               (is (rx/wait-for! #(some first (keys (ui/canvases))) 3000))
               (is (= 30 (ui/fx! #(.getValue sp))))
               (is (= 30 (buffer/size-ms (:buffer (val (first @(:streams r)))))))

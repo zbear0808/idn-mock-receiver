@@ -21,11 +21,14 @@
 (defn- frame [at d points]
   {:type :frame :ns (* (long at) ms) :duration-us (* (long d) 1000) :points points})
 
+(defn- track-of [events]
+  (track/track (timeline/feed (timeline/timeline {:blank-ns 0}) events)))
+
 (defn- window-steps
   "Steps of the events' samples over windows of w us, from 0 to t1 us."
   [events w t1 & [o]]
   (let [us 1000
-        tr (track/track (timeline/feed (timeline/timeline {:blank-ns 0}) events))]
+        tr (track-of events)]
     (loop [tr tr t0 0 acc []]
       (if (>= t0 t1)
         acc
@@ -84,7 +87,7 @@
       (is (close? cut-whole cut))
       (is (pos? (first whole)))))
   (testing "the track gives each window the sample before it and the one after"
-    (let [tr (track/track (timeline/feed (timeline/timeline {:blank-ns 0}) [(frame 0 4 still)]))
+    (let [tr (track-of [(frame 0 4 still)])
           [tr a] (track/window tr (* 1.5 ms) (* 2.5 ms))
           [_ b] (track/window tr (* 2.5 ms) (* 3.5 ms))]
       (is (= [1 2 3] (map #(/ % ms) (seq ^longs (:t a)))))
@@ -95,6 +98,6 @@
     (is (zero? (:count (first (window-steps [(frame 0 4 (mapv #(assoc % 2 0 3 0 4 0) still))] 4000 4000))))))
   (testing "nor do masked ones"
     (let [masked (assoc-in p [:zone :masks] [{:min [-0.5 -0.5] :max [0.5 0.5]}])
-          tr (track/track (timeline/feed (timeline/timeline {:blank-ns 0}) [(frame 0 4 still)]))
+          tr (track-of [(frame 0 4 still)])
           [_ samples] (track/window tr 0 (* 4 ms))]
       (is (zero? (:count (beams/steps masked samples 0 (* 4 ms) opts)))))))

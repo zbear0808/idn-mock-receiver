@@ -76,10 +76,10 @@
                        o (cond-> (merge base s {:port port :kind id})
                            (nil? (:name s)) (assoc :name (let [n (base-name k defaults)] (if (= 1 (get counts id)) n (str n " " (inc i))))))]
                    (recur more (assoc seen id (inc i)) (assoc next-port id (if (zero? port) 0 (inc port))) (conj out o)))))]
-    (when-let [d (seq (duplicates (map :name opts)))]
-      (throw (ex-info (str "Units with the same name: " (pr-str (vec d))) {:names (vec d)})))
-    (when-let [d (seq (duplicates (mapcat bind-keys kinds-of opts)))]
-      (throw (ex-info (str "Units on the same address and port: " (pr-str (vec d))) {:bound (vec d)})))
+    (when-let [d (not-empty (duplicates (map :name opts)))]
+      (throw (ex-info (str "Units with the same name: " (pr-str d)) {:names d})))
+    (when-let [d (not-empty (duplicates (mapcat bind-keys kinds-of opts)))]
+      (throw (ex-info (str "Units on the same address and port: " (pr-str d)) {:bound d})))
     opts))
 
 (defn start-unit!

@@ -154,8 +154,11 @@
            (binding [*out* *err*]
              (println (str "Unit \"" (units/unit-name unit) "\" didn't stop cleanly: " (why t))))))))
 
-(defn- new-entry [{:keys [ids]} opts]
-  {:id (swap! ids (fn [n] (inc (long n)))) :opts opts :tap (atom nil)})
+(defn- next-id! [{:keys [ids]}]
+  (swap! ids (fn [n] (inc (long n)))))
+
+(defn- new-entry [rig opts]
+  {:id (next-id! rig) :opts opts :tap (atom nil)})
 
 (defn- entry-of [{:keys [entries]} id]
   (or (some #(when (= id (:id %)) %) @entries)
@@ -181,7 +184,7 @@
   (let [rig (empty-rig {})]
     (reset! (:entries rig)
             (mapv (fn [{:keys [unit host port kind buffer-size] :as u}]
-                    {:id (swap! (:ids rig) (fn [n] (inc (long n))))
+                    {:id (next-id! rig)
                      :unit u
                      :opts (cond-> (merge (select-keys unit [:name :services]) {:kind (or kind :idn) :host host :port port})
                              buffer-size (assoc :buffer-ms @buffer-size))})
@@ -299,10 +302,10 @@
     (let [[es] (reset-vals! entries [])]
       (run! stop-entry! es))))
 
-(defn running
-  "The units that run, as an idn-mock.units map."
-  [{:keys [entries]}]
-  {:units (into [] (keep :unit) @entries)})
+(defn units-by-id
+  "{id unit} of those of entries that run."
+  [entries]
+  (into {} (keep (fn [{:keys [id unit]}] (when unit [id unit]))) entries))
 
 (defn specs
   "The rig as specs that start! makes it from again, without what

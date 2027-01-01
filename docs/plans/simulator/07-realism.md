@@ -21,14 +21,18 @@ turned off, so a test can isolate the others.
 Haze droplets scatter mostly forward: beams look brightest from where
 they point. Henyey-Greenstein, `g = :anisotropy` (default 0.75), in place
 of the isotropic phase, normalised over the sphere. A two-lobe mix
-(`:back-scatter 0.1` of `g = -0.3`) keeps beams seen from behind visible.
+(`:back-scatter 0.1` of `g = -0.55`) keeps beams seen from behind visible.
+(It was -0.3, 2.5 times dimmer straight back than Mie theory has 2 um
+droplets.)
 
 ## 3. Extinction
 
 Light is lost along the beam before the scattering point and on the way to
 the camera: `exp(-(density / albedo) * (distance along the beam +
 distance to the camera))`, with the mean density (the noise is not
-integrated along the path).
+integrated along the path). Both distances are only what's inside the haze
+box: the air outside it is clear. (At first they were the whole distances,
+and a camera 25 m outside the box saw beams 4 times too dim.)
 
 ## 4. Beam size
 
@@ -47,7 +51,8 @@ more pixels.
   times `:power-w`) to linear sRGB times luminous weight, on the CPU.
 - The tone-map pass maps out-of-gamut colours in: it adds white until no
   component is negative, then maps the brightness with a filmic curve
-  (ACES fitted). Very bright beams go towards white, as they do on camera.
+  (ACES fitted, most of its toe taken out: it hid beams seen from the side or far
+  off). Very bright beams go towards white, as they do on camera.
 
 ## 6. Bloom
 
@@ -105,7 +110,8 @@ Done, as planned unless said:
 3. Extinction at the mean density.
 4. Beam size (step 5).
 5. Laser colours: Wyman-Sloan-Shirley's fit, a colour matrix a projector
-   in the shader, white added out of gamut, ACES (Narkowicz's fit).
+   in the shader, white added out of gamut, ACES (Narkowicz's fit,
+   with most of its toe gone).
 6. Bloom: one quarter-size level blurred both ways (13 taps), not five
    halvings: enough for the glow, three cheap passes.
 7. The galvos' response (`light/galvo`, in the track, state carried).

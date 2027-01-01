@@ -40,14 +40,49 @@
 
 (def ^:private shutter-ns 16666667)
 
-(defn- samples
-  "A segment of n samples over the shutter, from x0 to x1 at y, white."
-  [x0 x1 y n]
+(defn- tilted
+  "A segment of n samples over the shutter from (x0, y0) to (x1, y1), white."
+  [x0 y0 x1 y1 n]
   {:n n
    :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
    :x (double-array (for [i (range n)] (+ x0 (* (- x1 x0) (/ i (double (dec n)))))))
-   :y (double-array (repeat n y))
+   :y (double-array (for [i (range n)] (+ y0 (* (- y1 y0) (/ i (double (dec n)))))))
    :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))})
+
+(defn- samples
+  "A segment of n samples over the shutter, from x0 to x1 at y, white."
+  [x0 x1 y n]
+  (tilted x0 y x1 y n))
+
+(def ^:private sweep
+  "A sweep over the shutter, a quarter of the scan's height."
+  (tilted 0 -0.125 0 0.125 2))
+
+(def ^:private lumpy
+  "base in lumpy haze."
+  (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3}))
+
+(def ^:private forward
+  "lumpy, scattering forward."
+  (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1)))
+
+(defn- posed
+  "Scene s with its first projector at position, panned pan degrees."
+  [s position pan]
+  (-> s (assoc-in [:projectors 0 :position] position) (assoc-in [:projectors 0 :rotation] {:pan pan})))
+
+(def ^:private from-behind
+  "forward, from just behind the camera, away from it."
+  (posed forward [0.3 2.8 15] 180))
+
+(def ^:private three
+  "forward with three projectors."
+  (update forward :projectors (fn [[p]] [p (assoc p :position [-30 6 -5]) (assoc p :position [30 1 -3] :rotation {:pan -90})])))
+
+(defn- past-the-lens
+  "Scene s from the box's far end, past the lens 0.6 m to its side."
+  [s]
+  (posed s [0.6 3 -25] 0))
 
 (defn- render-job
   "The frame of scene s with each projector drawing its samples: {:rgba
@@ -92,13 +127,29 @@
         two (total (render (assoc-in base [:projectors 0 :power-w] {:r 2.0 :g 2.0 :b 2.0}) [(samples 0 0 0 2)]))]
     (is (< (Math/abs (- 2.0 (/ two one))) 1e-3) "twice the power, twice the light")))
 
+(deftest more-projectors-than-it-began-with-test
+  ;; A renderer of its own: another test's frame may have grown *r*
+  (let [r (render/renderer {:width w :height h})
+        lit (fn [n lit-one extra]
+              ;; n projectors in one place, one of them drawing
+              (binding [*r* r]
+                (total (render (update base :projectors (fn [[p]] (vec (repeat n p))))
+                               (for [i (range n)] (if (= i lit-one) sweep (samples 0 0 0 0)))
+                               extra))))]
+    (try
+      (doseq [method [:scatter :gather]]
+        (testing method
+          (let [one (lit 1 0 {:method method})]
+            (is (pos? one))
+            (doseq [n [64 65 200]]
+              (is (< (Math/abs (- 1.0 (/ (lit n (dec n) {:method method}) one))) 1e-3)
+                  (str "the last of " n " is lit as one alone"))))))
+      (finally (render/close! r)))))
+
 (deftest a-fan-is-its-beams-test
   ;; A sweep over the shutter carries the light of still beams spread evenly
   ;; over the same angles, each for its share of the time
-  (let [sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
-        swept (total (render base [sweep]))
+  (let [swept (total (render base [sweep]))
         n 16
         still (/ (reduce + (for [i (range n)]
                              (total (render base [(samples 0 0 (- (* 0.25 (/ (+ 0.5 i) n)) 0.125) 2)]))))
@@ -118,10 +169,32 @@
   ;; The same beam crossing the view at 10 m and at 20 m, square to it:
   ;; a column's light goes as 1/distance
   (let [near (column (render base [(samples 0 0 0 2)]) 160)
-        far-scene (-> base
-                      (assoc-in [:camera :position] [0 3 20]))
+        far-scene (assoc-in base [:camera :position] [0 3 20])
         far (column (render far-scene [(samples 0 0 0 2)]) 160)]
     (is (< (Math/abs (- 2.0 (/ near far))) 0.05) (str "near " near ", far " far))))
+
+(deftest clear-air-takes-no-light-test
+  ;; Outside the haze box nothing is lost: moving the camera or the
+  ;; projector back through clear air leaves only the 1/distance, however
+  ;; the beams are drawn (steps, sweeps, pieces, strips, gathered)
+  (let [thick (-> base (assoc-in [:haze :density] 0.05) (assoc-in [:haze :albedo] 0.5)
+                  (assoc-in [:haze :box] {:min [-20 -10 -5] :max [20 20 5]}))
+        back (assoc-in thick [:camera :position] [0 3 20])
+        far-off (assoc-in thick [:projectors 0 :position] [-60 3 0])
+        narrow (tilted 0 -0.06 0 0.06 9)]
+    (doseq [[how opts pieces] [["per pixel" {:lowres-sweep-px 0} nil] ["in pieces" {:lowres-sweep-px 0} 16]
+                               ["in strips" {:strips? true} nil] ["gathered" {:method :gather} nil]]]
+      (let [r (render/renderer (merge {:width w :height h} opts))]
+        (try
+          (binding [*r* r *pieces* pieces]
+            (doseq [[what smp] [["a still beam" (samples 0 0 0 2)] ["a sweep" narrow]]]
+              (testing (str what ", " how)
+                (let [light (fn [s] (/ (reduce + (map #(column (render s [smp]) %) (range 156 165))) 9.0))
+                      here (light thick)]
+                  (is (pos? here))
+                  (is (< (Math/abs (- 2.0 (/ here (light back)))) 0.08) "the camera twice as far, 10 m more of it clear")
+                  (is (< (Math/abs (- 1.0 (/ here (light far-off)))) 0.05) "the projector 30 m farther off")))))
+          (finally (render/close! r)))))))
 
 ;; Step 7: the realism
 
@@ -146,9 +219,9 @@
 (deftest forward-scattering-test
   ;; The beam comes at the camera at an angle, or goes away from it at the
   ;; same angle: with g > 0, towards is brighter
-  (let [forward (assoc-in base [:haze :anisotropy] 0.75)
-        towards (-> forward (assoc-in [:projectors 0 :position] [-15 3 -8]) (assoc-in [:projectors 0 :rotation] {:pan 50}))
-        away (-> forward (assoc-in [:projectors 0 :position] [-15 3 8]) (assoc-in [:projectors 0 :rotation] {:pan 130}))]
+  (let [s (assoc-in base [:haze :anisotropy] 0.75)
+        towards (posed s [-15 3 -8] 50)
+        away (posed s [-15 3 8] 130)]
     (is (< 3 (/ (total (render towards [(samples 0 0 0 2)])) (total (render away [(samples 0 0 0 2)])))))))
 
 (deftest laser-colours-test
@@ -221,9 +294,7 @@
   ;; steps 0.75 px apart they're made of, give the same picture
   (let [lit (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 1.0 :drift-m-s [0 0 0] :seed 3})]
     (doseq [[what s] [["even haze" base] ["lumpy haze" lit]]
-            smp [{:n 2 :t (long-array [0 shutter-ns])
-                  :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-                  :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
+            smp [sweep
                  ;; Edge on: the beam turns in a plane through the camera
                  (samples -0.2 0.2 0 2)
                  (samples -0.1 0.1 -0.1 5)]]
@@ -240,7 +311,8 @@
         job (fn [y k] {:camera cam :haze (:haze base) :shutter-s (/ shutter-ns 1e9) :frame-number k
                        :projectors [(assoc (beams/steps (first (:projectors base)) (samples 0 0 y 2) 0 shutter-ns
                                                         {:camera cam :box (get-in base [:haze :box])})
-                                           :beam (:beam (first (:projectors base))))]})
+                                           :beam (:beam (first (:projectors base)))
+                                           :wavelength-nm (:wavelength-nm (first (:projectors base))))]})
         jobs (map-indexed (fn [k y] (job y k)) [-0.1 0.0 0.1])
         plain (mapv #(vec (render/frame! *r* (dissoc % :float?))) jobs)
         drawn (mapv #(some-> (render/frame-pipelined! *r* %) vec) jobs)
@@ -259,9 +331,7 @@
     (try
       (testing "a wide sweep: the same light, within 2%"
         (doseq [[what s] [["even haze" base] ["lumpy haze" lit]]
-                smp [{:n 2 :t (long-array [0 shutter-ns])
-                      :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-                      :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
+                smp [sweep
                      (samples -0.1 0.1 -0.1 5)]]
           (testing what
             (let [[half whole] (both s smp)]
@@ -286,22 +356,18 @@
   [img]
   (mapv #(reduce + %) (partition 8 (map #(column img %) (range w)))))
 
+(defn- differences
+  "How far apart images a and b are in each of profile's bins."
+  [a b]
+  (map #(Math/abs (- (double %1) (double %2))) (profile a) (profile b)))
+
 (defn- haze-cases
   "[what scene samples extra]: beams and sweeps in lumpy haze, forward
    scattering, and past, before, behind and across the lens, where an
    approximation of the per-pixel shader is likeliest to be off."
   []
-  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
-        ;; From the box's far end, past the lens 0.6 m to its side
-        past-the-lens (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
-        ;; Across the view half a metre in front of the lens
-        before-the-lens (assoc-in forward [:projectors 0 :position] [-30 3 9.5])
-        ;; From just behind the camera, away from it
-        from-behind (-> forward (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
-        sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+  (let [;; Across the view half a metre in front of the lens
+        before-the-lens (assoc-in forward [:projectors 0 :position] [-30 3 9.5])]
     [["even haze" base [(samples 0 0 0 2)]]
      ["lumpy haze" lumpy [(samples 0 0 0 2)]]
      ["forward scattering" forward [(samples 0 0 0 2)]]
@@ -309,8 +375,8 @@
      ["a sweep in lumpy haze" lumpy [sweep]]
      ["a sweep, forward scattering" forward [(samples -0.1 0.1 -0.1 5)]]
      ["a sweep, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
-     ["past the lens" past-the-lens [(samples 0 0 0 2)]]
-     ["sweeping past the lens" past-the-lens [(samples -0.02 0.02 0 5)]]
+     ["past the lens" (past-the-lens forward) [(samples 0 0 0 2)]]
+     ["sweeping past the lens" (past-the-lens forward) [(samples -0.02 0.02 0 5)]]
      ["before the lens" before-the-lens [(samples 0 0 0 2)]]
      ["from behind the camera" from-behind [(samples 0 0 0 2)]]
      ;; The camera inside the sweep: fs_main draws it
@@ -335,14 +401,11 @@
             (is (pos? t))
             (doseq [[size r k most] [["at full size" full {} 0.05] ["wide sweeps at half size" *r* {} 0.05]
                                      ;; 8 pieces leave the lumpy, forward-scattering sweep
-                                     ;; edge on past the lens 6% over its steps; this was within
-                                     ;; 5% only while the per-pixel shader was itself 1.7% over
-                                     ;; them (its spike where the beams start, fixed since:
-                                     ;; an-edge-on-sweep-is-its-steps-test)
+                                     ;; edge on past the lens 6% over its steps
                                      ["at half size, 8 pieces there" *r* {:along-pieces-half 8 :pass-lists? true} 0.07]]]
               (testing size
                 (let [pieces (binding [*r* r] (render s smp (merge (assoc extra :along-pieces 16) k)))
-                      off (map #(Math/abs (- (double %1) (double %2))) (profile per-pixel) (profile pieces))]
+                      off (differences per-pixel pieces)]
                   (is (< (Math/abs (- 1.0 (/ (total pieces) t))) most) (str "all of it: " (total pieces) " against " t))
                   (is (< (reduce + off) (* 0.1 t)) "along it")
                   (is (< (apply max off) (* 0.03 t)) "and no stretch of it much off")))))))
@@ -371,19 +434,11 @@
   ;; strips (theirs, a strip whole in one list). The lumpy
   ;; forward haze of the pieces' test, steps, sweeps, a rolling shutter, a
   ;; sweep across the lens (kept at full size), several projectors at once
-  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
-        lumpy (-> base
-                  (assoc-in [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-                  (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
-        from-behind (-> lumpy (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
-        three (update lumpy :projectors (fn [[p]] [p (assoc p :position [-30 6 -5]) (assoc p :position [30 1 -3] :rotation {:pan -90})]))
-        sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
     (try
-      (doseq [[what s smp extra] [["a still beam" lumpy [(samples 0 0 0 2)]]
-                                  ["a sweep" lumpy [sweep]]
-                                  ["a sweep of steps, a rolling shutter" lumpy [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
+      (doseq [[what s smp extra] [["a still beam" forward [(samples 0 0 0 2)]]
+                                  ["a sweep" forward [sweep]]
+                                  ["a sweep of steps, a rolling shutter" forward [(samples -0.1 0.1 -0.1 5)] {:rolling-s (/ shutter-ns 1e9)}]
                                   ["sweeping across the lens" from-behind [(samples -0.02 0.02 0.01 5)]]
                                   ["three projectors" three [sweep (samples -0.1 0.1 -0.1 5) (samples 0 0 0.05 2)]]]
               [size r] [["at full size" full] ["wide sweeps at half size" *r*]]
@@ -401,8 +456,8 @@
         ;; grow, and the scan's one workgroup takes two of the others' each
         (let [smp (samples -0.1 0.1 -0.1 70001)]
           (doseq [pieces [0 16] kernel [nil support]]
-            (let [off (render lumpy [smp] {:merge? false :along-pieces pieces :pass-lists? false :support-sigmas kernel})
-                  on (render lumpy [smp] {:merge? false :along-pieces pieces :pass-lists? true :support-sigmas kernel})]
+            (let [off (render forward [smp] {:merge? false :along-pieces pieces :pass-lists? false :support-sigmas kernel})
+                  on (render forward [smp] {:merge? false :along-pieces pieces :pass-lists? true :support-sigmas kernel})]
               (is (pos? (total off)))
               (is (same? off on) (str pieces " pieces" (when kernel ", the compact kernel")))))))
       (finally (render/close! full)))))
@@ -465,7 +520,7 @@
                 [gauss compact] (binding [*r* r]
                                   [(render s smp (assoc job :support-sigmas nil)) (render s smp (assoc job :support-sigmas support))])
                 t (total gauss)
-                off (map #(Math/abs (- (double %1) (double %2))) (profile gauss) (profile compact))]
+                off (differences gauss compact)]
             (is (pos? t))
             (is (< (Math/abs (- 1.0 (/ (total compact) t))) 0.02) (str "all of it: " (total compact) " against " t))
             (is (< (reduce + off) (* 0.05 t)) "along it")
@@ -490,16 +545,9 @@
   ;; a pixel at a time (gather.wgsl) instead of shading their outlines: the
   ;; same light as the per-pixel shader at full size, all of it and along
   ;; the beam, to a few percent. A sweep edge on past the lens is against its
-  ;; steps: fs_main's sweep puts a spike where the beam starts seen end on
-  ;; (38% more light than its steps), which the gather doesn't
+  ;; steps, as in an-edge-on-sweep-is-its-steps-test
   (let [gather (render/renderer {:width w :height h :method :gather})
-        full (render/renderer {:width w :height h :lowres-sweep-px 0})
-        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
-        past-the-lens (fn [s] (-> s (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0})))
-        sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+        full (render/renderer {:width w :height h :lowres-sweep-px 0})]
     (try
       (doseq [[what s smp against] [["a sweep in even haze" base [sweep]]
                                     ["a sweep in lumpy haze" lumpy [sweep]]
@@ -512,7 +560,7 @@
           (let [reference (binding [*r* full] (render s smp {:merge? (not= against :steps)}))
                 t (total reference)
                 gathered (binding [*r* gather] (render s smp))
-                off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile gathered))]
+                off (differences reference gathered)]
             (is (pos? t))
             (is (not (same? gathered (render s smp))) "it was gathered")
             (is (< (Math/abs (- 1.0 (/ (total gathered) t))) 0.05) (str "all of it: " (total gathered) " against " t))
@@ -552,13 +600,6 @@
   (let [gather (render/renderer {:width w :height h :method :gather})
         gather-full (render/renderer {:width w :height h :method :gather :lowres-sweep-px 0})
         full (render/renderer {:width w :height h :lowres-sweep-px 0})
-        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
-        from-behind (-> forward (assoc-in [:projectors 0 :position] [0.3 2.8 15]) (assoc-in [:projectors 0 :rotation] {:pan 180}))
-        three (update forward :projectors (fn [[p]] [p (assoc p :position [-30 6 -5]) (assoc p :position [30 1 -3] :rotation {:pan -90})]))
-        sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}
         combos [["16 pieces" {:along-pieces 16}]
                 ["the compact kernel" {:support-sigmas support}]
                 ["16 pieces, the compact kernel" {:along-pieces 16 :support-sigmas support}]
@@ -575,7 +616,7 @@
                 t (total reference)
                 listed (binding [*r* gather] (render s smp (assoc extra :pass-lists? true)))
                 unlisted (binding [*r* gather] (render s smp (assoc extra :pass-lists? false)))
-                off (map #(Math/abs (- (double %1) (double %2))) (profile reference) (profile listed))]
+                off (differences reference listed)]
             (is (pos? t))
             (is (same? listed unlisted) "the lists change nothing")
             ;; Stripped, all of a sweep that's one strip is scattered
@@ -622,13 +663,8 @@
 
 (def ^:private strip-cases
   ;; [what scene samples strips?]: strips? whether any sweeps join
-  (let [lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        forward (-> lumpy (assoc-in [:haze :anisotropy] 0.75) (assoc-in [:haze :back-scatter] 0.1))
-        ;; In the haze and on the image: its sweeps meet at its point
-        in-the-box (assoc-in forward [:projectors 0 :position] [-8 2 -2])
-        sweep {:n 2 :t (long-array [0 shutter-ns])
-               :x (double-array [0 0]) :y (double-array [-0.125 0.125])
-               :r (double-array [1 1]) :g (double-array [1 1]) :b (double-array [1 1])}]
+  (let [;; In the haze and on the image: its sweeps meet at its point
+        in-the-box (assoc-in forward [:projectors 0 :position] [-8 2 -2])]
     [["a sweep, even haze" base [sweep] true]
      ["a sweep, lumpy haze" lumpy [sweep] true]
      ["a sheet, to and fro" lumpy [(to-and-fro -0.1 0.1 -0.1 41)] true]
@@ -640,8 +676,7 @@
      ["edge on" lumpy [(samples -0.2 0.2 0 2)] false]
      ["half a metre before the lens" (assoc-in forward [:projectors 0 :position] [-30 3 9.5]) [(samples -0.1 0.1 -0.05 5)] true]
      ;; Its sweeps fan out across the image: drawn as they are
-     ["sweeping past the lens" (-> forward (assoc-in [:projectors 0 :position] [0.6 3 -25]) (assoc-in [:projectors 0 :rotation] {:pan 0}))
-      [(samples -0.02 0.02 0 5)] false]]))
+     ["sweeping past the lens" (past-the-lens forward) [(samples -0.02 0.02 0 5)] false]]))
 
 (deftest a-strip-is-its-sweeps-test
   ;; :strips? true draws runs of sweeps that go on into each other without
@@ -677,11 +712,10 @@
 (deftest strips-and-the-rolling-shutter-test
   ;; A row's window would cut a strip short where its sweeps don't know
   ;; it: with a rolling shutter the sweeps are drawn as they are
-  (let [s (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        smp [(samples -0.1 0.1 -0.1 5)]
+  (let [smp [(samples -0.1 0.1 -0.1 5)]
         rolling {:rolling-s (/ shutter-ns 1e9)}]
-    (is (not (same? (render s smp) (render s smp {:strips? true}))) "without it, strips")
-    (is (same? (render s smp rolling) (render s smp (assoc rolling :strips? true))))))
+    (is (not (same? (render lumpy smp) (render lumpy smp {:strips? true}))) "without it, strips")
+    (is (same? (render lumpy smp rolling) (render lumpy smp (assoc rolling :strips? true))))))
 
 (deftest strips-with-the-haze-in-pieces-test
   ;; With :along-pieces the strips are still shaded per pixel, the rest in
@@ -717,15 +751,6 @@
 
 ;; A sweep seen edge on
 
-(defn- tilted
-  "A sweep of n samples over the shutter from (x0, y0) to (x1, y1), white."
-  [x0 y0 x1 y1 n]
-  {:n n
-   :t (long-array (for [i (range n)] (quot (* i shutter-ns) (dec n))))
-   :x (double-array (for [i (range n)] (+ x0 (* (- x1 x0) (/ i (double (dec n)))))))
-   :y (double-array (for [i (range n)] (+ y0 (* (- y1 y0) (/ i (double (dec n)))))))
-   :r (double-array (repeat n 1.0)) :g (double-array (repeat n 1.0)) :b (double-array (repeat n 1.0))})
-
 (deftest an-edge-on-sweep-is-its-steps-test
   ;; A sweep whose beams all lie in one plane through the camera has the same
   ;; e at every pixel of its line, and every beam of it reaches each of them.
@@ -740,9 +765,7 @@
   ;; full size, per pixel, with the same kernel) within 2%, at full size and
   ;; half, per pixel and in 16 pieces, with the Gaussian and the compact
   ;; kernel, and in strips, which leave such sweeps as they are
-  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})
-        lumpy (assoc-in base [:haze :noise] {:amount 0.8 :scale-m 2.0 :drift-m-s [0 0 0] :seed 3})
-        at (fn [s position pan] (-> s (assoc-in [:projectors 0 :position] position) (assoc-in [:projectors 0 :rotation] {:pan pan})))]
+  (let [full (render/renderer {:width w :height h :lowres-sweep-px 0})]
     (try
       (doseq [[where position pan] [["across the view, from 30 m" [-30 3 0] 90] ["across the view, from 7 m" [-6 3 4] 90]
                                     ;; Coming at the camera, past it at 0.25 to 1 m: the spike's
@@ -750,7 +773,7 @@
                                     ["coming at the camera, from 8 m" [1.5 3 2] 0]]
               [haze hs] [["even haze" base] ["lumpy haze" lumpy]]
               [tilt dy] [["edge on" 0.0] ["1 degree off" 0.00035] ["3 degrees off" 0.001]]
-              :let [s (at hs position pan)
+              :let [s (posed hs position pan)
                     smp [(tilted -0.02 (- dy) 0.02 dy 5)]]]
         (testing (str where ", " haze ", " tilt)
           (doseq [[kernel support] [["Gaussian" nil] ["compact" support]]
@@ -763,7 +786,7 @@
                                             [["strips" *r* {:strips? true}] ["strips, 16 pieces" *r* {:strips? true :along-pieces 16}]]))]
               (testing (str kernel ", " how)
                 (let [swept (binding [*r* r] (render s smp (assoc extra :support-sigmas support)))
-                      off (map #(Math/abs (- (double %1) (double %2))) (profile steps) (profile swept))]
+                      off (differences steps swept)]
                   (is (< (Math/abs (- 1.0 (/ (total swept) t))) 0.02) (str "all of it: " (total swept) " against " t))
                   (is (< (apply max off) (* 0.02 t)) "and along it, bin by bin")))))))
       (finally (render/close! full)))))

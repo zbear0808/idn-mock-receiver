@@ -9,8 +9,13 @@
 
 (defn- rules [msgs] (set (map :rule (mapcat :problems msgs))))
 
+(defn- arriving
+  "packets as datagrams, 1 ms apart."
+  [packets]
+  (map-indexed (fn [i b] (p/datagram b (* i ms))) packets))
+
 (defn- decode [& packets]
-  (wire/decode-all (map-indexed (fn [i b] (p/datagram b (* i ms))) packets)))
+  (wire/decode-all (arriving packets)))
 
 (def ^:private opened
   "A routed config and a square frame on channel 0, sequence 1."
@@ -83,18 +88,16 @@
 
 ;; The tag array (Stream §3.4)
 
-(defn- layout-of [tags] (wire/field-layout tags))
-
 (deftest tags-that-describe-no-octet-test
   (testing "a Space Modifier (category 1) has no octet"
-    (is (= 3 (count (:fields (layout-of [0x1155 0x4200 0x4210 0x527E]))))))
+    (is (= 3 (count (:fields (wire/field-layout [0x1155 0x4200 0x4210 0x527E]))))))
   (testing "a Void with parameter 2 skips two suffix words"
-    (is (= [:x :y :r] (map :field (:fields (layout-of [0x0002 0xBEEF 0xBEEF 0x4200 0x4210 0x527E]))))))
+    (is (= [:x :y :r] (map :field (:fields (wire/field-layout [0x0002 0xBEEF 0xBEEF 0x4200 0x4210 0x527E]))))))
   (testing "two precision tags make a 3-octet field"
-    (is (= [3 1 1] (map :octets (:fields (layout-of [0x4200 0x4010 0x4010 0x4210 0x527E])))))))
+    (is (= [3 1 1] (map :octets (:fields (wire/field-layout [0x4200 0x4010 0x4010 0x4210 0x527E])))))))
 
 (deftest an-undefined-tag-aborts-test
-  (is (= 0x2000 (:abort (layout-of [0x4200 0x4210 0x527E 0x2000]))))
+  (is (= 0x2000 (:abort (wire/field-layout [0x4200 0x4210 0x527E 0x2000]))))
   (let [msgs (decode (p/packet 0x40 1 (p/message {:config {:tags [0x4200 0x4210 0x527E 0x2000]}
                                                   :data [0 0 0 1 1 1]})))]
     (is (contains? (rules msgs) :config))
@@ -217,7 +220,7 @@
       (is (= 0.0 (nth (second (wire/points msg)) 2))))))
 
 
-;; What the second review found
+;; Corners of the rules above
 
 (deftest a-malformed-close-closes-nothing-test
   ;; Hello §6.1: a malformed packet doesn't reach the session
@@ -286,7 +289,7 @@
   (let [octets (p/frame-samples p/square)
         first-only [(p/datagram (p/packet 0x40 1 (p/message {:chunk 0x03 :ts 5000 :config {} :data (subvec octets 0 10)})))]]
     (is (= [:fragments] (map :rule (wire/check first-only))))
-    (is (= [] (wire/check (map-indexed (fn [i b] (p/datagram b (* i ms))) (fragmented)))))))
+    (is (= [] (wire/check (arriving (fragmented)))))))
 
 
 ;; Rules laser-idn-project's fake-dac tests checked, kept here
@@ -300,8 +303,7 @@
                             (p/packet 0x40 0 (p/message {:ts 1 :chunk 0x00})))))))
 
 (deftest skip-leaves-a-rule-out-test
-  (let [ds (map-indexed (fn [i b] (p/datagram b (* i ms)))
-                        [opened (p/packet 0x40 5 (p/message {:chunk 0x00 :ts 1}))])]
+  (let [ds (arriving [opened (p/packet 0x40 5 (p/message {:chunk 0x00 :ts 1}))])]
     (is (= #{:sequence} (set (map :rule (wire/check ds)))))
     (is (= [] (wire/check ds :skip [:sequence])))))
 
@@ -359,9 +361,8 @@
     (is (= [] (:problems msg)))))
 
 (deftest commands-a-sender-may-send-test
-  (let [ds (map-indexed (fn [i b] (p/datagram b (* i ms)))
-                        ;; Void and Hello requests aren't IDN-RT packets: no sequence numbers
-                        [opened (p/packet 0x00 7) (p/packet 0x08 8) (p/packet 0x44 2)])]
+  (let [;; Void and Hello requests aren't IDN-RT packets: no sequence numbers
+        ds (arriving [opened (p/packet 0x00 7) (p/packet 0x08 8) (p/packet 0x44 2)])]
     (is (= [] (wire/check ds)))
     (is (= ["command 0x00, but this sender sends only (\"0x40\" \"0x44\")"
             "command 0x08, but this sender sends only (\"0x40\" \"0x44\")"]
@@ -501,7 +502,7 @@
 (deftest two-hint-tags-one-rule-test
   ;; X Y R G B, a format 1 hint, then a format 0 one: a sample's hint is the
   ;; last tag's octet, so its format is the last tag's for drawing and for
-  ;; the first-sample rule alike (they used to read different tags)
+  ;; the first-sample rule alike
   (let [tags [0x4200 0x4210 0x527E 0x5214 0x51CC 0x4101 0x4100 0x0000]
         sample (fn [x r] [x 0 r 0 0 0x00 0x00])
         b (p/packet 0x40 1 (p/message {:config {:tags tags} :data (concat (sample 0 255) (sample 50 255))}))]
