@@ -1,0 +1,25 @@
+{
+  "calva.replConnectSequences": [
+    {
+      "name": "IDN Mock Dev",
+      "projectType": "deps.edn",
+      "cljsType": "none",
+      "projectRootPath": ["."],
+      "autoSelectForJackIn": true,
+      "autoSelectForConnect": true,
+      "afterPrimaryReplConnectedCode": "(do (start))"
+    }
+  ],
+
+  "files.exclude": {
+    ".clj-kondo/": false,
+    ".calva/": true,
+    ".cpcache/": true,
+    ".lsp/": true,
+    ".nrepl-port": true,
+    "**/node_modules": true,
+    "**/dist": true,
+    "**/.git": true,
+    "*.class": true
+  }
+}
