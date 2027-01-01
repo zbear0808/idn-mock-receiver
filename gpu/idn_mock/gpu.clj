@@ -169,19 +169,26 @@
 ;; ---------------------------------------------------------------------------
 ;; Instance, adapter, device
 
+(def ^:private power-preferences
+  {:high-performance WGPUPowerPreference/HighPerformance
+   :low-power WGPUPowerPreference/LowPower})
+
 (defn- power-preference
   "Which GPU to ask for when there are two (a laptop's integrated and
-   discrete ones): the discrete one, unless the idn-mock.gpu.power property
-   is low (clojure -J-Didn-mock.gpu.power=low ...)."
-  ^WGPUPowerPreference []
-  (if (= "low" (System/getProperty "idn-mock.gpu.power"))
-    WGPUPowerPreference/LowPower
-    WGPUPowerPreference/HighPerformance))
+   discrete ones): `power` (:high-performance or :low-power) when given,
+   otherwise the discrete one unless the idn-mock.gpu.power property is low
+   (clojure -J-Didn-mock.gpu.power=low ...)."
+  ^WGPUPowerPreference [power]
+  (let [p (or power (when (= "low" (System/getProperty "idn-mock.gpu.power")) :low-power) :high-performance)]
+    (or (power-preferences p)
+        (throw (ex-info (str "unknown GPU power preference " p) {:power p})))))
 
-(defn- request-adapter ^WGPUAdapter [^WGPUInstance instance backend]
+(defn- try-request-adapter
+  "Returns {:adapter a} on success or {:status s :message m} otherwise."
+  [^WGPUInstance instance backend power]
   (let [answer (promise)
         options (doto (WGPURequestAdapterOptions.)
-                  (.setPowerPreference (power-preference)))
+                  (.setPowerPreference (power-preference power)))
         callback (proxy [WGPURequestAdapterCallback] []
                    (onCallback [status adapter message] (deliver answer [status adapter message])))]
     (when backend (.setBackendType options ^WGPUBackendType (backends backend)))
@@ -189,9 +196,15 @@
     (pump! {:instance instance} #(realized? answer) 10000 "requestAdapter")
     (dispose! options)
     (let [[status adapter message] @answer]
-      (when-not (= WGPURequestAdapterStatus/Success status)
-        (throw (ex-info (str "No GPU adapter: " status " " message) {:gpu/status (str status)})))
-      adapter)))
+      (if (= WGPURequestAdapterStatus/Success status)
+        {:adapter adapter}
+        {:status status :message message}))))
+
+(defn- request-adapter ^WGPUAdapter [^WGPUInstance instance backend power]
+  (let [{:keys [adapter status message]} (try-request-adapter instance backend power)]
+    (when-not adapter
+      (throw (ex-info (str "No GPU adapter: " status " " message) {:gpu/status (str status)})))
+    adapter))
 
 (defn- adapter-info [^WGPUAdapter adapter]
   (let [info (WGPUAdapterInfo.)]
@@ -229,16 +242,90 @@
       (dispose! supported)
       names)))
 
+(def ^:private adapter-type-labels
+  {"discrete-gpu" "discrete"
+   "integrated-gpu" "integrated"
+   "cpu" "CPU"})
+
+(defn adapter-label
+  "A human-readable name for adapter info."
+  [{:keys [device description vendor adapter-type backend]}]
+  (let [base (or (first (remove str/blank? [device description vendor])) "GPU")
+        kind (get adapter-type-labels adapter-type)
+        tags (remove str/blank? [kind backend])]
+    (if (seq tags)
+      (str base " (" (str/join ", " tags) ")")
+      base)))
+
+(defn- adapter-key
+  "Identity of a physical GPU across backends so a single GPU reachable
+   through two backends isn't listed twice."
+  [{:keys [device vendor-id device-id adapter-type]}]
+  (if (and vendor-id device-id (not= "0x0000" vendor-id) (not= "0x0000" device-id))
+    [vendor-id device-id]
+    [(str/trim (or device "")) adapter-type]))
+
+(defn- unique-labels [entries]
+  (let [counts (frequencies (map :label entries))]
+    (first
+     (reduce (fn [[out seen] {:keys [label info] :as e}]
+               (if (> (long (get counts label 1)) 1)
+                 (let [n (inc (long (get seen label 0)))
+                       suffix (or (first (remove str/blank? [(:backend info)])) (str n))]
+                   [(conj out (assoc e :label (str label " [" suffix (when (> n 1) (str " " n)) "]")))
+                    (assoc seen label n)])
+                 [(conj out e) seen]))
+             [[] {}]
+             entries))))
+
+(defn adapters
+  "The distinct GPUs supporting float32-blendable that requestAdapter can
+   reach through power preference (and backend, when another backend exposes
+   a GPU the default doesn't): [{:choice :label :power :backend :info}].
+   Reuses `instance` when given (must run on the single jWebGPU thread)."
+  ([] (let [instance (WGPU/setupInstance)]
+        (when-not (.isValid instance)
+          (throw (ex-info "No WebGPU instance" {})))
+        (try (adapters instance)
+             (finally (.release instance)))))
+  ([^WGPUInstance instance]
+   (let [f32b ^WGPUFeatureName (feature-names :float32-blendable)]
+     (loop [probes (for [backend [nil :metal :vulkan :dx12]
+                         power [:high-performance :low-power]]
+                     [backend power])
+            seen #{}
+            out []]
+       (if-let [[backend power] (first probes)]
+         (let [{:keys [^WGPUAdapter adapter]} (try-request-adapter instance backend power)]
+           (if-not adapter
+             (recur (rest probes) seen out)
+             (let [ok? (.hasFeature adapter f32b)
+                   info (adapter-info adapter)]
+               (.release adapter)
+               (let [k (adapter-key info)]
+                 (if (and ok? (not (contains? seen k)))
+                   (recur (rest probes)
+                          (conj seen k)
+                          (conj out {:choice (if backend {:power power :backend backend} power)
+                                     :label (adapter-label info)
+                                     :power power
+                                     :backend backend
+                                     :info info}))
+                   (recur (rest probes) seen out))))))
+         (unique-labels out))))))
+
 (defn open
   "A device with no surface. `:backend` (:metal, :vulkan, :dx12, :gl) picks
-  the adapter's (jWebGPU 0.3.4 can't limit the instance itself). `:features`
+  the adapter's (jWebGPU 0.3.4 can't limit the instance itself). `:power`
+  (:high-performance, :low-power) picks between integrated and discrete GPUs
+  when omitted it falls back to the idn-mock.gpu.power property. `:features`
   are requested when the adapter has them: :features in the result says what
   was granted."
-  [& {:keys [backend features] :or {features #{:float32-blendable :timestamp-query}}}]
+  [& {:keys [backend power features] :or {features #{:float32-blendable :timestamp-query}}}]
   (let [instance (WGPU/setupInstance)
         _ (when-not (.isValid instance)
             (throw (ex-info (str "No WebGPU instance for backend " (or backend :default)) {:backend backend})))
-        adapter (request-adapter instance backend)
+        adapter (request-adapter instance backend power)
         adapter-limits (let [l (WGPULimits.)] (.getLimits adapter l) (let [m (limits-of l)] (dispose! l) m))
         wanted (filter #(.hasFeature adapter ^WGPUFeatureName (feature-names %)) features)
         errors (atom [])

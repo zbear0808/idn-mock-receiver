@@ -23,10 +23,14 @@
       (is (= "Left 1" (:name p)))
       (is (= 0.05 (get-in s [:haze :density])))
       (is (= [1920 1080] (get-in s [:camera :resolution])))
-      (is (= {:lowres-sweeps? true :strips? true :coarse-steps? true :max-fps 60} (:render s)))
+      (is (= {:lowres-sweeps? true :strips? true :coarse-steps? true :max-fps 60 :gpu :auto} (:render s)))
       (is (= {:lowres-sweep-px 6.0 :strips? true :step-px 1.5} (scene/render-opts s)))
       (is (= {:lowres-sweep-px 0.0 :strips? false :step-px 0.75}
-             (scene/render-opts (scene/parse (str "{:render {:lowres-sweeps? false :strips? false :coarse-steps? false}" (subs minimal 1)))))))
+             (scene/render-opts (scene/parse (str "{:render {:lowres-sweeps? false :strips? false :coarse-steps? false}" (subs minimal 1))))))
+      (is (= {:lowres-sweep-px 6.0 :strips? true :step-px 1.5 :power :low-power}
+             (scene/render-opts (scene/parse (str "{:render {:gpu :low-power}" (subs minimal 1))))))
+      (is (= {:lowres-sweep-px 6.0 :strips? true :step-px 1.5 :power :high-performance :backend :vulkan}
+             (scene/render-opts (scene/parse (str "{:render {:gpu {:power :high-performance :backend :vulkan}}" (subs minimal 1)))))))
     (testing "a value given replaces its default, and leaves the ones beside it"
       (let [p (first (:projectors (scene/parse "{:projectors [{:unit {:name \"L\"} :position [0 0 0]
                                                               :zone {:flip-x? true} :beam {:diameter-mm 2}}]}")))]
@@ -57,7 +61,13 @@
     (is (contains? (paths (str "{:render {:max-fps 0}}" (subs minimal 1))) [:render :max-fps]))
     (is (contains? (paths (str "{:render {:max-fps 241}}" (subs minimal 1))) [:render :max-fps]))
     (is (contains? (paths (str "{:render {:max-fps 60.5}}" (subs minimal 1))) [:render :max-fps]))
-    (is (= 240 (get-in (scene/parse (str "{:render {:max-fps 240}" (subs minimal 1))) [:render :max-fps]))))
+    (is (= 240 (get-in (scene/parse (str "{:render {:max-fps 240}" (subs minimal 1))) [:render :max-fps])))
+    (is (contains? (paths (str "{:render {:gpu :fast}}" (subs minimal 1))) [:render :gpu]))
+    (is (contains? (paths (str "{:render {:gpu {:power :auto}}}" (subs minimal 1))) [:render :gpu]))
+    (is (contains? (paths (str "{:render {:gpu {:power :low-power :backend :webgpu}}}" (subs minimal 1))) [:render :gpu]))
+    (is (= :low-power (get-in (scene/parse (str "{:render {:gpu :low-power}" (subs minimal 1))) [:render :gpu])))
+    (is (= {:power :low-power :backend :dx12}
+           (get-in (scene/parse (str "{:render {:gpu {:power :low-power :backend :dx12}}" (subs minimal 1))) [:render :gpu]))))
   (testing "all of them at once, not the first"
     (is (= 2 (count (problems-of "{:camera {:fov-deg 0 :fps 0} :projectors [{:unit {:name \"L\"} :position [0 0 0]}]}")))))
   (testing "the rig: names, services and ports"

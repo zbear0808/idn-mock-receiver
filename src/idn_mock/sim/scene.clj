@@ -30,14 +30,19 @@
   {:lowres-sweeps? true
    :strips? true
    :coarse-steps? true
-   :max-fps 60})
+   :max-fps 60
+   :gpu :auto})
 
 (defn render-opts
   "The renderer and step options for scene's :render settings."
   [{:keys [render]}]
-  {:lowres-sweep-px (if (:lowres-sweeps? render true) 6.0 0.0)
-   :strips? (boolean (:strips? render true))
-   :step-px (if (:coarse-steps? render true) 1.5 0.75)})
+  (let [gpu (:gpu render :auto)]
+    (cond-> {:lowres-sweep-px (if (:lowres-sweeps? render true) 6.0 0.0)
+             :strips? (boolean (:strips? render true))
+             :step-px (if (:coarse-steps? render true) 1.5 0.75)}
+      (and (keyword? gpu) (not= :auto gpu)) (assoc :power gpu)
+      (and (map? gpu) (:power gpu)) (assoc :power (:power gpu))
+      (and (map? gpu) (:backend gpu)) (assoc :backend (:backend gpu)))))
 
 (def projector-defaults
   {:rotation {:pan 0 :tilt 0 :roll 0}
@@ -120,14 +125,26 @@
           (number-in [:camera :grain] grain 0 1)
           (number-in [:camera :rolling-shutter-ms] rolling-shutter-ms 0 1000)))
 
-(defn- render-problems [{:keys [lowres-sweeps? strips? coarse-steps? max-fps]}]
+(def ^:private gpu-powers #{:high-performance :low-power})
+(def ^:private gpu-backends #{:metal :vulkan :dx12 :gl})
+
+(defn- gpu-choice-valid? [gpu]
+  (or (= :auto gpu)
+      (contains? gpu-powers gpu)
+      (and (map? gpu)
+           (contains? gpu-powers (:power gpu))
+           (or (nil? (:backend gpu)) (contains? gpu-backends (:backend gpu))))))
+
+(defn- render-problems [{:keys [lowres-sweeps? strips? coarse-steps? max-fps gpu]}]
   (concat (for [[k v] [[:lowres-sweeps? lowres-sweeps?]
                        [:strips? strips?]
                        [:coarse-steps? coarse-steps?]]
                 :when (not (boolean? v))]
             (problem [:render k] "%s: true or false" (pr-str v)))
           (when-not (and (int? max-fps) (<= 1 (long max-fps)) (<= (long max-fps) 240))
-            [(problem [:render :max-fps] "%s: a whole number from 1 to 240" (pr-str max-fps))])))
+            [(problem [:render :max-fps] "%s: a whole number from 1 to 240" (pr-str max-fps))])
+          (when-not (gpu-choice-valid? gpu)
+            [(problem [:render :gpu] "%s: :auto, :high-performance, :low-power, or {:power p :backend b}" (pr-str gpu))])))
 
 (defn- rgb-problems [path m lo hi]
   (if (and (map? m) (= #{:r :g :b} (set (keys m))))

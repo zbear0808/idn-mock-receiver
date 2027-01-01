@@ -262,7 +262,8 @@
       (let [^javafx.scene.control.ComboBox fps (settings-node "setting-max-fps")]
         (is fps "setting-max-fps exists")
         (is (= 60 (ui/fx! #(.getValue fps))) "defaults to 60 fps")
-        (is (= [30 60 120 144 240] (vec (ui/fx! #(.getItems fps)))))))
+        (is (= [30 60 120 144 240] (vec (ui/fx! #(.getItems fps))))))
+      (is (nil? (settings-node "setting-gpu")) "GPU picker hidden when there aren't multiple GPUs"))
     (testing "checkboxes and frame rate limit update the session scene's :render settings"
       (doseq [[id k] [["setting-lowres-sweeps" :lowres-sweeps?]
                       ["setting-strips" :strips?]
@@ -289,3 +290,53 @@
           "keeps frame rate limit when reopened")
       (fire-shortcut! (settings-stage) javafx.scene.input.KeyCode/ESCAPE false)
       (is (rx/wait-for! #(nil? (settings-stage)) 3000)))))
+
+(deftest multi-gpu-settings-test
+  (let [adapters [{:choice :high-performance
+                   :label "RTX 4060 (discrete, dx12)"
+                   :power :high-performance
+                   :backend nil
+                   :info {:device "RTX 4060" :backend "dx12" :adapter-type "discrete-gpu"}}
+                  {:choice :low-power
+                   :label "Radeon 780M (integrated, dx12)"
+                   :power :low-power
+                   :backend nil
+                   :info {:device "Radeon 780M" :backend "dx12" :adapter-type "integrated-gpu"}}]
+        fake-3d {:view (fn [_] {:fx/type :region})
+                 :rate-of (constantly "60 fps")
+                 :open! (fn [_ camera-state {:keys [on-gpu]}]
+                          (when on-gpu (on-gpu adapters (:info (first adapters))))
+                          {:camera-state (or camera-state {})})
+                 :close! (fn [_] nil)
+                 :select! (fn [_ _] nil)
+                 :reset-camera! (fn [_] nil)
+                 :show-guides! (fn [_ _] nil)
+                 :camera-of (constantly nil)}]
+    (with-redefs [viewer/resolve-3d (constantly fake-3d)]
+      (let [s (session/start! [{:name "Mock"}] local)
+            close (viewer/show! s (fn []) {:view :3d})]
+        (try
+          (is (rx/wait-for! ui/stage 5000))
+          (is (rx/wait-for! (fn []
+                              (when-let [^javafx.scene.control.MenuBar mb (ui/control "menu-bar")]
+                                (ui/fx! (fn []
+                                          (let [^javafx.scene.control.Menu file (first (.getMenus mb))
+                                                ^javafx.scene.control.MenuItem item (some (fn [^javafx.scene.control.MenuItem i]
+                                                                                            (when (= "open-settings" (.getId i)) i))
+                                                                                          (.getItems file))]
+                                            (.fire item))))
+                                true))
+                            3000))
+          (is (rx/wait-for! #(some? (settings-node "setting-gpu")) 3000) "GPU picker appears for multi-GPU")
+          (let [^javafx.scene.control.ComboBox gpu (settings-node "setting-gpu")]
+            (is (= ["Automatic" "RTX 4060 (discrete, dx12)" "Radeon 780M (integrated, dx12)"]
+                   (vec (ui/fx! #(.getItems gpu)))))
+            (is (= "Automatic" (ui/fx! #(.getValue gpu))))
+            (ui/fx! #(.setValue gpu "Radeon 780M (integrated, dx12)"))
+            (is (rx/wait-for! #(= :low-power (get-in @(:*scene s) [:render :gpu])) 3000))
+            (ui/fx! #(.setValue gpu "Automatic"))
+            (is (rx/wait-for! #(= :auto (get-in @(:*scene s) [:render :gpu])) 3000)))
+          (finally
+            (close)
+            (rx/wait-for! #(nil? (ui/stage)) 5000)
+            (session/close! s)))))))

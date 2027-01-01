@@ -188,7 +188,7 @@ clj -M:<platform>:sim render [options]
       ;; the lens (09-performance.md, "Both approximations")
       ;; And strips: 09-performance.md, "Strips"
       (let [r (render/renderer (merge {:width width :height height :timeout-ms 60000 :along-pieces 16 :strips? true}
-                                      (select-keys opts render/drawing-options)))]
+                                      (select-keys opts (into [:power :backend] render/drawing-options))))]
         (try (draw-film! r w f n from {:fps (:fps cam) :progress? progress? :on-frame on-frame})
              (finally (render/close! r))))
       ((:close! w))

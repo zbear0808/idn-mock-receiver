@@ -145,26 +145,39 @@
 (defn- lowres-px ^double [v]
   (if (and v (pos? (double v))) (double v) 0.0))
 
+(defn- gpu-opts [cfg]
+  (let [p (:power cfg)
+        b (:backend cfg)]
+    (cond-> {}
+      p (assoc :power p)
+      b (assoc :backend b))))
+
 (defn- resized!
-  "The renderer for the view's size and half-res threshold: r, or a new one
-   when the threshold changed or a new size has settled. The frame in flight
-   is finished first."
-  [{:keys [*r *size renderer-opts]} ^java.util.concurrent.Future in-flight wanted-lowres-px]
+  "The renderer for the view's size, half-res threshold and GPU choice: r,
+   or a new one when the threshold or GPU changed, or a new size has settled.
+   The frame in flight is finished first."
+  [{:keys [*r *size renderer-opts adapters on-gpu-info]} ^java.util.concurrent.Future in-flight render-cfg]
   (let [{:keys [size since]} @*size
         r @*r
         [w h :as wanted] (render-size size)
-        wanted-px (lowres-px wanted-lowres-px)
+        wanted-px (lowres-px (:lowres-sweep-px render-cfg))
+        wanted-gpu (gpu-opts render-cfg)
         lowres-changed? (and r (not= wanted-px (lowres-px (:lowres-sweep-px r))))
+        gpu-changed? (and r (not= wanted-gpu (:gpu-opts r)))
         size-changed? (and r (not= wanted [(:width r) (:height r)])
                            (>= (- (System/nanoTime) (long since)) (long settle-ns)))]
-    (if (and r (not lowres-changed?) (not size-changed?))
+    (if (and r (not lowres-changed?) (not gpu-changed?) (not size-changed?))
       r
       (do (when in-flight (.get in-flight))
           (reset! *r nil)
           (when r (render/close! r))
-          (let [next-r (assoc (render/renderer (assoc renderer-opts :width w :height h :lowres-sweep-px wanted-px))
-                              :lowres-sweep-px wanted-px)]
+          (let [next-r (assoc (render/renderer (merge (dissoc renderer-opts :power :backend)
+                                                      wanted-gpu
+                                                      {:width w :height h :lowres-sweep-px wanted-px :adapters adapters}))
+                              :lowres-sweep-px wanted-px
+                              :gpu-opts wanted-gpu)]
             (reset! *r next-r)
+            (when on-gpu-info (on-gpu-info (:info next-r)))
             next-r)))))
 
 (defn- wait-until!
@@ -227,7 +240,7 @@
                 (swap! *film film/with-scene s))
               (let [render-cfg (merge (scene/render-opts (:scene @*film)) render-overrides)
                     was @*r
-                    {:keys [width height] :as r} (resized! ctx in-flight (:lowres-sweep-px render-cfg))
+                    {:keys [width height] :as r} (resized! ctx in-flight render-cfg)
                     in-flight (when (identical? was r) in-flight)]
                 (let [events (live/take-events! feed)]
                   (when (seq events) (note-margins! ctx @*film events))
@@ -447,21 +460,26 @@
    view. opts are show!'s, and :edit (view's), :camera-state (an earlier
    ctx's, to look from where it did). With a :size the frames keep it;
    without, they follow the view's. Throws when there's no GPU to use."
-  [scene feed {:keys [size latency-ms max-fps edit camera-state] :or {latency-ms default-latency-ms} :as opts}]
+  [scene feed {:keys [size latency-ms max-fps edit camera-state on-gpu-info] :or {latency-ms default-latency-ms} :as opts}]
   (let [fixed? (some? size)
         [w h :as size] (or size (half-size scene))
-        render-overrides (cond-> (select-keys opts [:lowres-sweep-px :strips? :step-px])
+        render-overrides (cond-> (select-keys opts [:lowres-sweep-px :strips? :step-px :power :backend])
                            (some? max-fps) (assoc :max-fps (long max-fps)))
         initial-render (merge (scene/render-opts scene) render-overrides)
         initial-lowres (lowres-px (:lowres-sweep-px initial-render))
+        initial-gpu (gpu-opts initial-render)
         renderer-opts (merge {:format :bgra8unorm :strips? (:strips? initial-render) :lowres-sweep-px initial-lowres}
                              (select-keys opts render/drawing-options))
+        first-r (assoc (render/renderer (merge renderer-opts initial-gpu {:width w :height h :lowres-sweep-px initial-lowres}))
+                       :lowres-sweep-px initial-lowres
+                       :gpu-opts initial-gpu)
+        adapters (:adapters first-r)
         camera-state (or camera-state {:*orbit (atom (orbit-of (:camera scene)))
                                        :*use-orbit? (atom false)
                                        :*overlay? (atom true)})
         ctx (merge
-             {:*r (atom (assoc (render/renderer (assoc renderer-opts :width w :height h :lowres-sweep-px initial-lowres))
-                               :lowres-sweep-px initial-lowres))
+             {:*r (atom first-r)
+              :adapters adapters :gpu-info (:info first-r) :on-gpu-info on-gpu-info
               :renderer-opts renderer-opts :render-overrides render-overrides :feed feed :edit edit :fixed? fixed?
               :*size (atom {:size size :since 0})
               :latency-ns (* 1000000 (long latency-ms))
@@ -506,15 +524,17 @@
   []
   {:view view
    :rate-of rate
-   :open! (fn [session camera-state {:keys [select!]}]
+   :open! (fn [session camera-state {:keys [select! on-gpu]}]
             (let [latency-ms (long default-latency-ms)
                   *scene (:*scene session)
                   feed (session/open-feed! session (* 1000000 latency-ms))
                   ctx (open! @*scene feed
                              {:latency-ms latency-ms :camera-state camera-state
+                              :on-gpu-info (when on-gpu #(on-gpu nil %))
                               :edit {:select! #(select! (session/fixture %))
                                      :grab! #(session/mark! session)
                                      :place! (fn [p f] (session/place! session (session/fixture p) f))}})]
+              (when on-gpu (on-gpu (:adapters ctx) (:gpu-info ctx)))
               (add-watch *scene ::view (fn [_ _ old new] (when-not (= old new) (set-scene! ctx new))))
               (set-scene! ctx @*scene)
               (assoc ctx :session session)))

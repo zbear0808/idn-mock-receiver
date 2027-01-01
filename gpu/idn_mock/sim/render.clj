@@ -251,12 +251,13 @@
 (defn- projectors-buffer [ctx n]
   (gpu/buffer ctx "projectors" (* (long n) (long projector-octets)) #{:storage :copy-dst}))
 
-(defn- setup [{:keys [width height format] :as opts}]
-  (let [ctx (gpu/open)
+(defn- setup [{:keys [width height format backend power] :as opts}]
+  (let [ctx (gpu/open :backend backend :power power)
         _ (when-not (gpu/has-feature? ctx :float32-blendable)
             (gpu/close ctx)
             (throw (ex-info "This GPU can't blend rgba32float (float32-blendable): the renderer needs it"
                             {:info (:info ctx)})))
+        adapters (or (:adapters opts) (gpu/adapters (:instance ctx)))
         module (gpu/shader ctx "beams.wgsl" (shader-source "beams.wgsl"))
         ;; The pass lists' compute shaders read the frame, steps and projectors too
         bgl (gpu/bind-group-layout ctx "beams" [{:binding 0 :visibility #{:vertex :fragment :compute} :buffer :uniform}
@@ -303,7 +304,7 @@
         bloom-pipeline (fn [entry layout] (gpu/render-pipeline ctx {:label (str "bloom " entry) :module bloom-module
                                                                     :layout layout :fragment entry
                                                                     :targets [{:format :rgba16float}]}))
-        st {:ctx ctx :opts opts
+        st {:ctx ctx :opts opts :adapters adapters
             :bgl bgl :list-bgl list-bgl :list-compute-bgl list-compute-bgl
             :listed-layout listed-layout :list-layout list-layout
             :list-params (gpu/buffer ctx "pass lists' params" 16 #{:uniform :copy-dst})
@@ -479,7 +480,7 @@
         r {:executor executor :width width :height height}
         st (try (on-gpu r #(setup (merge renderer-defaults opts)))
                 (catch Throwable t (.shutdownNow executor) (throw t)))]
-    (assoc r :state (atom st) :info (get-in st [:ctx :info]))))
+    (assoc r :state (atom st) :info (get-in st [:ctx :info]) :adapters (:adapters st))))
 
 (defn close!
   [{:keys [^ExecutorService executor state] :as r}]

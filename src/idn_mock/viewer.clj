@@ -640,8 +640,43 @@
                  :style-class ["label" "quiet"]
                  :style "-fx-font-size: 12px;"}]}))
 
-(defn- settings-dialog [{:keys [session *ui css render]}]
-  (let [close! (fn [_] (swap! *ui assoc :settings-open? false))]
+(defn- gpu-control [session render gpu-adapters gpu-info]
+  (let [options (into [{:choice :auto :label "Automatic"}] gpu-adapters)
+        label->choice (into {} (map (juxt :label :choice)) options)
+        current (get render :gpu :auto)
+        current-label (or (some #(when (= current (:choice %)) (:label %)) options) "Automatic")
+        active (when gpu-info
+                 (let [dev (first (remove str/blank? [(:device gpu-info) (:description gpu-info) (:vendor gpu-info)]))
+                       back (:backend gpu-info)]
+                   (cond (and dev (not (str/blank? back))) (str dev " (" back ")")
+                         dev dev
+                         :else back)))
+        detail (str (when active (str "Active: " active ". "))
+                    "Choose which GPU renders the 3D view and video exports.")]
+    {:fx/type :v-box
+     :spacing 2
+     :children [{:fx/type :h-box
+                 :alignment :center-left
+                 :spacing 8
+                 :children [{:fx/type :label :text "GPU" :max-width Double/MAX_VALUE :h-box/hgrow :always}
+                            {:fx/type :combo-box
+                             :id "setting-gpu"
+                             :items (mapv :label options)
+                             :value current-label
+                             :pref-width 240
+                             :on-value-changed (fn [label]
+                                                 (when (and label (not= label current-label))
+                                                   (when-let [choice (get label->choice label)]
+                                                     (swap! (:*scene session) assoc-in [:render :gpu] choice))))}]}
+                {:fx/type :label
+                 :text detail
+                 :wrap-text true
+                 :style-class ["label" "quiet"]
+                 :style "-fx-font-size: 12px;"}]}))
+
+(defn- settings-dialog [{:keys [session *ui css render no-3d gpu-adapters gpu-info]}]
+  (let [close! (fn [_] (swap! *ui assoc :settings-open? false))
+        multi-gpu? (and (nil? no-3d) (> (count gpu-adapters) 1))]
     {:fx/type :stage
      :showing true
      :title "Settings"
@@ -665,8 +700,10 @@
                                     :style-class ["label" "quiet"]}]
                                   (into (map #(settings-checkbox session render %) render-setting-items))
                                   (conj {:fx/type :separator}
-                                        (max-fps-control session render)
-                                        {:fx/type :h-box
+                                        (max-fps-control session render))
+                                  (cond-> multi-gpu?
+                                    (conj (gpu-control session render gpu-adapters gpu-info)))
+                                  (conj {:fx/type :h-box
                                          :alignment :center-right
                                          :padding {:top 6}
                                          :children [{:fx/type :button :id "settings-close" :text "Close" :on-action close!}]}))}}}))
@@ -804,7 +841,11 @@
   (try
     (let [{:keys [open!] :as fns} (resolve-3d)
           ctx (open! session (:camera-state @*ui)
-                     {:select! (fn [[id service]] (swap! *ui assoc :selected id :service service))})]
+                     {:select! (fn [[id service]] (swap! *ui assoc :selected id :service service))
+                      :on-gpu (fn [adapters info]
+                                (swap! *ui (fn [ui]
+                                             (cond-> (assoc ui :gpu-info info)
+                                               (some? adapters) (assoc :gpu-adapters adapters)))))})]
       (swap! *ui assoc :camera-state (:camera-state ctx) :view-3d (assoc fns :ctx ctx)))
     (catch Throwable t
       (session/close-feed! session)
@@ -901,7 +942,8 @@
                         :css (str (io/resource "idn_mock/window.css"))
                         :showing true :on-close on-close
                         :view view :no-3d (:no-3d session)
-                        :selected nil :open #{} :size [900 600] :guides? true :settings-open? false}
+                        :selected nil :open #{} :size [900 600] :guides? true :settings-open? false
+                        :gpu-adapters [] :gpu-info nil}
                        (scene-view @(:*scene session))))
     (doseq [[a f] watches]
       (add-watch a ::viewer (fn [_ _ old new] (when-not (identical? old new) (f new))))
